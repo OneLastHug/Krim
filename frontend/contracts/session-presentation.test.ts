@@ -302,4 +302,27 @@ if (settled[0]!.type === "tool") {
 }
 checks++;
 
+// Content may arrive before the model supplies any target path. Never wait for
+// the long payload to end or infer the target from a preceding read.
+const latePathEvents = [
+  previewEvent(1, { provider_call_id: "late-path", step_index: 0, name: "edit", path: null, revision: 1, lines_added: 1, lines_removed: null, complete: false }),
+  previewEvent(2, { provider_call_id: "late-path", step_index: 0, name: "edit", path: null, revision: 2, lines_added: 7, lines_removed: null, complete: false }),
+];
+const withoutPath = projectTurn(turn(), latePathEvents, []);
+assert.equal(withoutPath.length, 1);
+if (withoutPath[0]!.type === "tool") {
+  assert.equal(withoutPath[0]!.preview?.path, null);
+  assert.equal(withoutPath[0]!.preview?.linesAdded, 7);
+  assert.equal(withoutPath[0]!.arguments, undefined);
+}
+const withPath = projectTurn(turn(), [...latePathEvents,
+  previewEvent(3, { provider_call_id: "late-path", step_index: 0, name: "edit", path: "late.md", revision: 3, lines_added: 9, lines_removed: 1, complete: false }),
+], []);
+assert.equal(withPath.length, 1);
+if (withoutPath[0]!.type === "tool" && withPath[0]!.type === "tool") {
+  assert.equal(withoutPath[0]!.previewKey, withPath[0]!.previewKey);
+  assert.equal(withPath[0]!.preview?.path, "late.md");
+}
+checks += 2;
+
 console.log(JSON.stringify({ checks, projection: "run-scoped and read-only" }));

@@ -5,7 +5,7 @@ import { canonicalToolName } from "./tool-names";
 export interface FileToolGroup {
   type: "file-group";
   key: string;
-  path: string;
+  path: string | null;
   tools: ToolPresentation[];
 }
 export type GroupedPresentation = TurnPresentation | FileToolGroup;
@@ -25,7 +25,7 @@ export function fileToolPath(tool: ToolPresentation): string | null {
   const path = args?.path ?? args?.file_path;
   if (typeof path === "string" && plausiblePath(path)) return path;
   // 路径参数可能晚于内容生成：完整参数到达前，实时预览事件是唯一的路径来源。
-  if (tool.preview && plausiblePath(tool.preview.path)) return tool.preview.path;
+  if (tool.preview && typeof tool.preview.path === "string" && plausiblePath(tool.preview.path)) return tool.preview.path;
   return tool.previewPath && plausiblePath(tool.previewPath) ? tool.previewPath : null;
 }
 
@@ -44,12 +44,16 @@ export function groupFileTools(items: TurnPresentation[]): GroupedPresentation[]
   const grouped: GroupedPresentation[] = [];
   for (const item of items) {
     const path = item.type === "tool" ? fileToolPath(item) : null;
-    if (item.type !== "tool" || path === null) {
+    const pendingTarget = item.type === "tool" && isFileChangeToolName(item.name) &&
+      item.preview?.path === null && !item.approval;
+    if (item.type !== "tool" || (path === null && !pendingTarget)) {
       grouped.push(item);
       continue;
     }
     const previous = grouped.at(-1);
-    if (previous?.type === "file-group" && previous.path === path) previous.tools.push(item);
+    // Unknown paths never merge unrelated calls. A late path renames this
+    // call's existing keyed row instead of waiting until the payload ends.
+    if (path !== null && previous?.type === "file-group" && previous.path === path) previous.tools.push(item);
     else grouped.push({ type: "file-group", key: `file-group:${item.previewKey ?? item.providerCallId ?? item.callId ?? item.key}`, path, tools: [item] });
   }
   return grouped;

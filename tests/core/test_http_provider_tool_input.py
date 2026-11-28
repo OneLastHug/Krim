@@ -3,6 +3,7 @@
 import asyncio
 import json
 
+import pytest
 from fixtures.http_provider_server import HTTPFixture, choice, frame
 
 from krim_agent.contracts import Message
@@ -264,18 +265,26 @@ class SlowSSEWire:
                 pass
 
 
-async def test_model_step_emits_previews_live_before_model_end():
-    fragments = ['{"path":"notes/a.md","content":"alpha\\n', "beta\\ngamma\\n", 'delta\\n"}']
+@pytest.mark.parametrize("path_first,name", [(True, "write"), (False, "write"), (False, "edit")])
+async def test_model_step_emits_previews_live_before_model_end(path_first, name):
+    field = "content" if name == "write" else "new_string"
+    fragments = (
+        ['{"path":"notes/a.md","content":"alpha\\n', "beta\\ngamma\\n", 'delta\\n"}']
+        if path_first else
+        ['{"' + field + '":"alpha\\n', "beta\\ngamma\\n", 'delta\\n","path":"notes/a.md"'
+         + (',"old_string":"old"}' if name == "edit" else '}')]
+    )
     chunks = streamed_tool_chunks(
-        [(0, "call-write-1", "write", part) for part in fragments]
+        [(0, "call-write-1", name, part) for part in fragments]
     )
     tools = [{
-        "name": "write",
+        "name": name,
         "description": "write a file",
         "input_schema": {
             "type": "object",
-            "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
-            "required": ["path", "content"],
+            "properties": {"path": {"type": "string"}, field: {"type": "string"},
+                           **({"old_string": {"type": "string"}} if name == "edit" else {})},
+            "required": ["path", field],
         },
     }]
     events = []
@@ -307,8 +316,8 @@ async def test_model_step_emits_previews_live_before_model_end():
     counts = {(data["lines_added"], data["lines_removed"]) for data in previews}
     assert len(counts) >= 2
     assert all(
-        data["name"] == "write"
-        and data["path"] == "notes/a.md"
+        data["name"] == name
+        and data["path"] in (None, "notes/a.md")
         and data["provider_call_id"] == "call-write-1"
         for data in previews
     )
@@ -319,3 +328,8 @@ async def test_model_step_emits_previews_live_before_model_end():
     preview_times = [time for kind, _, time in events if kind == "file_change_preview"]
     assert preview_times[1] - preview_times[0] >= 0.2
     assert previews[-1]["complete"] is True and previews[-1]["lines_added"] == 4
+    assert previews[-1]["path"] == "notes/a.md"
+    if not path_first:
+        pending = [data for data in previews if data["path"] is None]
+        assert [data["lines_added"] for data in pending] == [1, 3]
+        assert all(not data["complete"] for data in pending)

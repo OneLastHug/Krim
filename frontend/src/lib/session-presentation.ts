@@ -8,7 +8,7 @@ export type ToolState = "preparing" | "approval" | "running" | "ok" | "denied" |
  * 每次更新整体覆盖；增删两侧可各自未知（null），count_scope 区分整文件或匹配片段口径。
  */
 export interface FileChangePreview {
-  path: string;
+  path: string | null;
   revision: number;
   linesAdded: number | null;
   linesRemoved: number | null;
@@ -315,7 +315,8 @@ export function projectTurn(
       const name = nonempty(data.name) ? data.name : undefined;
       const path = previewPath(data.path);
       const revision = step(data.revision) ? data.revision : -1;
-      if (!providerCallId || !name || revision < 0 || path === null || !isFileChangeToolName(name)) continue;
+      if (!providerCallId || !name || revision < 0 || !isFileChangeToolName(name) ||
+          (data.path !== null && path === null)) continue;
       // 同 step 的旧 id → 新 id 分片迁移：同一张卡续用，不当作两次调用，也不留幽灵生成卡。
       if (index < 0) continue;
       if (replacesId && replacesId !== providerCallId) {
@@ -334,7 +335,7 @@ export function projectTurn(
       if (!item || item.conflict || item.terminal) continue;
       // 乱序迟到的旧 revision 不回退快照；同 revision 重放按内容覆盖（等值幂等）。
       if (item.preview && revision < item.preview.revision) continue;
-      item.previewPath = path;
+      if (path !== null) item.previewPath = path;
       item.previewKey ??= replacesId ?? providerCallId;
       item.preview = {
         path,

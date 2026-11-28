@@ -47,6 +47,38 @@ def test_new_file_counts_grow_from_complete_lines_before_parameter_completion():
     assert "content" not in repr(final)
 
 
+@pytest.mark.parametrize("name,field", [("write", "content"), ("edit", "new_string")])
+def test_content_before_path_streams_counts_without_inventing_target(name, field):
+    p = FileChangePreviews([])
+    first = p.update("late", name, '{"' + field + '":"一行\\n', False, None, 0)
+    second = p.update("late", name, '二行\\n三行\\n', False, None, 0.3)
+    assert first["path"] is None and first["lines_added"] == 1
+    assert second["path"] is None and second["lines_added"] == 3
+    assert first["lines_removed"] is None and not second["complete"]
+    suffix = '\",\"path\":\"novel.md\"'
+    args = {field: "一行\n二行\n三行\n", "path": "novel.md"}
+    if name == "edit":
+        suffix += ',"old_string":"old"'
+        args["old_string"] = "old"
+    final = p.update("late", name, suffix + "}", True, args, 0.6)
+    assert final["path"] == "novel.md" and final["lines_added"] == 3
+    assert final["revision"] > second["revision"] and final["complete"]
+
+
+def test_late_path_preserves_input_count_when_original_text_is_unavailable():
+    p = FileChangePreviews([])
+    first = p.update("late", "write", '{"content":"a\\nb\\n', False, None, 0)
+    named = p.update("late", "write", '\",\"expected_sha256\":\"' + "a" * 64
+                     + '\",\"path\":\"existing.md\"}', True, {
+                         "content": "a\nb\n", "expected_sha256": "a" * 64,
+                         "path": "existing.md",
+                     }, 0.3)
+    assert first["path"] is None and first["lines_added"] == 2
+    assert named["path"] == "existing.md" and named["lines_added"] == 2
+    assert named["lines_removed"] is None
+    assert named["count_scope"] == "replacement"
+
+
 def test_partial_overwrite_does_not_claim_missing_tail_deleted():
     original = "same\nold\nkeep\n"
     messages = [

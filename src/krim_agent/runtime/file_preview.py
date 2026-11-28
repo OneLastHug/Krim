@@ -363,14 +363,26 @@ class FileChangePreviews:
             return {"provider_call_id": identity, "name": call.name,
                     "path": path, "revision": call.revision,
                     "lines_added": None, "lines_removed": None, "complete": complete}
-        path = values.get("path", values.get("file_path"))
-        if not isinstance(path, str) or not ({"path", "file_path"} & closed):
+        # Models may emit long content/new_string values before the path.
+        # Preserve the real call identity and expose its input counts now;
+        # never infer a target from the preceding read or the user's prompt.
+        path = None
+        if {"path", "file_path"} & closed:
+            candidate = values.get("path", values.get("file_path"))
+            if not isinstance(candidate, str):
+                return None
+            try:
+                FileInput(path=candidate)
+            except (ValueError, ServiceError):
+                return None
+            path = candidate
+        elif complete:
             return None
-        try:
-            FileInput(path=path)
-        except (ValueError, ServiceError):
+        if path is None and not any(key in values for key in (
+            "content", "old_string", "new_string",
+        )):
             return None
-        before = self.files.get(path)
+        before = self.files.get(path) if path is not None else None
         expected = values.get("expected_sha256")
         versioned = (before is not None and isinstance(expected, str)
                      and expected == before.digest and "expected_sha256" in closed)
@@ -384,10 +396,14 @@ class FileChangePreviews:
                 counts = _partial_delta(before.content, text, ended)
                 if counts is not None:
                     added, removed = counts
-            elif expected is None:
+            else:
                 text = _complete_prefix(text, ended)
                 added = text.count("\n") + (1 if text and not text.endswith("\n") else 0)
-                removed = 0
+                # Without the named original version this is the received
+                # insertion side, not a claim about full-file removals.
+                new_file = expected is None and path is not None
+                removed = 0 if new_file else None
+                scope = "file" if new_file else "replacement"
         elif call.name == "edit":
             scope = "replacement"
             old, new = values.get("old_string"), values.get("new_string")

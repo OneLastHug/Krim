@@ -15,11 +15,11 @@ export function FileToolGroupCard({ group, renderTool }: {
   const added = summary.added + (summary.liveAdded ?? 0);
   const removed = summary.removed + (summary.liveRemoved ?? 0);
   const unrecorded = summary.uncounted ? `；${summary.uncounted} 次修改未记录行数` : "";
-  return <details className="chat-tool chat-file-group" data-state={summary.state} data-file-path={group.path}>
+  return <details className="chat-tool chat-file-group" data-state={summary.state} data-file-path={group.path ?? undefined}>
     <summary>
       <ChevronRight className="chat-tool-chevron" aria-hidden="true" />
       {summary.active ? <LoaderCircle className="chat-tool-spinner" aria-hidden="true" /> : <FileText aria-hidden="true" />}
-      <span className="chat-tool-name chat-file-path" title={group.path} data-ui-data>{group.path}</span>
+      <span className="chat-tool-name chat-file-path" title={group.path ?? undefined} data-ui-data>{group.path ?? group.tools[0]?.name}</span>
       <span className="chat-file-operations">{summary.operations}</span>
       {(showAdded || showRemoved) && <span className="chat-file-changes" aria-label={liveNumbers
         ? `新增 ${added} 行，删除 ${removed} 行，含生成中的实时预览（未确认）${unrecorded}`

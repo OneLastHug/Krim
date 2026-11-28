@@ -120,6 +120,23 @@ test("generating card shows 生成中 with live numbers that update in place and
   expect(element.querySelector(".chat-file-changes")!.getAttribute("aria-label")).toContain("实时预览");
 });
 
+test("content-first input shows live counts then renames the same opened card", async () => {
+  const first = previewTool("late", { previewKey: "late", preview: { path: null, revision: 1, linesAdded: 1, linesRemoved: null, countScope: "replacement", complete: false } });
+  await renderGroup([first]);
+  const element = host.querySelector<HTMLDetailsElement>(".chat-file-group")!;
+  expect(element.querySelector(".chat-file-path")!.textContent).toBe("write");
+  expect(element.querySelector(".chat-file-added")!.textContent).toBe("+1");
+  expect(element.hasAttribute("data-file-path")).toBe(false);
+  await act(async () => { element.open = true; });
+  await renderGroup([{ ...first, preview: { ...first.preview!, revision: 2, linesAdded: 7 } }]);
+  expect(element.querySelector(".chat-file-added")!.textContent).toBe("+7");
+  await renderGroup([{ ...first, preview: { ...first.preview!, path: "late.md", revision: 3, linesAdded: 9 } }]);
+  expect(host.querySelector(".chat-file-group")).toBe(element);
+  expect(element.open).toBe(true);
+  expect(element.querySelector(".chat-file-path")!.textContent).toBe("late.md");
+  expect(groups([first, previewTool("other", { preview: { ...first.preview!, path: null } })])).toHaveLength(2);
+});
+
 test("final receipts replace the preview and failed calls never show success stats", async () => {
   await renderGroup([tool("done"), previewTool("live")]);
   const element = host.querySelector<HTMLDetailsElement>(".chat-file-group")!;
