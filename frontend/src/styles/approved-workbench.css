@@ -346,6 +346,7 @@
     }
     :is(.workbench-shell, .mobile-drawer-content, .session-tree-menu-layer, .dev-dialog, .new-session-project-dialog, .session-sidebar-dialog, .session-search-dialog, .session-project-permission-dialog) .chat-tool-meta { margin-left: auto; flex-shrink: 0; color: var(--muted-foreground); font-size: 11.5px; font-variant-numeric: tabular-nums; }
     :is(.workbench-shell, .mobile-drawer-content, .session-tree-menu-layer, .dev-dialog, .new-session-project-dialog, .session-sidebar-dialog, .session-search-dialog, .session-project-permission-dialog) .chat-tool-spinner { animation: krim-spin 1.1s linear infinite; color: #2a78d6 !important; }
+    @keyframes krim-spin { to { transform: rotate(360deg); } }
 
     :is(.workbench-shell, .mobile-drawer-content, .session-tree-menu-layer, .dev-dialog, .new-session-project-dialog, .session-sidebar-dialog, .session-search-dialog, .session-project-permission-dialog) .chat-tool-body {
       display: grid; gap: 9px; margin: 5px 0 4px; padding: 11px 12px;
