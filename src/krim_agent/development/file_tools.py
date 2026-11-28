@@ -7,7 +7,7 @@ import codecs
 import hashlib
 import json
 import shlex
-from collections.abc import Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from pathlib import Path
 from typing import Any, Literal
 
@@ -111,6 +111,82 @@ def mutation_command(request: WriteInput | EditInput, source: str) -> str:
     if len(command) > 32768:
         raise ServiceError("invalid_input", 422)
     return command
+
+
+async def read_text_page(
+    read_file: Callable[..., Awaitable[dict[str, Any]]], *,
+    path: str, offset: int = 0, limit: int = 32768,
+) -> dict[str, Any]:
+    """Character-aligned model text pages over the authorized raw byte reader.
+
+    Raw download/archive reads retain exact byte semantics. Both reads below
+    use the normal project authorization path. The second recomputes the file
+    digest; supplied digest/stat tokens alone can miss same-size changes on
+    filesystems with coarse timestamps. Only a verified out-of-range offset becomes
+    a recoverable result; permission, version, storage and encoding errors do
+    not get reclassified as model input mistakes.
+    """
+    FileInput(path=path)
+    if (type(offset) is not int or offset < 0 or type(limit) is not int
+            or not 1 <= limit <= 65536):
+        raise ServiceError("invalid_input", 422)
+    metadata = await read_file(path=path, offset=0, limit=4, _include_stat_token=True)
+    size = metadata["size"]
+    if offset > size:
+        return {
+            "ok": False, "code": "invalid_input", "reason": "offset_out_of_range",
+            "retryable": True, "path": path, "offset": offset, "size": size,
+            "suggested_offset": max(0, size - limit),
+            "next_action": "Retry read with suggested_offset or offset=0. Offsets are bytes; "
+                           "continue subsequent pages at the returned next_offset.",
+        }
+    # UTF-8 has at most three continuation bytes. Include a small look-behind
+    # and enough look-ahead to finish one character even when limit=1.
+    start = max(0, offset - 3)
+    try:
+        window = await read_file(
+            path=path, offset=start, limit=min(65536, limit + (offset - start) + 3),
+            _include_stat_token=True,
+        )
+    except ServiceError as error:
+        if error.code == "invalid_input":
+            # The original metadata proved this offset was in range; a later
+            # range rejection indicates a concurrent shrink, not bad input.
+            raise ServiceError("artifact_conflict") from None
+        raise
+    if (window["sha256"] != metadata["sha256"] or window["size"] != size
+            or window["stat_token"] != metadata["stat_token"]
+            or window.get("generation") != metadata.get("generation")):
+        raise ServiceError("artifact_conflict")
+    raw = base64.b64decode(window["data"], validate=True)
+    index = offset - start
+    if offset < size:
+        while index > 0 and raw[index] & 0xC0 == 0x80:
+            index -= 1
+    actual_offset = start + index
+    page_bytes = raw[index:index + limit]
+    eof = actual_offset + len(page_bytes) >= size
+    decoder = codecs.getincrementaldecoder("utf-8")("strict")
+    try:
+        decoder.decode(page_bytes, final=eof)
+        pending = decoder.getstate()[0]
+        if page_bytes and len(pending) == len(page_bytes):
+            # The caller's page is smaller than its first character. A text
+            # page may exceed that requested byte limit by at most three bytes.
+            page_bytes = raw[index:index + 4]
+            eof = actual_offset + len(page_bytes) >= size
+    except UnicodeDecodeError:
+        raise ServiceError("invalid_input", 422) from None
+    page = text_page({
+        **window, "offset": actual_offset, "data": base64.b64encode(page_bytes).decode(),
+        "eof": eof,
+    })
+    page.pop("stat_token", None)
+    page.update(
+        requested_offset=offset,
+        may_change=bool(metadata.get("may_change") or window.get("may_change")),
+    )
+    return page
 
 
 def text_page(value: dict[str, Any]) -> dict[str, Any]:

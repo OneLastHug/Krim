@@ -56,7 +56,7 @@ from krim_agent.development.file_tools import (
     implementation_digest,
     mutation_chunks,
     mutation_command,
-    text_page,
+    read_text_page,
     worker_source,
 )
 from krim_agent.development.git_operations import (
@@ -1382,10 +1382,14 @@ class DevelopmentService:
                 scope.actor, scope.environment.project_id, **parameters.model_dump(),
             ))
         if isinstance(parameters, ReadInput):
-            result_file = await self.sandbox.read_file(
-                scope.actor, scope.environment.project_id, **parameters.model_dump(),
-            )
-            return cast(JsonValue, text_page(result_file))
+            async def authorized_read(**kwargs: Any) -> dict[str, Any]:
+                return await self.sandbox.read_file(
+                    scope.actor, scope.environment.project_id, **kwargs,
+                )
+
+            return cast(JsonValue, await read_text_page(
+                authorized_read, **parameters.model_dump(),
+            ))
         if isinstance(parameters, ListInput):
             return cast(
                 JsonValue,
@@ -1602,7 +1606,11 @@ class DevelopmentService:
             ("write_stdin", StdinInput, "write", "Send terminal input or close stdin."),
             ("stop_process", ProcessInput, "write", "Stop the complete execution unit."),
             ("read", ReadInput, "read", "Read UTF-8 text with byte offset/limit and sha256. "
-             "Continue at next_offset; use sha256 for write/edit. Binary files are rejected."),
+             "Offsets inside a character align backward; offset is the actual start, "
+             "requested_offset preserves your input. Tiny pages may expand by up to 3 bytes. "
+             "Continue at next_offset; use sha256 for write/edit. An out-of-range offset "
+             "returns ok=false with a suggested_offset; correct it and retry. "
+             "Binary files are rejected."),
             ("list", ListInput, "read", "List a project directory with pagination."),
             ("find", FindInput, "read", "Find project files by glob, with bounded pagination."),
             ("search", SearchInput, "read", "Search a project file or directory, "
