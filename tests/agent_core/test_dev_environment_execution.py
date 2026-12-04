@@ -805,7 +805,17 @@ async def test_same_task_handshake_inspect_accepts_restored_empty_argv(execution
 
 @pytest.mark.asyncio
 async def test_cancel_can_clean_created_unit_after_execution_id_cas_failure(execution_env):
-    executions, _backend, _bindings, _processes, runner, _record, request, process = execution_env
+    executions, backend, _bindings, processes, runner, _record, request, process = execution_env
+    proofs = []
+
+    async def stopped(saved, status):
+        assert saved == await processes.get(process.handle.process_id)
+        assert saved.execution_id == status.execution_id
+        assert saved.handle.state == "cancelled" and status.state == "exited"
+        assert status.execution_id in runner.containers
+        proofs.append(status)
+
+    backend.on_stopped = stopped
     execution = None
     with pytest.raises(EnvironmentError, match="execution_receipt_missing"):
         async with executions.prepare(request, process.handle.process_id) as execution:
@@ -814,3 +824,4 @@ async def test_cancel_can_clean_created_unit_after_execution_id_cas_failure(exec
     status = await executions.cancel(replace(execution, attach_argv=()))
     assert status.state == "unknown"  # prepare already persisted cancellation and removed it
     assert execution.execution_id not in runner.containers
+    assert len(proofs) == 1 and proofs[0].execution_id == execution.execution_id

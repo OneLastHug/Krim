@@ -22,6 +22,7 @@ from yaml.constructor import ConstructorError
 from yaml.events import AliasEvent
 from yaml.nodes import MappingNode
 
+from krim_agent.collaboration.configuration import CollaborationConfiguration
 from krim_agent.config import DEFAULT_TOOL_PARALLELISM, Settings
 from krim_agent.contracts import ServiceError, StrictModel
 from krim_agent.development.configuration import DevelopmentConfiguration
@@ -191,6 +192,7 @@ class ServiceConfiguration:
     # Snapshots keep the env reference names, never the resolved values.
     models: Mapping[str, OpenAICompatibleConfig] = field(default_factory=dict)
     subagents: SubagentsConfiguration = field(default_factory=SubagentsConfiguration)
+    collaboration: CollaborationConfiguration = field(default_factory=CollaborationConfiguration)
 
     @property
     def ready_for_execution(self) -> bool:
@@ -218,6 +220,7 @@ class _RootConfiguration(StrictModel):
     evaluation: EvaluationConfiguration = Field(default_factory=EvaluationConfiguration)
     models: dict[str, ModelConfiguration] = Field(default_factory=dict)
     subagents: SubagentsConfiguration = Field(default_factory=SubagentsConfiguration)
+    collaboration: CollaborationConfiguration = Field(default_factory=CollaborationConfiguration)
 
     @model_validator(mode="after")
     def subagent_routes(self) -> _RootConfiguration:
@@ -616,6 +619,7 @@ def load_configuration(
             "model": root.model.model_dump(mode="json") if root.model is not None else None,
             "models": {name: route.model_dump(mode="json") for name, route in root.models.items()},
             "subagents": root.subagents.model_dump(mode="json"),
+            "collaboration": root.collaboration.model_dump(mode="json"),
             "execution": execution.model_dump(mode="json"),
             "environment": {
                 "sandbox": sandbox.model_dump(mode="json") if sandbox is not None else None,
@@ -654,6 +658,7 @@ def load_configuration(
             legacy_environment_variables=legacy,
             models=models,
             subagents=root.subagents,
+            collaboration=root.collaboration,
         )
     except ConfigurationError:
         raise

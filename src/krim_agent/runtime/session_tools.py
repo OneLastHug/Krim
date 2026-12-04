@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import select
@@ -16,6 +17,8 @@ from krim_agent.tools.pipeline import _CALL, _PRODUCER, CURRENT, _owns
 from krim_agent.tools.session import SessionToolScope
 
 if TYPE_CHECKING:
+    from sqlalchemy.ext.asyncio import AsyncConnection
+
     from krim_agent.accounts.service import IdentityService
     from krim_agent.runtime.service import RunService
     from krim_agent.storage.sqlite import SQLiteStore
@@ -30,6 +33,30 @@ class SessionToolHost:
         self.identities = identities
         self.access_policy = access_policy
         self.runtime: RunService | None = None
+        self.authorize_scope: Callable[[SessionToolScope], Awaitable[None]] | None = None
+        self.model_ready_in_transaction: (
+            Callable[[AsyncConnection, SessionToolScope], Awaitable[None]] | None
+        ) = None
+        self.environment_check: Callable[[SessionToolScope], Awaitable[None]] | None = None
+        self.environment_check_in_transaction: (
+            Callable[[AsyncConnection, SessionToolScope], Awaitable[None]] | None
+        ) = None
+        self._scope_authorizer_transaction: tuple[
+            Callable[[SessionToolScope], Awaitable[None]],
+            Callable[[AsyncConnection, SessionToolScope], Awaitable[bool | None]],
+        ] | None = None
+
+    def bind_scope_authorizer(
+        self, authorize: Callable[[SessionToolScope], Awaitable[None]], *,
+        in_transaction: Callable[[AsyncConnection, SessionToolScope], Awaitable[bool | None]],
+    ) -> None:
+        """Register equivalent authorization hooks for this host.
+
+        The transaction hook returns True only if it also checked this exact
+        scope's frozen environment on the supplied connection.
+        """
+        self.authorize_scope = authorize
+        self._scope_authorizer_transaction = (authorize, in_transaction)
 
     def _producer(self, run_id: str) -> None:
         runtime, producer = self.runtime, _PRODUCER.get()
@@ -59,11 +86,19 @@ class SessionToolHost:
         self, run_id: str, check: Callable[[], None] = lambda: None,
     ) -> SessionToolScope:
         """Host model preparation is producer-owned, without a fabricated tool call."""
+        # The full target check rebuilds tool schemas. Keep that synchronous
+        # work out of the store lock, while retaining live producer and actor
+        # checks inside the transaction and the full fence on the returned scope.
+        self._producer(run_id)
+        check()
+        scope = await self._scope(run_id, lambda: self._producer(run_id))
+
         def fence() -> None:
-            self._producer(run_id)
+            scope.check()
             check()
 
-        return await self._scope(run_id, fence)
+        fence()
+        return replace(scope, check=fence)
 
     async def policy_scope(self, run_id: str) -> SessionToolScope:
         """Host-only reevaluation of persisted parked requests, never execution.
@@ -89,6 +124,9 @@ class SessionToolHost:
         self, run_id: str, fence: Callable[[], None], *, allow_awaiting: bool = False,
     ) -> SessionToolScope:
         fence()
+        source_hook = self.authorize_scope
+        pair = self._scope_authorizer_transaction
+        source_check = (pair[1] if pair is not None and source_hook is pair[0] else None)
 
         async def read(conn: Any) -> dict[str, Any]:
             from krim_agent.storage.sessions import child_run_owner
@@ -128,9 +166,62 @@ class SessionToolHost:
             if binding is not None and binding["principal_id"] != result["owner_id"]:
                 raise ServiceError("facts_corrupt")
             result["project_id"] = binding["project_id"] if binding is not None else None
+            if self.environment_check_in_transaction is not None or source_check is not None:
+                scope = self._scope_from_record(
+                    result, run_id, fence, allow_awaiting=allow_awaiting,
+                )
+                if scope.project_id is not None and self.store.schema_version >= 19:
+                    from krim_agent.project_access.policy import resolve_project_access
+
+                    access = await resolve_project_access(conn, scope.actor, scope.project_id)
+                    access.require()
+                environment_checked = False
+                if source_check is not None:
+                    environment_checked = await source_check(conn, scope) is True
+                    scope.check()
+                if self.environment_check_in_transaction is not None and not environment_checked:
+                    await self.environment_check_in_transaction(conn, scope)
+                    scope.check()
+                result["_validated_scope"] = scope
             return result
 
         record = await self.store.work_read(read)
+        fence()
+        if self.environment_check_in_transaction is not None or source_check is not None:
+            candidate = record.get("_validated_scope")
+            if not isinstance(candidate, SessionToolScope):
+                raise ServiceError("facts_corrupt")
+            scope = candidate
+        else:
+            # Legacy hosts without the transaction hook retain their original
+            # scope/ACL path. No scope survives another call to this method.
+            scope = self._scope_from_record(
+                record, run_id, fence, allow_awaiting=allow_awaiting,
+            )
+            project_id = scope.project_id
+            if project_id is not None and self.store.schema_version >= 19:
+                from krim_agent.project_access.policy import resolve_project_access
+
+                async def project_access(conn: Any) -> None:
+                    access = await resolve_project_access(conn, scope.actor, project_id)
+                    access.require()
+
+                await self.store.work_read(project_access)
+        scope.check()
+        if self.environment_check is not None:
+            await self.environment_check(scope)
+            scope.check()
+        if (self.authorize_scope is not None
+                and not (source_check is not None and self.authorize_scope is source_hook)):
+            await self.authorize_scope(scope)
+            scope.check()
+        return scope
+
+    def _scope_from_record(
+        self, record: dict[str, Any], run_id: str, fence: Callable[[], None],
+        *, allow_awaiting: bool,
+    ) -> SessionToolScope:
+        """Validate one freshly-read record; never cache an authority decision."""
         fence()
         allowed_statuses = {"running", "awaiting"} if allow_awaiting else {"running"}
         if record["stop_requested"] or record["run_status"] not in allowed_statuses:
@@ -162,15 +253,6 @@ class SessionToolHost:
         actor.member(record["workspace_id"])
         if self.identities is not None:
             self.identities.validate(actor)
-        if record["project_id"] is not None and self.store.schema_version >= 19:
-            from krim_agent.project_access.policy import resolve_project_access
-
-            async def project_access(conn: Any) -> None:
-                access = await resolve_project_access(conn, actor, record["project_id"])
-                access.require()
-
-            await self.store.work_read(project_access)
-            fence()
         environment = getattr(current, "environment", None)
         if environment is not None and environment.project_id != record["project_id"]:
             raise ServiceError("target_binding_changed")
@@ -185,3 +267,15 @@ class SessionToolHost:
             session_id=record["session_id"], turn_id=record["turn_id"],
             run_id=run_id, project_id=record["project_id"], check=check,
         )
+
+    async def authorize_model_request(
+        self, run_id: str, check: Callable[[], None] = lambda: None,
+    ) -> None:
+        if (self.authorize_scope is not None or self.environment_check is not None
+                or self.environment_check_in_transaction is not None
+                or self.model_ready_in_transaction is not None):
+            scope = await self.by_run(run_id, check)
+            ready = self.model_ready_in_transaction
+            if ready is not None:
+                await self.store.work_read(lambda conn: ready(conn, scope))
+                scope.check()

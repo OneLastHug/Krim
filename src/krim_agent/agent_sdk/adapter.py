@@ -13,7 +13,7 @@ import time
 from collections import deque
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
-from typing import Any, cast
+from typing import Any, Literal, cast
 from uuid import uuid4
 
 import ai
@@ -46,6 +46,7 @@ from krim_agent.runtime.contracts import RunStore, settled
 from krim_agent.tools.core import Invocation
 from krim_agent.tools.executor import Admission, StartupHandoff, ToolContext, ToolExecutor
 from krim_agent.tools.input_errors import ToolInputError, blocked_batch_result
+from krim_agent.tools.outcomes import VERSION, is_fatal, model_result
 
 from .host import CURRENT_OPERATION, HostExecution, sdk_lifetime
 from .media import DEFAULT_MEDIA_LIMITS, MediaLimits, authorize_history
@@ -304,7 +305,20 @@ class _OrderedAgent(ai.Agent):
                         )
                         message = messages.Message(role="tool", parts=[result_part])
                         return events.ToolCallResult(message=message, results=message.tool_results)
-                    return cast(events.ToolCallResult, await native())
+                    resolved = cast(events.ToolCallResult, await native())
+                    if any(isinstance(item.result, dict)
+                           and item.result.get("outcome_version") == VERSION
+                           and item.result.get("status") != "ok"
+                           for item in resolved.results):
+                        parts = [item.model_copy(update={"result_kind": "error"})
+                                 if isinstance(item, messages.ToolResultPart)
+                                 and isinstance(item.result, dict)
+                                 and item.result.get("outcome_version") == VERSION
+                                 and item.result.get("status") != "ok" else item
+                                 for item in resolved.message.parts]
+                        message = resolved.message.model_copy(update={"parts": parts})
+                        return events.ToolCallResult(message=message, results=message.tool_results)
+                    return resolved
                 finally:
                     startup_lock, entry.startup_gate = entry.startup_gate, None
                     if startup_lock is not None:
@@ -732,16 +746,38 @@ class SDKAdapter:
             if receipt.identity != identity:
                 raise ValueError("operation receipt binding changed")
             if not execute:
-                if receipt.result_ref is not None and receipt.state == "completed":
-                    if self.host is not None:
-                        return await self.host.read_receipt(receipt)
-                    return await self.read_result(receipt.result_ref)
-                return {
-                    "status": "unknown",
-                    "operation_id": identity.operation_id,
-                    "state": receipt.state,
-                    "code": "operation_not_replayed",
-                }
+                if receipt.result_ref is not None:
+                    raw = (await self.host.read_receipt(receipt) if self.host is not None
+                           else await self.read_result(receipt.result_ref))
+                    observed = self._validate_result(entry, raw)
+                    return self._model_result(observed)
+                # tool_end commits before the operation's result reference. A
+                # crash between them repairs only that reference, never dispatch.
+                snapshot = await self.store.snapshot(self.run_id)
+                prior = [event for event in getattr(snapshot, "events", ())
+                         if event.kind == "tool_end"
+                         and event.data.get("call_id") == entry.invocation.call_id]
+                if prior:
+                    observed = self._validate_result(entry, prior[-1].data)
+                else:
+                    invocation = entry.invocation
+                    observed = ToolObservation(
+                        call_id=invocation.call_id,
+                        provider_call_id=invocation.provider_call_id,
+                        span_id=invocation.span_id, step_index=invocation.step_index,
+                        name=invocation.name,
+                        arguments=cast(dict[str, JsonValue],
+                                       parse_json(invocation.arguments_json)),
+                        status="unknown", executor_started=None, result_available=None,
+                        value={"operation_id": identity.operation_id, "state": receipt.state},
+                        code="operation_not_replayed", decision=entry.admission.decision,
+                        outcome_version=VERSION, failure_origin="tool",
+                        failure_disposition="model_continue",
+                    )
+                    await self.context().emit("tool_end", observed.model_dump(mode="json"))
+                await self.operations.save_receipt(self._receipt(identity, observed))
+                await self.check_stop()
+                return self._model_result(observed)
             await self.check_stop()
         if self.operations is None:
             # The existing event ledger is the operation fence for non-development
@@ -759,8 +795,10 @@ class SDKAdapter:
                             or observed.provider_call_id != entry.invocation.provider_call_id
                             or observed.step_index != entry.invocation.step_index):
                         raise ServiceError("facts_corrupt")
-                    if observed.status == "ok" and observed.result_available is True:
-                        return observed.model_dump(mode="json")
+                    observed = self._validate_result(entry, last.data)
+                    if (observed.status == "ok" and observed.result_available is True
+                            or observed.outcome_version == VERSION):
+                        return self._model_result(observed)
                 if entry.invocation.name not in INPUT_TOOLS:
                     # 已 started（intent/失败 tool_end）且拿不回旧 ok：先查宿主
                     # 持久回执；不重派副作用，不白名单普通工具。
@@ -814,19 +852,47 @@ class SDKAdapter:
         # which lookup will not dispatch again.
         if identity is not None and entry.admission.decision != "deny":
             assert self.operations is not None
-            await self.operations.save_receipt(
-                OperationReceipt(
-                    identity=identity,
-                    state="completed" if observation.status == "ok" else "unknown",
-                    result_ref=entry.invocation.call_id if observation.status == "ok" else None,
-                    error_code=observation.code,
-                )
-            )
+            await self.operations.save_receipt(self._receipt(identity, observation))
         await self.check_stop()
-        if (self.fail_on_tool_error and observation.status != "ok"
-                and entry.admission.decision != "deny"):
+        return self._model_result(observation)
+
+    def _model_result(self, observation: ToolObservation) -> dict[str, JsonValue]:
+        if observation.outcome_version == VERSION:
+            fatal = is_fatal(observation)
+        else:
+            fatal = (self.fail_on_tool_error and observation.status != "ok"
+                     and observation.decision != "deny")
+        if fatal:
             raise ServiceError(observation.code or "tool_error")
-        return observation.model_dump(mode="json")
+        return model_result(observation)
+
+    @staticmethod
+    def _receipt(identity: OperationIdentity, observed: ToolObservation) -> OperationReceipt:
+        # A failed invocation is a recorded result even when its filesystem
+        # effects remain unknown. Referencing that result permits readback only.
+        state: Literal["completed", "cancelled", "failed", "unknown"] = (
+                 "completed" if observed.status == "ok" else "cancelled"
+                 if observed.status == "cancelled" else "failed"
+                 if observed.executor_started is False or observed.result_available is True
+                 else "unknown")
+        return OperationReceipt(identity=identity, state=state,
+                                result_ref=observed.call_id, error_code=observed.code)
+
+    @staticmethod
+    def _validate_result(entry: _Entry, raw: JsonValue) -> ToolObservation:
+        try:
+            observed = ToolObservation.model_validate(raw)
+        except (ValidationError, TypeError, ValueError):
+            raise ServiceError("facts_corrupt") from None
+        invocation = entry.invocation
+        if (observed.call_id != invocation.call_id
+                or observed.name != invocation.name
+                or observed.provider_call_id != invocation.provider_call_id
+                or observed.step_index != invocation.step_index
+                or observed.span_id != invocation.span_id
+                or observed.arguments != parse_json(invocation.arguments_json)):
+            raise ServiceError("facts_corrupt")
+        return observed
 
     async def _recover_started(
         self, entry: _Entry, prior: list[Any],

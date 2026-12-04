@@ -238,6 +238,9 @@ async def start_task(
     operation = await settled(service.store._write(reserve))
     operation_id = operation["operation_id"]
     if operation["status"] in {"completed", "unknown"}:
+        after_settle = getattr(service, "resource_after_settle", None)
+        if after_settle is not None:
+            await settled(after_settle(operation_id))
         return {"operation_id": operation_id, "status": "accepted"}
     args = {
         "environment_id": operation["result"]["environment_id"],
@@ -260,6 +263,9 @@ async def start_task(
         ):
             raise ServiceError("target_binding_changed")
         scope.check()
+        before_launch = getattr(service, "resource_before_launch", None)
+        if before_launch is not None:
+            await before_launch(operation_id)
         await broker.call(
             "command_start_background",
             **args,
@@ -333,6 +339,9 @@ async def start_task(
                 ))
 
             await settled(service.store._write(reject))
+            after_settle = getattr(service, "resource_after_settle", None)
+            if after_settle is not None:
+                await settled(after_settle(operation_id))
             raise
         # An ambiguous submit is treated as an existing job and immediately stopped.
         try:
@@ -428,7 +437,11 @@ async def _settle(
         )
         return receipt
 
-    return await service.store._write(finish)
+    receipt = await service.store._write(finish)
+    after_settle = getattr(service, "resource_after_settle", None)
+    if after_settle is not None:
+        await settled(after_settle(operation_id))
+    return receipt
 
 
 async def _observe(

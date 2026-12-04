@@ -332,6 +332,14 @@ def create_app(
     from .model_gateways import mount_model_gateways
 
     mount_model_gateways(app)
+    from .execution_environments import mount_execution_environments
+
+    mount_execution_environments(app)
+    from .channels import mount_channels
+    from .collaboration import mount_collaboration
+
+    mount_collaboration(app)
+    mount_channels(app)
 
     from .context import mount_context
     from .execution_policy import mount_execution_policy

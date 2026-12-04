@@ -11,6 +11,7 @@ from krim_agent.contracts import ServiceError, fingerprint, parse_json
 from krim_agent.providers.openai_compatible import OpenAICompatibleConfig, OpenAICompatibleProvider
 from krim_agent.providers.types import ModelProvider
 from krim_agent.runtime.engine import AgentLoop
+from krim_agent.runtime.lifecycle import attach_lifecycle
 from krim_agent.runtime.sdk_loop import DevelopmentSDKLoop
 from krim_agent.runtime.service import RunBinding
 from krim_agent.sandbox.operations import SandboxOperations
@@ -40,7 +41,7 @@ class PreparedSubagents:
 
     def attach(self, runtime: Any, session_tools: Any) -> None:
         self.service.attach_runtime(runtime, session_tools)
-        runtime.lifecycle = self.service
+        attach_lifecycle(runtime, self.service)
         for adapter in self.adapters:
             adapter.runtime = runtime
 

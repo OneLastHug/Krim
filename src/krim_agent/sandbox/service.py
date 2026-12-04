@@ -9,7 +9,7 @@ import hashlib
 import time
 import uuid
 from collections.abc import Awaitable, Callable
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from pydantic import BaseModel, JsonValue, ValidationError
 from sqlalchemy import func, insert, select, update
@@ -34,6 +34,9 @@ from krim_agent.storage.sandbox_models import (
 )
 from krim_agent.storage.sqlite import SQLiteStore
 
+if TYPE_CHECKING:
+    from krim_agent.tools.executor import EffectScope
+
 
 class SandboxService:
     def __init__(
@@ -54,6 +57,9 @@ class SandboxService:
             else None
         )
         self.closed = False
+        self.resource_effect_scope: EffectScope | None = None
+        self.resource_before_launch: Callable[[str], Awaitable[None]] | None = None
+        self.resource_after_settle: Callable[[str], Awaitable[None]] | None = None
 
     async def close(self) -> None:
         self.closed = True
@@ -1009,6 +1015,8 @@ class SandboxService:
 
         original = await self._read(actor, accepted)
         if original["status"] == "completed" and project["lease_id"] is None:
+            if self.resource_after_settle is not None:
+                await settled(self.resource_after_settle(operation_id))
             return cast(dict[str, Any], original["result"]["receipt"])
         if project["lease_id"] != operation_id:
             raise ServiceError("sandbox_cleanup_required")
@@ -1059,7 +1067,10 @@ class SandboxService:
             )
             return receipt
 
-        return await settled(self.store._write(finish))
+        receipt = await settled(self.store._write(finish))
+        if self.resource_after_settle is not None:
+            await settled(self.resource_after_settle(operation_id))
+        return receipt
 
     async def download_file(
         self, actor: PrincipalContext, project_id: str, *, path: str,

@@ -1,0 +1,141 @@
+{
+  "delivery": "S7a-execution-environments-r2",
+  "scope": "independent-preview-only",
+  "schema_version": 26,
+  "contract_revision": "collaboration/1",
+  "read_model_revision": "execution-capabilities/1",
+  "parent_preview_manifest_sha256": "41d5acb59a14779ed8b36dec5dcd8e0508c16a4f9ca0b973a7597c776c8bfd3d",
+  "captures": [
+    {
+      "record": "development",
+      "path": "docs/architecture/execution-environment-unification/repair/revision-2/checks/captures-final-r7/captures/development-capabilities.json",
+      "sha256": "6bc6d80118df12f7c9e9dc9d1139be5cd465f75a8de0c3c70abc9d7515474dd6",
+      "bytes": 26364
+    },
+    {
+      "record": "sandbox",
+      "path": "docs/architecture/execution-environment-unification/repair/revision-2/checks/captures-final-r7/captures/sandbox-capabilities.json",
+      "sha256": "e1b1ae10b342bdf472ce20a44ef6584e2d9dcd29718f8b7a173ea89ced79f494",
+      "bytes": 22359
+    },
+    {
+      "record": "none",
+      "path": "docs/architecture/execution-environment-unification/repair/revision-2/checks/captures-final-r7/captures/none-capabilities.json",
+      "sha256": "a10fbbe4de2f6e21e33e627f2a9ad52684381cf225f345ae22189837722a81c6",
+      "bytes": 21488
+    },
+    {
+      "record": "gateway",
+      "path": "docs/architecture/execution-environment-unification/repair/revision-2/checks/captures-final-r7/captures/gateway-capabilities.json",
+      "sha256": "4fc7f65dc1a7da37ff2f6fa9ad8a324e48733542d82ab3fa9801251a77d04221",
+      "bytes": 19737
+    },
+    {
+      "record": "unavailable",
+      "path": "docs/architecture/execution-environment-unification/repair/revision-2/checks/captures-final-r7/captures/unavailable-capabilities.json",
+      "sha256": "be357cbedc22233277f703419d801435d17f752407724b9d722b1d56be56c1a1",
+      "bytes": 18179
+    },
+    {
+      "record": "approval",
+      "path": "docs/architecture/execution-environment-unification/repair/revision-2/checks/captures-final-r7/captures/approval-capabilities.json",
+      "sha256": "ec552e54a75bc9eec1707a99b6af53b35b46aa73f6177f0895242d156bd92cd5",
+      "bytes": 27128
+    }
+  ],
+  "notes": [
+    "Role drafts are local; model catalog and runtime values come from actual captured configuration.",
+    "tools=null inherits the source ceiling; [] is zero tools.",
+    "Peer create-agent/create-conversation/invite remain denied.",
+    "Formal frontend, existing preview styles/icons/fonts/composer and r10 fixtures are unchanged.",
+    "Standalone inlines all scripts/styles/font; zero dependency requests verified.",
+    "Execution configuration uses an exact member, session, and run match. Sample selection is independent."
+  ],
+  "files": [
+    {
+      "path": "app.js",
+      "sha256": "b19acdbfa1099eebbda0c6f8060b78015b6c3384b2fd8a15f5eb54d7a66d7057",
+      "bytes": 25472
+    },
+    {
+      "path": "assets/geist-latin.woff2",
+      "sha256": "19f9c92546aa300c312235e3125af1b81394d8db9a4bc4a425cd5b641d2d54e1",
+      "bytes": 29400
+    },
+    {
+      "path": "assets/LUCIDE-LICENSE.txt",
+      "sha256": "b495047bd93a9b06913511076f504daba17d5bbeb3e0650f3bb53a4220329c57",
+      "bytes": 3208
+    },
+    {
+      "path": "capabilities.js",
+      "sha256": "5f7eb28026c531393f82a5101395aa50dca30e5e4745735d1860ac1ee4aa7cc4",
+      "bytes": 9937
+    },
+    {
+      "path": "dialogs.js",
+      "sha256": "7b7061906714307ac1f64e112bd82db19830163156a02f9bce63cd63dc2b2d64",
+      "bytes": 24631
+    },
+    {
+      "path": "environment-data.js",
+      "sha256": "c204823962f2816ac382c6aa463fdf59840956e9001fa503a2750e6af10e25f5",
+      "bytes": 154118
+    },
+    {
+      "path": "export-standalone.cjs",
+      "sha256": "3020411d63f9f1e022a05f13d253af6bd65012cc331ed17ee980879499a2e20d",
+      "bytes": 1836
+    },
+    {
+      "path": "fixture-data.js",
+      "sha256": "bbac3acce174ee4ed706a6ef1a6fd45434c44a56309ed1685ea49a87a1d775d8",
+      "bytes": 109130
+    },
+    {
+      "path": "icons.js",
+      "sha256": "61375aa7092dd546c258e50481ba1e96a477a30306086d3b4ac3d4013f9bf9e9",
+      "bytes": 5341
+    },
+    {
+      "path": "index.html",
+      "sha256": "01f3105448813b596278ee112e2a5a5de4e56f089630a5dae159a824e1862064",
+      "bytes": 5848
+    },
+    {
+      "path": "panels.css",
+      "sha256": "6b1bd1deb75fc07741d4714c28154d45a2fabcd7ea2dfd21d42eeeccd4073b42",
+      "bytes": 12534
+    },
+    {
+      "path": "README.md",
+      "sha256": "583c5c7556ad5b1b97bc09db9f27a2b7c44feb8594b9bc5016cce020e581cf6d",
+      "bytes": 2866
+    },
+    {
+      "path": "responsive.css",
+      "sha256": "198be1b3409ed1474a570d1975c1b8e37d47a31e1b84e52e89f8eeb7bb86c34d",
+      "bytes": 2638
+    },
+    {
+      "path": "role-config.js",
+      "sha256": "e1e7936a88dd1aa36103981a8a820c86adb3f8299966528b283741f5e23b4d83",
+      "bytes": 12421
+    },
+    {
+      "path": "server.cjs",
+      "sha256": "56af331db69b3ef5081bec4e3d7e71b50bd53ddd4bbe77012445febdda3e189c",
+      "bytes": 1491
+    },
+    {
+      "path": "standalone.html",
+      "sha256": "34fa0597869067089bee9e045704a25b5f8629beb1b91fabe93bf5171d017b28",
+      "bytes": 527257
+    },
+    {
+      "path": "style.css",
+      "sha256": "6ff5183b1cd28c33b9934a50f14becde65554f7e10a6b7a11fd4c08a1ea28169",
+      "bytes": 12453
+    }
+  ]
+}

@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import Callable
-from dataclasses import replace
 from typing import Any, cast
 
 from pydantic import JsonValue
@@ -150,10 +149,6 @@ class AgentLoop:
         if self.sandbox is not None:
             scope = await self.sandbox.scope(run_id, check, execution_budget)
         policy = SDKExecutionPolicy.from_settings(self.settings)
-        if isinstance(snapshot.session_context, ChildRunContext):
-            # 子worker普通工具错误可修正：失败以工具结果返回而不是杀整棵树；
-            # 全局存储故障仍经 check_stop/healthy 拒绝继续。单代理行为不变。
-            policy = replace(policy, fail_on_tool_error=False)
         compressor: compaction.Compactor | None = None
 
         async def emit(kind: str, data: dict[str, JsonValue]) -> RunEvent:
@@ -270,6 +265,7 @@ class AgentLoop:
             await cast(SQLiteStore, self.store).work_read(
                 lambda conn: ordinary_source.verify(conn, run_id)
             )
+        authorize_request = getattr(self.session_tool_host, "authorize_model_request", None)
         await execute_sdk(SDKExecutionPlan(
             store=self.store,
             provider=self.provider,
@@ -284,6 +280,12 @@ class AgentLoop:
             emit=emit,
             check=check,
             stream_check=check_stream,
+            authorize_request=(
+                # ModelStep performs the full check before authorization and
+                # immediately after it returns, on both sides of the permit.
+                (lambda: authorize_request(run_id, check_stream))
+                if authorize_request is not None and snapshot.session_context is not None else None
+            ),
             approval_request=approval_request,
             read_result=reject_read_result,
             read_receipt=reject_read_receipt,

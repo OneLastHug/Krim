@@ -11,6 +11,14 @@ from sqlalchemy.sql.ddl import sort_tables
 from krim_agent.contracts import RunRequest, ServiceError
 from krim_agent.storage import sessions as session_sql
 from krim_agent.storage import work as work_sql
+from krim_agent.storage.channel_models import CHANNEL_TABLE_NAMES
+from krim_agent.storage.collaboration_execution_models import EXECUTION_TABLE_NAMES
+from krim_agent.storage.collaboration_models import COLLABORATION_TABLE_NAMES
+from krim_agent.storage.collaboration_resource_host_models import RESOURCE_HOST_TABLE_NAMES
+from krim_agent.storage.collaboration_resource_models import COLLABORATION_RESOURCE_TABLE_NAMES
+from krim_agent.storage.execution_environment_models import (
+    EXECUTION_ENVIRONMENT_TABLE_NAMES,
+)
 from krim_agent.storage.model_gateway_models import MODEL_GATEWAY_TABLE_NAMES
 from krim_agent.storage.models import metadata, sessions
 from krim_agent.storage.sqlite import SCHEMA_VERSION, SQLiteStore
@@ -69,6 +77,12 @@ def downgrade_to_19(path):
     """从当前完整表集逐层删除到 schema19 白名单；只读门与升级测试共用。"""
     conn = sqlite3.connect(path)
     try:
+        for name in sorted(
+            COLLABORATION_TABLE_NAMES | COLLABORATION_RESOURCE_TABLE_NAMES | CHANNEL_TABLE_NAMES
+            | RESOURCE_HOST_TABLE_NAMES | EXECUTION_TABLE_NAMES
+            | EXECUTION_ENVIRONMENT_TABLE_NAMES
+        ):
+            conn.execute(f'DROP TABLE "{name}"')
         # schema22 增量：模型网关配置域三表；回降 <=21 必须先删除。
         for name in sorted(MODEL_GATEWAY_TABLE_NAMES):
             conn.execute(f'DROP TABLE "{name}"')
@@ -163,7 +177,7 @@ async def test_fresh_store_has_current_schema_with_subagent_tables(tmp_path):
     database = tmp_path / "fresh.sqlite"
     store = await SQLiteStore.open(database)
     try:
-        assert SCHEMA_VERSION == 22
+        assert SCHEMA_VERSION >= 23
         assert store.schema_version == SCHEMA_VERSION
         assert SUBAGENT_TABLE_NAMES <= set(metadata.tables)
         assert SUBAGENT_TABLE_NAMES <= table_names(database)

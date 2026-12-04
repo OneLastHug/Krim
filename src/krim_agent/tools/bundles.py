@@ -6,7 +6,7 @@ from collections.abc import Awaitable, Callable, Iterable
 
 from krim_agent.contracts import ServiceError
 from krim_agent.tools.core import Decision, Invocation, Policy, ToolSpec
-from krim_agent.tools.executor import ToolExecutor
+from krim_agent.tools.executor import EffectScope, ToolExecutor
 from krim_agent.tools.registry import ToolRegistry
 from krim_agent.tools.session import ToolBundle
 
@@ -29,7 +29,7 @@ def policy_spec(registry: ToolRegistry, invocation: Invocation) -> ToolSpec:
 
 def compose_executor(
     base: ToolExecutor, bundles: Iterable[ToolBundle], *, guard: ModeGuard | None = None,
-    guard_confirms: bool = False,
+    guard_confirms: bool = False, effect_scope: EffectScope | None = None,
 ) -> ToolExecutor:
     base.registry.assert_current()
     specs = [spec for spec, _ in base.registry._frozen]
@@ -84,4 +84,5 @@ def compose_executor(
 
     return ToolExecutor(
         registry, policy, base.pre, base.post, middleware=base.middleware, wrap=base.wrap,
+        effect_scope=effect_scope if effect_scope is not None else base.effect_scope,
     )

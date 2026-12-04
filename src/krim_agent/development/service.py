@@ -24,7 +24,14 @@ from sqlalchemy import select
 from krim_agent.account_mcp.contracts import SecretVault
 from krim_agent.accounts.service import IdentityService
 from krim_agent.agent_sdk.host import CURRENT_OPERATION
-from krim_agent.contracts import Message, ServiceError, StrictModel, encoded, parse_json
+from krim_agent.contracts import (
+    Message,
+    ServiceError,
+    StrictModel,
+    encoded,
+    fingerprint,
+    parse_json,
+)
 from krim_agent.dev_environment.backend import DevelopmentBackend
 from krim_agent.dev_environment.execution import ContainerExecutions
 from krim_agent.dev_environment.locking import ProjectLocks
@@ -51,6 +58,7 @@ from krim_agent.development.contracts import (
 from krim_agent.development.file_tools import (
     EditInput,
     FindInput,
+    RemoveInput,
     SearchInput,
     WriteInput,
     implementation_digest,
@@ -89,6 +97,7 @@ from krim_agent.storage.preview import SQLitePreviewStore
 from krim_agent.storage.project_access import SQLiteAccessRepository
 from krim_agent.storage.sqlite import SQLiteStore
 from krim_agent.tools.core import Decision, Invocation, ToolSpec
+from krim_agent.tools.outcomes import HostToolError
 from krim_agent.tools.pipeline import CURRENT, Scope
 from krim_agent.tools.registry import ToolRegistry
 
@@ -165,8 +174,12 @@ class ShellInput(StrictModel):
     )
     secret_refs: list[str] = Field(default_factory=list, max_length=8)
 
-    _relative_cwd = field_validator("cwd")(CommandRequest.project_relative_cwd.__func__)
-    _valid_command = field_validator("command")(CommandRequest.no_nul_command.__func__)
+    _relative_cwd = field_validator("cwd")(
+        cast(Any, CommandRequest.project_relative_cwd).__func__,
+    )
+    _valid_command = field_validator("command")(
+        cast(Any, CommandRequest.no_nul_command).__func__,
+    )
 
     @model_validator(mode="after")
     def bounded_download(self) -> ShellInput:
@@ -803,16 +816,19 @@ class DevelopmentService:
         if _HOST_CLEANUP.get() and action in {"stop_run", "stop_environment", "cancel"}:
             await self.repositories.environments.resolve(request.environment)
             return
-        actor = self.identities.resolve(request.authorization.actor_id)
-        if actor.generation != request.authorization.actor_generation:
-            raise ServiceError("permission_denied")
-        project = await self.sandbox.project(
-            actor,
-            request.environment.project_id,
-            write=action in {"submit", "write_stdin", "cancel"},
-        )
-        if project["principal_id"] != request.ownership.owner_id:
-            raise ServiceError("permission_denied")
+        try:
+            actor = self.identities.resolve(request.authorization.actor_id)
+            if actor.generation != request.authorization.actor_generation:
+                raise ServiceError("permission_denied")
+            project = await self.sandbox.project(
+                actor,
+                request.environment.project_id,
+                write=action in {"submit", "write_stdin", "cancel"},
+            )
+            if project["principal_id"] != request.ownership.owner_id:
+                raise ServiceError("permission_denied")
+        except ServiceError as error:
+            raise HostToolError(error.code, error.status) from error
         if action == "submit":
             snapshot = await self.store.snapshot(request.ownership.run_id)
             if snapshot.run.stop_requested or snapshot.run.status != "running":
@@ -955,7 +971,7 @@ class DevelopmentService:
             or scope.operations is not self
             or scope.invocation != invocation
         ):
-            raise ServiceError("permission_denied")
+            raise HostToolError("permission_denied")
         scope.check()
         return scope
 
@@ -1057,10 +1073,71 @@ class DevelopmentService:
             }
         )
 
+    async def bootstrap_approval_projection(
+        self, invocation: Invocation, request: dict[str, JsonValue], intent: Any,
+    ) -> dict[str, JsonValue]:
+        """Project the fixed peer bootstrap before an SDK checkpoint exists."""
+        from krim_agent.contracts import fingerprint
+        from krim_agent.subagents.isolated_bootstrap import bootstrap_command
+        from krim_agent.subagents.workspace import WorkspaceLimits
+
+        values = {
+            "command": bootstrap_command(
+                intent.assignment.directory, WorkspaceLimits().copy_bounds(),
+            ),
+            "wait_seconds": 20,
+        }
+        shell = self.registry().get("shell")
+        if (intent.phase != "pending" or intent.run_id != invocation.run_id
+                or invocation.name != "shell"
+                or invocation.call_id != "bootstrap-" + invocation.run_id
+                or invocation.tool_hash != shell.fingerprint
+                or parse_json(invocation.arguments_json) != values):
+            raise ServiceError("permission_denied", 403)
+        run_scope = await self.scope(
+            invocation.run_id, lambda: None,
+            ExecutionBudget(asyncio.get_running_loop().time() + 30),
+        )
+        scope = run_scope.tools
+        if not isinstance(scope, DevelopmentScope):
+            raise ServiceError("workspace_contract_required")
+        if (scope.environment.project_id != intent.assignment.source_project_id
+                or scope.ownership.run_id != invocation.run_id):
+            raise ServiceError("permission_denied", 403)
+        identity = OperationIdentity(
+            operation_id="op-bootstrap-" + invocation.run_id, call_id=invocation.call_id,
+            environment=scope.environment, ownership=scope.ownership,
+            request_digest=fingerprint({
+                "name": "shell", "args": values, "tool_hash": shell.fingerprint,
+            }),
+        )
+        command = await self._command(
+            scope, ShellInput.model_validate(values), identity, cast(str, request["request_id"]),
+        )
+        projected = command_intent(command, workspace_id=scope.workspace_id)
+        scope.check()
+        return {
+            **request,
+            "workspace": {
+                "mode": "isolated_write", "phase": "prepare",
+                "directory": intent.assignment.directory, "cwd": ".",
+            },
+            "project_access": {
+                "actor_id": scope.actor.principal_id,
+                "actor_generation": scope.actor.generation,
+                "owner_id": scope.ownership.owner_id,
+                "workspace_id": scope.workspace_id,
+                "project_id": scope.environment.project_id,
+                "operation_id": identity.operation_id,
+                "action": projected.action,
+                "arguments_digest": command.authorization.arguments_digest,
+            },
+        }
+
     async def approval_projection(
         self, invocation: Invocation, request: dict[str, JsonValue]
     ) -> dict[str, JsonValue]:
-        if (invocation.name not in {"shell", "write", "edit"}
+        if (invocation.name not in {"shell", "write", "edit", "remove"}
                 and not invocation.name.startswith("git_")):
             return request
         saved = await self.store.read_checkpoint(invocation.run_id)
@@ -1099,9 +1176,12 @@ class DevelopmentService:
                 operation, git_scope, identity, cast(str, request["request_id"]),
             )
             return {**request, "project_access": cast(JsonValue, derived.approval_projection)}
-        model = {"write": WriteInput, "edit": EditInput}.get(invocation.name, ShellInput)
+        model = {"write": WriteInput, "edit": EditInput, "remove": RemoveInput}.get(
+            invocation.name, ShellInput,
+        )
         values = model.model_validate(parse_json(invocation.arguments_json))
-        shell = self._file_shell(values) if isinstance(values, (WriteInput, EditInput)) else values
+        shell = (self._file_shell(values)
+                 if isinstance(values, (WriteInput, EditInput, RemoveInput)) else values)
         command = await self._command(scope, shell, identity, cast(str, request["request_id"]))
         intent = command_intent(command, workspace_id=scope.workspace_id)
         return {
@@ -1118,7 +1198,7 @@ class DevelopmentService:
             },
         }
 
-    def _file_shell(self, values: WriteInput | EditInput) -> ShellInput:
+    def _file_shell(self, values: WriteInput | EditInput | RemoveInput) -> ShellInput:
         return ShellInput(command=mutation_command(values, self._file_worker_source),
                           timeout_seconds=None, wait_seconds=0)
 
@@ -1151,14 +1231,16 @@ class DevelopmentService:
                 )
             scope.check()
             return cast(JsonValue, result_git.model_dump(mode="json"))
-        if isinstance(parameters, (ShellInput, WriteInput, EditInput)):
+        if isinstance(parameters, (ShellInput, WriteInput, EditInput, RemoveInput)):
             identity = CURRENT_OPERATION.get()
             if identity is None or identity.call_id != invocation.call_id:
                 raise ServiceError("facts_corrupt")
             snapshot = await self.store.snapshot(invocation.run_id)
             approval = _approved_request(snapshot, invocation.call_id)
-            values = (self._file_shell(parameters)
-                      if isinstance(parameters, (WriteInput, EditInput)) else parameters)
+            values = (
+                self._file_shell(parameters)
+                if isinstance(parameters, (WriteInput, EditInput, RemoveInput)) else parameters
+            )
             request = await self._command(scope, values, identity, approval)
             await self.repositories.operations.bind_command(identity, request)
             if isinstance(parameters, ShellInput):
@@ -1312,7 +1394,7 @@ class DevelopmentService:
             if (actual.owner_id, actual.project_id, actual.environment_id, actual.generation) != (
                 expected_environment.owner_id, expected_environment.project_id,
                 expected_environment.environment_id, expected_environment.generation,
-            ):
+            ) or registered.handle.ownership.session_id != scope.ownership.session_id:
                 raise ServiceError("permission_denied", 403)
             handle = await self.register_preview(
                 scope.actor, scope.environment.project_id, parameters.process_id,
@@ -1329,6 +1411,7 @@ class DevelopmentService:
                     or (preview_record.handle.environment.environment_id
                         != scope.environment.environment_id)
                     or preview_record.handle.environment.generation != scope.environment.generation
+                    or preview_record.process.ownership.session_id != scope.ownership.session_id
                 ):
                     raise ServiceError("permission_denied", 403)
                 if isinstance(parameters, PreviewStatusInput):
@@ -1357,6 +1440,9 @@ class DevelopmentService:
             if (
                 record.handle.environment.owner_id != scope.actor.principal_id
                 or record.handle.environment.project_id != scope.environment.project_id
+                or record.handle.environment.environment_id != scope.environment.environment_id
+                or record.handle.environment.generation != scope.environment.generation
+                or record.handle.ownership.session_id != scope.ownership.session_id
             ):
                 raise ServiceError("permission_denied")
             result: BaseModel
@@ -1512,7 +1598,73 @@ class DevelopmentService:
         return data, metadata
 
     async def observe(self, invocation: Invocation) -> dict[str, JsonValue] | None:
-        return None
+        """Observe the exact admitted operation, without dispatch or receipt repair.
+
+        Terminal inspection may persist newly observed process state and invoke
+        the existing stopped-proof reconciler. It never submits/cancels a job.
+        """
+        try:
+            scope = self.current(invocation)
+            identity = CURRENT_OPERATION.get()
+            if identity is None:
+                # Read/control calls may have no effect identity. Absence is not
+                # evidence that a tool with an admitted effect never executed.
+                await self.policy(invocation)
+                scope.check()
+                return None
+            if (identity.call_id != invocation.call_id
+                    or identity.ownership != scope.ownership
+                    or identity.environment != scope.environment
+                    or identity.request_digest != fingerprint({
+                        "name": invocation.name,
+                        "args": parse_json(invocation.arguments_json),
+                        "tool_hash": invocation.tool_hash,
+                    })):
+                raise HostToolError("facts_corrupt")
+            await self.policy(invocation)
+            receipt = await self.repositories.operations.lookup(identity)
+            if receipt is None:
+                return None
+            record = await self.repositories.processes.by_operation(identity)
+            result: dict[str, JsonValue] = {
+                "operation_id": identity.operation_id,
+                "call_id": identity.call_id,
+                "operation_state": receipt.state,
+                "executor_started": None,
+                "result_available": None,
+                "output_complete": False,
+                "verification": "not_evaluated",
+            }
+            if record is not None:
+                handle = await self.terminal.inspect(record.handle)
+                handle.require_binding(record.handle)
+                await self.policy(invocation)
+                scope.check()
+                result["process_id"] = handle.process_id
+                result["process"] = handle.model_dump(mode="json")
+                result["next_action"] = "process_status/read_output"
+                try:
+                    page = await self.terminal.read_output(handle, 0)
+                except ServiceError as error:
+                    if error.code in {"not_found", "sandbox_backend_unavailable"}:
+                        result["output_error"] = error.code
+                    else:
+                        raise
+                else:
+                    if page.process_id != handle.process_id or page.cursor != 0:
+                        raise HostToolError("facts_corrupt")
+                    result["output"] = page.model_dump(mode="json")
+                    result["output_complete"] = page.eof and not page.truncated
+            # I/O above yields to revocation and rebinding. Reload both before
+            # exposing evidence; a synchronous scope check alone is insufficient.
+            await self.policy(invocation)
+            await self.repositories.operations.lookup(identity)
+            scope.check()
+            return result
+        except HostToolError:
+            raise
+        except ServiceError as error:
+            raise HostToolError(error.code, error.status, origin="observation") from error
 
     async def cleanup_run(self, run_id: str) -> None:
         try:
@@ -1620,6 +1772,9 @@ class DevelopmentService:
              "Parent directories must exist. Returns ok, size and sha256. "
              "If state=pending/unknown, "
              "use process_status/read_output and inspect the target; never repeat blindly."),
+            ("remove", RemoveInput, "write",
+             "Host artifact-action removal with an exact file hash. "
+             "Reserved for a verified workspace action; unavailable to ordinary model calls."),
             ("edit", EditInput, "write", "Replace exact text in a UTF-8 file using expected_sha256 "
              "from read. old_string must match once unless replace_all=true. "
              "Returns ok and new sha256. For pending/unknown, read the original process output "

@@ -28,6 +28,7 @@ from krim_agent.contracts import (
     RunEvent,
     ServiceError,
     ToolObservation,
+    encoded,
     fingerprint,
     parse_json,
 )
@@ -77,12 +78,32 @@ class DevelopmentSDKLoop(AgentLoop):
         media_for_run: Callable[
             [str], Callable[[list[Message]], Awaitable[list[Message]]]
         ] | None = None,
+        workspace_intent: Callable[[str], Awaitable[Any | None]] | None = None,
+        workspace_prepared: Callable[[str], Awaitable[Any | None]] | None = None,
+        complete_workspace_preparation: Callable[[str], Awaitable[Any]] | None = None,
+        bootstrap_approval_projection: Callable[
+            [Any, dict[str, JsonValue], Any], Awaitable[dict[str, JsonValue]]
+        ] | None = None,
+        workspace_action: Callable[..., Awaitable[bool]] | None = None,
+        action_approval_projection: Callable[
+            [Any, dict[str, JsonValue]], Awaitable[dict[str, JsonValue]]
+        ] | None = None,
+        workspace_recovery: Callable[..., Awaitable[Any | None]] | None = None,
+        workspace_facts: Callable[[str], Awaitable[Any]] | None = None,
     ) -> None:
         super().__init__(store, provider, executor, settings)
         self.development_scope = resolve_scope
         self.development_store = repositories
         self.development_cleanup = cleanup_run
         self.development_descriptor = descriptor
+        self.peer_workspace_intent = workspace_intent
+        self.peer_workspace_prepared = workspace_prepared
+        self.peer_workspace_complete = complete_workspace_preparation
+        self.bootstrap_approval_projection = bootstrap_approval_projection
+        self.peer_workspace_action = workspace_action
+        self.action_approval_projection = action_approval_projection
+        self.peer_workspace_recovery = workspace_recovery
+        self.peer_workspace_facts = workspace_facts
         # Wrap once here: the binding descriptor fingerprints this callable by
         # identity, so it must not be replaced per run.
         self.development_approval_projection = (
@@ -120,10 +141,13 @@ class DevelopmentSDKLoop(AgentLoop):
 
     async def _invocation_directory(self, run_id: str) -> str | None:
         snapshot = await self.store.snapshot(run_id)
-        if not isinstance(snapshot.session_context, ChildRunContext):
+        if isinstance(snapshot.session_context, ChildRunContext):
+            assignment = await self._isolated_assignment(snapshot.session_context)
+            return assignment.directory if assignment is not None else None
+        if self.peer_workspace_prepared is None:
             return None
-        assignment = await self._isolated_assignment(snapshot.session_context)
-        return assignment.directory if assignment is not None else None
+        workspace = await self.peer_workspace_prepared(run_id)
+        return workspace.assignment.directory if workspace is not None else None
 
     def _isolated_projection(
         self,
@@ -136,6 +160,38 @@ class DevelopmentSDKLoop(AgentLoop):
         arguments and an explicit workspace field.
         """
         async def project(invocation: Any, data: dict[str, JsonValue]) -> dict[str, JsonValue]:
+            if invocation.name == "workspace_action":
+                if self.action_approval_projection is None:
+                    raise ServiceError("workspace_contract_required")
+                return await self.action_approval_projection(invocation, data)
+            if self.peer_workspace_intent is not None:
+                intent = await self.peer_workspace_intent(invocation.run_id)
+                if intent is not None:
+                    if (invocation.name == "shell"
+                            and invocation.call_id == "bootstrap-" + invocation.run_id):
+                        if self.bootstrap_approval_projection is None:
+                            raise ServiceError("workspace_contract_required")
+                        return await self.bootstrap_approval_projection(invocation, data, intent)
+                    if intent.phase != "ready":
+                        recovery = (await self.peer_workspace_recovery(invocation.run_id)
+                                    if self.peer_workspace_recovery is not None else None)
+                        if recovery is None:
+                            raise ServiceError("workspace_contract_required")
+                        result = await projection(invocation, data)
+                        return {**result, "workspace": {
+                            "mode": "recovery", "directory": intent.assignment.directory,
+                            "preparation_id": intent.preparation_id,
+                        }}
+                    directory = await self._invocation_directory(invocation.run_id)
+                    if directory is None:
+                        raise ServiceError("workspace_contract_required")
+                    projected = isolate_invocation(invocation, directory)
+                    result = await projection(projected, {
+                        **data,
+                        "display_arguments": parse_json(projected.arguments_json),
+                        "workspace": {"mode": "isolated_write", "directory": directory},
+                    })
+                    return {**result, "arguments": data.get("arguments")}
             try:
                 directory = await self._invocation_directory(invocation.run_id)
             except ServiceError:
@@ -143,11 +199,12 @@ class DevelopmentSDKLoop(AgentLoop):
             if directory is None:
                 return await projection(invocation, data)
             projected = isolate_invocation(invocation, directory)
-            return await projection(projected, {
+            result = await projection(projected, {
                 **data,
-                "arguments": parse_json(projected.arguments_json),
+                "display_arguments": parse_json(projected.arguments_json),
                 "workspace": {"mode": "isolated_write", "directory": directory},
             })
+            return {**result, "arguments": data.get("arguments")}
 
         return project
 
@@ -228,8 +285,6 @@ class DevelopmentSDKLoop(AgentLoop):
             return event
 
         policy = SDKExecutionPolicy.from_settings(self.settings)
-        if child_context is not None:
-            policy = replace(policy, fail_on_tool_error=False)
         context = ToolContext(
             emit,
             _no_inprocess_wait,
@@ -238,6 +293,95 @@ class DevelopmentSDKLoop(AgentLoop):
             scope.tools,
             policy.approval_timeout,
         )
+        async def host_emit(kind: str, data: dict[str, JsonValue]) -> RunEvent:
+            return await emit(kind, {**data, "host_operation": "workspace_prepare"})
+
+        async def action_emit(kind: str, data: dict[str, JsonValue]) -> RunEvent:
+            return await emit(kind, {**data, "host_operation": "workspace_action"})
+
+        host_context = replace(context, emit=host_emit)
+        if child_context is None and self.peer_workspace_action is not None:
+            handled = await self.peer_workspace_action(
+                run_id=run_id, executor=active, context=replace(context, emit=action_emit),
+                environment=scope.environment, ownership=scope.ownership,
+                emit=action_emit, approval_request=approval_request, resume=bootstrap_resume,
+                budget=execution_budget, check=assert_target_current,
+                operations=self.development_store.operations,
+            )
+            if handled:
+                return
+        # Intent lookup settles a terminal original Run's pending preparation
+        # first. Build recovery only after that transition, including when its
+        # ordinary settlement callback has not run yet.
+        peer_intent = (
+            await self.peer_workspace_intent(run_id)
+            if child_context is None and self.peer_workspace_intent is not None else None
+        )
+        recovery = (await self.peer_workspace_recovery(run_id)
+                    if child_context is None and self.peer_workspace_recovery is not None else None)
+        if (recovery is None and peer_intent is not None
+                and peer_intent.phase in {"failed", "unknown"}
+                and self.peer_workspace_intent is not None):
+            # A completed old bootstrap may have just been certified without
+            # executing anything. Reload its now-ready registration.
+            peer_intent = await self.peer_workspace_intent(run_id)
+        if peer_intent is not None and recovery is None:
+            if self.peer_workspace_prepared is None or self.peer_workspace_complete is None:
+                raise ServiceError("workspace_contract_required")
+            if peer_intent.phase == "pending":
+                try:
+                    await prepare_isolated_workspace(
+                        run_id=run_id, store=self.store,
+                        operations=self.development_store.operations,
+                        executor=active, context=host_context,
+                        environment=scope.environment, ownership=scope.ownership,
+                        emit=host_emit, approval_request=approval_request,
+                        resume=bootstrap_resume, budget=execution_budget,
+                        assignment=peer_intent.assignment,
+                        task_id=peer_intent.preparation_id, check=assert_target_current,
+                    )
+                    peer_workspace = await self.peer_workspace_complete(run_id)
+                except ServiceError as error:
+                    from krim_agent.tools.outcomes import HostToolError, disposition
+
+                    if (isinstance(error, HostToolError)
+                            or disposition(error.code, "tool") == "host_fatal"
+                            or self.peer_workspace_recovery is None):
+                        raise
+                    recovery = await self.peer_workspace_recovery(run_id, code=error.code)
+                    if recovery is None:
+                        raise
+                    peer_workspace = None
+                    resume_for_sdk = None
+            elif peer_intent.phase == "ready":
+                peer_workspace = await self.peer_workspace_prepared(run_id)
+            else:
+                raise ServiceError("workspace_contract_required")
+            if recovery is None:
+                if (peer_workspace is None
+                        or peer_workspace.assignment != peer_intent.assignment
+                        or peer_workspace.baseline != peer_intent.baseline
+                        or peer_workspace.authority_key != peer_intent.grant_context_key
+                        or peer_workspace.environment_revision
+                        != peer_intent.environment.environment_revision):
+                    raise ServiceError("target_binding_changed")
+                assert_target_current()
+                active = isolated_executor(active, peer_workspace.assignment.directory)
+                if run_tools is not None:
+                    run_tools.executor = active
+                    run_tools._registry_hash = fingerprint(active.registry.schemas())
+        if recovery is not None:
+            from krim_agent.collaboration.workspaces.recovery import (
+                COPY_WRITE_TOOLS,
+                PROCESS_TOOLS,
+                RECOVERY_TOOLS,
+                SOURCE_READ_TOOLS,
+            )
+
+            allowed = COPY_WRITE_TOOLS | PROCESS_TOOLS | RECOVERY_TOOLS | SOURCE_READ_TOOLS
+            if run_tools is not None:
+                run_tools.visible = (allowed if run_tools.visible is None
+                                     else run_tools.visible & allowed)
         if assignment is not None and assignment.directory:
             # 先经真实准入/审批链准备副本（workspace_prepared 事件为凭），
             # 再派生重定位执行面；隔离子代理的第一个模型采样前目录已就绪。
@@ -246,10 +390,10 @@ class DevelopmentSDKLoop(AgentLoop):
                 store=self.store,
                 operations=self.development_store.operations,
                 executor=active,
-                context=context,
+                context=host_context,
                 environment=scope.environment,
                 ownership=scope.ownership,
-                emit=emit,
+                emit=host_emit,
                 approval_request=approval_request,
                 resume=bootstrap_resume,
                 budget=execution_budget,
@@ -315,7 +459,7 @@ class DevelopmentSDKLoop(AgentLoop):
             if (
                 receipt.identity.ownership != scope.ownership
                 or receipt.identity.environment != scope.environment
-                or receipt.state != "completed"
+                or receipt.state not in {"completed", "failed", "cancelled", "unknown"}
                 or receipt.result_ref is None
             ):
                 raise ServiceError("facts_corrupt")
@@ -336,8 +480,7 @@ class DevelopmentSDKLoop(AgentLoop):
             observed = ToolObservation.model_validate(event.data)
             if (
                 observed.call_id != receipt.identity.call_id
-                or observed.status != "ok"
-                or observed.result_available is not True
+                or observed.status == "ok" and observed.result_available is not True
             ):
                 raise ServiceError("facts_corrupt")
             return cast(JsonValue, observed.model_dump(mode="json"))
@@ -353,6 +496,15 @@ class DevelopmentSDKLoop(AgentLoop):
             if development_context is not None
             else list(cast(SessionContext, legacy_context).context.messages)
         )
+        if child_context is None and self.peer_workspace_facts is not None:
+            facts = await self.peer_workspace_facts(run_id)
+            if facts and (recovery is not None or facts.get("actions")):
+                initial_messages.append(Message(role="user", content=encoded({
+                    "host_operation": "workspace_recovery" if recovery is not None
+                    else "workspace_action_history", "facts": facts,
+                    "instructions": "检查原操作与当前文件，保留已确认效果。"
+                    "不得重派旧 bootstrap/action 或绕过拒绝；受管副本可获权修复或保留。",
+                })))
         # SDK resume may replay a pending approved tool before another model call.
         # Recheck the frozen source's live authorization before entering that path.
         await verify_source()
@@ -363,6 +515,7 @@ class DevelopmentSDKLoop(AgentLoop):
             if self.development_media_for_run is not None
             else None
         )
+        authorize_request = getattr(self.session_tool_host, "authorize_model_request", None)
         await execute_sdk(SDKExecutionPlan(
             store=self.store,
             provider=self.provider,
@@ -377,6 +530,12 @@ class DevelopmentSDKLoop(AgentLoop):
             emit=emit,
             check=assert_target_current,
             stream_check=check_stream,
+            authorize_request=(
+                # ModelStep retains full checks around each authorization;
+                # scope resolution only needs live runtime identity fences.
+                (lambda: authorize_request(run_id, check_stream))
+                if authorize_request is not None and snapshot.session_context is not None else None
+            ),
             approval_request=approval_request,
             read_result=unused_result,
             read_receipt=read_receipt,

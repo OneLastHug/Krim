@@ -180,6 +180,9 @@ async def execute_command(
     accepted = await settled(service.store._write(reserve))
     intent, operation_id = accepted["result"], accepted["operation_id"]
     if accepted["status"] == "completed":
+        after_settle = getattr(service, "resource_after_settle", None)
+        if after_settle is not None:
+            await settled(after_settle(operation_id))
         return cast(dict[str, Any], intent["receipt"])
     args = {
         "environment_id": intent["environment_id"],
@@ -216,6 +219,9 @@ async def execute_command(
             ):
                 raise ServiceError("target_binding_changed")
             scope.check()
+            before_launch = getattr(service, "resource_before_launch", None)
+            if before_launch is not None:
+                await before_launch(operation_id)
             submission_attempted = True
             if isinstance(values, SandboxCommand):
                 result = await broker.call(
@@ -375,6 +381,9 @@ async def execute_command(
         )
 
     await settled(service.store._write(finish))
+    after_settle = getattr(service, "resource_after_settle", None)
+    if after_settle is not None:
+        await settled(after_settle(operation_id))
     if interrupted is not None:
         raise interrupted
     scope.check()

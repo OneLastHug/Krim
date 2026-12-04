@@ -8,6 +8,7 @@ import secrets
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Protocol, cast
@@ -62,11 +63,22 @@ type ExecutionPolicyRecheck = Callable[[str, Invocation, ToolSpec], Awaitable[De
 """
 
 
+@lru_cache(maxsize=128)
+def _implementation_source(selected: Any, source: Any) -> str | None:
+    """Source lookup only; live identities/config and source digests stay checked.
+
+    Function code or class module changes select another key. Avoid filesystem
+    stat calls on every model/tool fence for the same loaded implementation.
+    """
+    return inspect.getsourcefile(selected)
+
+
 def implementation(value: object | None) -> dict[str, JsonValue]:
     if value is None:
         return {"id": "none", "version": "1", "digest": fingerprint("none")}
     selected = value if inspect.isfunction(value) else type(value)
-    path = inspect.getsourcefile(selected)
+    source = selected.__code__ if inspect.isfunction(selected) else selected.__module__
+    path = _implementation_source(cast(Any, selected), source)
     digest = (
         source_digest(path)
         if path
@@ -129,6 +141,8 @@ class RunBinding:
         )
         if loop.executor.middleware or loop.executor.wrap is not None:
             result += tuple(map(id, (*loop.executor.middleware, loop.executor.wrap)))
+        if loop.executor.effect_scope is not None:
+            result += (id(loop.executor.effect_scope),)
         from krim_agent.agent_sdk import adapter as sdk_adapter
         from krim_agent.agent_sdk import context as sdk_context
         from krim_agent.agent_sdk import host as sdk_host
@@ -167,7 +181,15 @@ class RunBinding:
             result += (id(function(loop.run)), id(loop.development_store),
                        id(function(loop.development_scope)), id(function(loop.development_cleanup)),
                        id(function(loop.development_approval_projection)),
-                       id(function(loop.development_media_for_run)))
+                       id(function(loop.development_media_for_run)),
+                       id(function(loop.peer_workspace_intent)),
+                       id(function(loop.peer_workspace_prepared)),
+                       id(function(loop.peer_workspace_complete)),
+                       id(function(loop.bootstrap_approval_projection)),
+                       id(function(loop.peer_workspace_action)),
+                       id(function(loop.action_approval_projection)),
+                       id(function(loop.peer_workspace_recovery)),
+                       id(function(loop.peer_workspace_facts)))
             result += tuple(source_digest(cast(str, module.__file__)) for module in (
                 sdk_loop, compaction, compaction_source, development_context,
             ))
@@ -210,6 +232,7 @@ class RunBinding:
             )
         from krim_agent import config as config_module
         from krim_agent.tools import executor as executor_module
+        from krim_agent.tools import outcomes as outcomes_module
         from krim_agent.tools import pipeline as pipeline_module
 
         from . import contracts as contracts_module
@@ -235,6 +258,7 @@ class RunBinding:
             engine_module,
             model_step_module,
             executor_module,
+            outcomes_module,
             pipeline_module,
         )) + (source_digest(__file__),)
         return result
@@ -1244,13 +1268,26 @@ class RunService:
         """
         snapshot = await self.store.snapshot(invocation.run_id)
         provenance: dict[str, JsonValue] = {}
+        binding = await self._binding_for_run(snapshot)
+        if binding is None:
+            raise ServiceError("target_binding_changed")
         declared = snapshot.target.get("tools")
         if isinstance(declared, list):
             for spec in declared:
                 if not isinstance(spec, dict) or spec.get("name") != invocation.name:
                     continue
                 if fingerprint(spec) != invocation.tool_hash:
-                    raise ServiceError("target_binding_changed")
+                    if not isinstance(binding.loop, DevelopmentSDKLoop):
+                        raise ServiceError("target_binding_changed")
+                    directory = await binding.loop._invocation_directory(invocation.run_id)
+                    if directory is None:
+                        raise ServiceError("target_binding_changed")
+                    from krim_agent.subagents.isolated_tools import isolated_registry
+
+                    derived = isolated_registry(binding.loop.executor.registry, directory)
+                    live = derived.get(invocation.name)
+                    if live.fingerprint != invocation.tool_hash:
+                        raise ServiceError("target_binding_changed")
                 if "risk" in spec:
                     provenance["risk"] = spec["risk"]
                 if isinstance(spec.get("source"), dict):

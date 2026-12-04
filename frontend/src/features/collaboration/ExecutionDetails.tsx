@@ -1,0 +1,629 @@
+// S7b 成员执行详情：只读 v2 能力视图 + 投递状态 + 停止/审批/交互答复。
+// 身份不匹配一律清空并显示服务端错误；能力视图 owner-only，被动成员看到投递状态与无权提示，
+// 不回退到其他记录。launch.run_id 即使完成后仍为 null（r10 捕获），须经 turn 端点解析，不猜测。
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { request } from "../../api";
+import { chatReason } from "../../lib/copy";
+import { memberTitle, subagentState, type SubagentMember } from "../../lib/subagent-contracts";
+import { parseInteractionState, type InteractionAnswerBody, type InteractionCancelBody, type InteractionRequest, type InteractionState } from "../../lib/interaction-contracts";
+import { UserQuestion } from "../../components/UserQuestion";
+import { Button } from "../../components/ui/button";
+import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "../../components/ui/dialog";
+import { SubagentStatus } from "../../components/SubagentPanel";
+
+export interface ExecutionDetailsProps {
+  apiKey: string;
+  workspace: string;
+  roomId: string;
+  memberId: string;
+  memberName: string;
+  canWrite: boolean;
+  canApprove?: boolean;
+  refresh: number;
+  onClose: () => void;
+  onChanged: () => void;
+  onTrace?: (sessionId: string, turnId: string) => void;
+}
+
+export interface MemberLaunch {
+  deliveryId: string;
+  status: string;
+  code: string | null;
+  sessionId: string;
+  turnId: string;
+  runId: string | null;
+}
+
+export interface CapabilityToolRow {
+  name: string;
+  eligible: boolean;
+  unavailableReason: string | null;
+  approval: string | null;
+}
+
+export interface CapabilityRecord {
+  schemaVersion: string;
+  sessionId: string;
+  runId: string | null;
+  projectId: string | null;
+  environment: Record<string, unknown> | null;
+  environmentLabel: string;
+  environmentReason: string | null;
+  bindingError: string | null;
+  sourceError: string | null;
+  roleVersion: number | null;
+  configuredRoleName: string | null;
+  rolePrompt: string | null;
+  configuredModel: Record<string, unknown> | null;
+  modelSource: string;
+  sessionModel: Record<string, unknown> | null;
+  runModel: Record<string, unknown> | null;
+  runStatus: string | null;
+  contextPolicy: Record<string, unknown> | null;
+  environmentTools: string[];
+  roleCeiling: string[] | null;
+  sourceCeiling: string[] | null;
+  eligible: string[];
+  tools: CapabilityToolRow[];
+  lastRequestTools: string[] | null;
+  pending: { callId: string; requestId: string; name: string; arguments: unknown; argumentsHash: string | null; toolHash: string | null }[];
+  executionPolicy: string;
+}
+
+interface DeliveryPage {
+  entries: { id: string; targetId: string; status: string; code: string | null; launch: { sessionId: string; turnId: string; runId: string | null } | null }[];
+  complete: boolean;
+}
+
+interface SubagentPageResult {
+  members: SubagentMember[];
+  truncated: boolean;
+}
+
+type Failure = { code: string | null; text: string };
+
+const statusLabels: Record<string, string> = {
+  queued: "排队中", held: "已暂存", running: "执行中", waiting_input: "等待输入",
+  waiting_child: "等待子代理", waiting_resource: "等待资源",
+  completed: "已完成", failed: "失败", cancelled: "已停止",
+};
+
+const stateLabels: Record<string, string> = {
+  running: "运行中", approval: "等待批准", completed: "已完成", error: "失败", idle: "空闲", closed: "已关闭",
+};
+
+const terminalStatuses = ["completed", "failed", "cancelled"];
+
+const reasonLabels: Record<string, string> = {
+  model_images_unavailable: "所选模型未开启图像能力", feature_not_enabled: "功能未启用",
+  not_provided_by_environment: "当前环境不提供", project_not_associated: "未关联项目",
+  role_excluded: "角色未允许", source_not_authorized: "来源未授权",
+  delegation_not_authorized: "未获子代理委派", peer_management_not_delegated: "未向群内成员开放管理",
+  requires_mcp_resource_source: "需要 MCP 资源来源", mcp_connection_not_opened: "MCP 连接未打开",
+  web_service_not_configured: "Web 服务未配置", project_readonly: "项目只允许读取",
+  environment_binding_changed: "环境绑定已变更，请使用新会话", environment_not_configured: "环境未配置",
+  environment_not_prepared: "项目环境尚未准备", environment_not_ready: "环境当前不可执行",
+  environment_project_not_ready: "项目尚未就绪", permission_denied: "当前来源无权执行",
+  requires_runtime_recheck: "历史记录，需运行时复核后才能执行", cancelled: "执行已停止",
+};
+
+const selectionSources: Record<string, string> = { project: "项目默认", session: "会话明确选择", host: "宿主默认" };
+const modelSources: Record<string, string> = {
+  role: "角色指定", session: "会话指定", account_default: "账号默认", frozen: "按冻结选择", host: "宿主模型",
+};
+const policies: Record<string, string> = { manual: "逐次确认", auto: "按现有会话规则", bypass: "按来源授权执行" };
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function text(value: unknown): string | null {
+  return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+function list(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
+}
+
+function failure(error: unknown, ownerOnly = false): Failure {
+  if (error instanceof Error && error.message === "记录格式无效") {
+    return { code: null, text: "服务端返回的记录格式无效，已停止显示。" };
+  }
+  const code = error instanceof Error && "code" in error && typeof (error as { code: unknown }).code === "string"
+    ? (error as { code: string }).code : null;
+  if (ownerOnly && (code === "not_found" || code === "permission_denied")) {
+    return { code, text: "当前身份无权读取此执行记录。" };
+  }
+  return { code, text: chatReason(error) };
+}
+
+// r10 实际捕获：target 是 {agent_id, version}；兼容 ParticipantRef 形状的 {kind, id}。
+function targetId(target: Record<string, unknown>): string | null {
+  if (typeof target.agent_id === "string" && typeof target.version === "number") return target.agent_id;
+  if (typeof target.kind === "string" && typeof target.id === "string") return target.id;
+  return null;
+}
+
+export function parseDeliveries(value: unknown): DeliveryPage {
+  if (!Array.isArray(value)) throw new Error("记录格式无效");
+  const entries: DeliveryPage["entries"] = [];
+  for (const raw of value) {
+    if (!isRecord(raw)) throw new Error("记录格式无效");
+    const id = text(raw.id);
+    const status = text(raw.status);
+    const target = isRecord(raw.target) ? raw.target : null;
+    const owner = target ? targetId(target) : null;
+    if (!id || !status || !owner) throw new Error("记录格式无效");
+    const launch = raw.launch;
+    if (launch === null || launch === undefined) {
+      entries.push({ id, targetId: owner, status, code: text(raw.code), launch: null });
+      continue;
+    }
+    if (!isRecord(launch) || typeof launch.session_id !== "string" || typeof launch.turn_id !== "string"
+      || !(typeof launch.run_id === "string" || launch.run_id === null)) throw new Error("记录格式无效");
+    entries.push({
+      id, targetId: owner, status, code: text(raw.code),
+      launch: { sessionId: launch.session_id, turnId: launch.turn_id, runId: launch.run_id },
+    });
+  }
+  return { entries, complete: value.length < 200 };
+}
+
+// GET /sessions/{sid}/turns/{tid} 的 TurnView（r10 捕获形状）。
+export function parseTurn(value: unknown): { turnId: string; sessionId: string; status: string; runId: string | null } {
+  if (!isRecord(value) || typeof value.id !== "string" || typeof value.session_id !== "string") throw new Error("记录格式无效");
+  return {
+    turnId: value.id, sessionId: value.session_id,
+    status: typeof value.status === "string" ? value.status : "",
+    runId: typeof value.run_id === "string" && value.run_id.length > 0 ? value.run_id : null,
+  };
+}
+
+export function parseCapability(value: unknown): CapabilityRecord {
+  if (!isRecord(value) || value.schema_version !== "execution-capabilities/1"
+    || typeof value.session_id !== "string") throw new Error("记录格式无效");
+  if (!Array.isArray(value.tools)) throw new Error("记录格式无效");
+  const tools: CapabilityToolRow[] = value.tools.map(row => {
+    if (!isRecord(row) || typeof row.name !== "string" || typeof row.eligible !== "boolean") throw new Error("记录格式无效");
+    return {
+      name: row.name, eligible: row.eligible,
+      unavailableReason: text(row.unavailable_reason), approval: text(row.approval),
+    };
+  });
+  const environment = isRecord(value.environment) ? value.environment : null;
+  const role = isRecord(value.role) ? value.role : null;
+  const roleAgent = role && isRecord(role.agent) ? role.agent : null;
+  const configuredRole = isRecord(value.configured_role) ? value.configured_role : null;
+  const lastRequest = isRecord(value.last_model_request_tools) ? value.last_model_request_tools : null;
+  const pending = Array.isArray(value.pending_approvals) ? value.pending_approvals.map(row => {
+    if (!isRecord(row) || typeof row.name !== "string" || typeof row.call_id !== "string"
+      || typeof row.request_id !== "string") throw new Error("记录格式无效");
+    return {
+      callId: row.call_id, requestId: row.request_id, name: row.name,
+      arguments: row.arguments ?? null,
+      argumentsHash: text(row.arguments_hash), toolHash: text(row.tool_hash),
+    };
+  }) : [];
+  const ceiling = (input: unknown): string[] | null => input === null ? null : list(input);
+  return {
+    schemaVersion: value.schema_version,
+    sessionId: value.session_id,
+    runId: typeof value.run_id === "string" ? value.run_id : null,
+    projectId: typeof value.project_id === "string" ? value.project_id : null,
+    environment, environmentLabel: typeof value.environment_label === "string" ? value.environment_label : "历史冻结运行环境",
+    environmentReason: text(value.environment_unavailable_reason),
+    bindingError: text(value.binding_error), sourceError: text(value.source_error),
+    roleVersion: roleAgent && typeof roleAgent.version === "number" ? roleAgent.version : null,
+    configuredRoleName: configuredRole && typeof configuredRole.name === "string" ? configuredRole.name : null,
+    rolePrompt: role && typeof role.role_prompt === "string" ? role.role_prompt
+      : configuredRole && typeof configuredRole.role_prompt === "string" ? configuredRole.role_prompt : null,
+    configuredModel: isRecord(value.configured_model) ? value.configured_model : null,
+    modelSource: typeof value.model_source === "string" ? value.model_source : "",
+    sessionModel: isRecord(value.session_frozen_model) ? value.session_frozen_model : null,
+    runModel: isRecord(value.run_frozen_model) ? value.run_frozen_model : null,
+    runStatus: typeof value.run_status === "string" ? value.run_status : null,
+    contextPolicy: isRecord(value.context) && isRecord(value.context.policy) ? value.context.policy : null,
+    environmentTools: list(value.environment_tools),
+    roleCeiling: ceiling(value.role_tool_ceiling), sourceCeiling: ceiling(value.source_tool_ceiling),
+    eligible: list(value.policy_eligible_tools),
+    tools,
+    lastRequestTools: lastRequest && Array.isArray(lastRequest.tools)
+      ? lastRequest.tools.flatMap(row => isRecord(row) && typeof row.name === "string" ? [row.name] : []) : null,
+    pending,
+    executionPolicy: typeof value.execution_policy === "string" ? value.execution_policy : "",
+  };
+}
+
+export function parseSubagents(value: unknown): SubagentPageResult {
+  if (!isRecord(value) || !Array.isArray(value.subagents)) throw new Error("记录格式无效");
+  const members: SubagentMember[] = value.subagents.map(row => {
+    if (!isRecord(row) || typeof row.agent_id !== "string" || typeof row.path !== "string"
+      || typeof row.status !== "string" || typeof row.role !== "string" || typeof row.revision !== "number"
+      || typeof row.tree_id !== "string" || typeof row.depth !== "number" || typeof row.profile !== "string"
+      || typeof row.provider !== "string") throw new Error("记录格式无效");
+    return row as unknown as SubagentMember;
+  });
+  return {
+    members,
+    truncated: typeof value.next_after_path === "string" && value.next_after_path.length > 0,
+  };
+}
+
+function reasonLabel(code: string | null): string {
+  return code ? reasonLabels[code] ?? code : "";
+}
+
+function modelText(value: Record<string, unknown> | null): string {
+  if (!value) return "尚未运行";
+  const selection = isRecord(value.selection) ? value.selection : null;
+  const model = typeof value.model === "string" ? value.model
+    : selection && typeof selection.model_id === "string" ? selection.model_id : "宿主模型未声明标识";
+  const level = typeof value.reasoning_effort === "string" ? value.reasoning_effort
+    : selection && typeof selection.reasoning_level === "string" ? selection.reasoning_level : "";
+  return model + (level ? " · " + level : "");
+}
+
+function selectionText(value: Record<string, unknown> | null): string {
+  if (!isRecord(value)) return "跟随账号默认；无默认时使用宿主模型";
+  const gateway = typeof value.gateway_id === "string" ? value.gateway_id : "";
+  const model = typeof value.model_id === "string" ? value.model_id : "";
+  const level = typeof value.reasoning_level === "string" ? value.reasoning_level : "";
+  return [gateway, model, level].filter(Boolean).join(" / ") || "跟随账号默认；无默认时使用宿主模型";
+}
+
+function namesLine(value: string[] | null): string {
+  if (value === null) return "不额外收窄来源授权";
+  if (!value.length) return "不允许模型工具";
+  return value.join("、");
+}
+
+function count(value: unknown): string {
+  return typeof value === "number" ? value.toLocaleString("en-US") : "—";
+}
+
+function Facts({ rows }: { rows: [string, string][] }) {
+  return <dl className="grid grid-cols-[minmax(7em,auto)_1fr] gap-x-4 gap-y-1.5 text-sm">
+    {rows.map(([name, value]) => <div key={name} className="col-span-2 grid grid-cols-subgrid">
+      <dt className="text-muted-foreground">{name}</dt>
+      <dd className="break-all">{value}</dd>
+    </div>)}
+  </dl>;
+}
+
+function Section({ title, children }: { title: string; children: ReactNode }) {
+  return <section className="mt-4 border-t pt-3">
+    <h3 className="mb-2 text-sm font-medium">{title}</h3>
+    {children}
+  </section>;
+}
+
+const EMPTY_LAUNCH: MemberLaunch = { deliveryId: "", status: "", code: null, sessionId: "", turnId: "", runId: null };
+
+export default function ExecutionDetails({ apiKey, workspace, roomId, memberId, memberName, canWrite, canApprove = canWrite, refresh, onClose, onChanged, onTrace }: ExecutionDetailsProps) {
+  const [error, setError] = useState<Failure | null>(null);
+  const [launches, setLaunches] = useState<MemberLaunch[] | null>(null);
+  const [selected, setSelected] = useState(0);
+  const [runId, setRunId] = useState<string | null>(null);
+  const [runResolved, setRunResolved] = useState(false);
+  const [record, setRecord] = useState<CapabilityRecord | null>(null);
+  const [subagents, setSubagents] = useState<SubagentMember[] | null>(null);
+  const [subagentError, setSubagentError] = useState<string | null>(null);
+  const [subagentsTruncated, setSubagentsTruncated] = useState(false);
+  const [interactions, setInteractions] = useState<InteractionState | null>(null);
+  const [interactionError, setInteractionError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [stopping, setStopping] = useState(false);
+  const [stopError, setStopError] = useState<string | null>(null);
+  const scope = `${apiKey}\u0000${workspace}\u0000${roomId}\u0000${memberId}`;
+  const scopeRef = useRef(scope);
+  scopeRef.current = scope;
+  const generation = useRef(0);
+  const active = useRef<AbortController | null>(null);
+  const current = launches !== null && selected >= 0 && selected < launches.length ? launches[selected]! : EMPTY_LAUNCH;
+
+  function clear() {
+    setError(null); setRunId(null); setRunResolved(false); setRecord(null); setSubagents(null);
+    setSubagentError(null); setSubagentsTruncated(false); setInteractions(null);
+    setInteractionError(null); setActionError(null); setStopError(null);
+  }
+
+  const begin = useCallback(() => {
+    active.current?.abort();
+    const controller = new AbortController();
+    active.current = controller;
+    const gen = ++generation.current;
+    return { controller, live: () => !controller.signal.aborted && generation.current === gen && scopeRef.current === scope };
+  }, [scope]);
+
+  const loadDetail = useCallback(async (launch: MemberLaunch, signal: AbortSignal, live: () => boolean) => {
+    clear();
+    let resolved = launch.runId;
+    try {
+      // r10 捕获：完成的 launch.run_id 仍为 null；从精确 turn 解析运行，不用其他运行猜。
+      if (!resolved) {
+        const raw = await request(`/v2/workspaces/${encodeURIComponent(workspace)}/sessions/${encodeURIComponent(launch.sessionId)}/turns/${encodeURIComponent(launch.turnId)}`, apiKey, undefined, signal);
+        const turn = parseTurn(raw);
+        if (!live()) return;
+        if (turn.sessionId !== launch.sessionId || turn.turnId !== launch.turnId) {
+          setError({ code: "invalid_record", text: "返回的执行轮次与所选投递不一致，已停止显示。" });
+          return;
+        }
+        resolved = turn.runId;
+      }
+      if (!resolved) {
+        setRunId(null); setRunResolved(true);
+        return;
+      }
+      setRunId(resolved); setRunResolved(true);
+      const raw = await request(`/v2/workspaces/${encodeURIComponent(workspace)}/sessions/${encodeURIComponent(launch.sessionId)}/execution-environment?run_id=${encodeURIComponent(resolved)}`, apiKey, undefined, signal);
+      const parsed = parseCapability(raw);
+      if (!live()) return;
+      // 服务端 owner 判定之外，客户端再核对会话与运行身份完全一致。
+      if (parsed.sessionId !== launch.sessionId || (parsed.runId ?? "") !== resolved) {
+        setRecord(null);
+        setError({ code: "invalid_record", text: "返回记录与所选执行不一致，已停止显示。" });
+        return;
+      }
+      setRecord(parsed);
+    } catch (requestError) {
+      if (!live()) return;
+      setRunId(resolved); setRunResolved(Boolean(resolved));
+      setRecord(null);
+      setError(failure(requestError, true));
+      return;
+    }
+    try {
+      const page = await request(`/v2/workspaces/${encodeURIComponent(workspace)}/sessions/${encodeURIComponent(launch.sessionId)}/subagents?limit=50`, apiKey, undefined, signal);
+      const result = parseSubagents(page);
+      if (!live()) return;
+      setSubagents(result.members);
+      setSubagentsTruncated(result.truncated);
+    } catch (requestError) {
+      if (!live()) return;
+      setSubagents(null); setSubagentsTruncated(false);
+      setSubagentError(failure(requestError).text);
+    }
+    try {
+      const raw = await request(`/v2/workspaces/${encodeURIComponent(workspace)}/sessions/${encodeURIComponent(launch.sessionId)}/interactions`, apiKey, undefined, signal);
+      const state = parseInteractionState(raw);
+      if (!live()) return;
+      setInteractions({ ...state, pending: state.pending.filter(item => item.session_id === launch.sessionId && item.turn_id === launch.turnId && item.run_id === resolved) });
+    } catch (requestError) {
+      if (!live()) return;
+      setInteractions(null);
+      setInteractionError(failure(requestError).text);
+    }
+  }, [apiKey, workspace]);
+
+  const load = useCallback(async (pick = 0) => {
+    const { controller, live } = begin();
+    clear();
+    setLaunches(null); setSelected(0);
+    try {
+      const entries: DeliveryPage["entries"] = [];
+      let after = "";
+      for (let page = 0; ; page++) {
+        const raw = await request(`/v2/workspaces/${encodeURIComponent(workspace)}/collaboration/conversations/${encodeURIComponent(roomId)}/deliveries?after_id=${encodeURIComponent(after)}&limit=200`, apiKey, undefined, controller.signal);
+        const result = parseDeliveries(raw);
+        entries.push(...result.entries);
+        if (result.complete || page >= 24) break;
+        after = result.entries.at(-1)!.id;
+      }
+      if (!live()) return;
+      // 服务端按 id 升序返回；倒序后最新投递排第一。只取本成员的投递，绝不混入其他成员的记录。
+      const mine: MemberLaunch[] = entries
+        .filter(entry => entry.targetId === memberId && entry.launch !== null)
+        .map(entry => ({ deliveryId: entry.id, status: entry.status, code: entry.code, ...entry.launch! }))
+        .reverse();
+      setLaunches(mine);
+      if (!mine.length) return;
+      const index = Math.min(pick, mine.length - 1);
+      setSelected(index);
+      await loadDetail(mine[index]!, controller.signal, live);
+    } catch (requestError) {
+      if (!live()) return;
+      setLaunches(null);
+      setError(failure(requestError));
+    }
+  }, [apiKey, workspace, roomId, memberId, begin, loadDetail]);
+
+  useEffect(() => {
+    clear();
+    void load(0);
+    return () => { active.current?.abort(); };
+  }, [load, refresh]);
+
+  function sessionBase() {
+    return `/v2/workspaces/${encodeURIComponent(workspace)}/sessions/${encodeURIComponent(current.sessionId)}`;
+  }
+
+  async function control(call: () => Promise<unknown>, marker: string) {
+    if (busy || !canWrite) return;
+    setBusy(true); setActionError(null);
+    try {
+      await call();
+      onChanged();
+      await load(selected);
+    } catch (requestError) {
+      setActionError(`${marker}未完成：${failure(requestError).text}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function stop() {
+    if (!current.deliveryId || stopping || !canWrite) return;
+    setStopping(true); setStopError(null);
+    try {
+      await request(`/v2/workspaces/${encodeURIComponent(workspace)}/collaboration/conversations/${encodeURIComponent(roomId)}/deliveries/${encodeURIComponent(current.deliveryId)}/cancel`, apiKey, {});
+      onChanged();
+      await load(selected);
+    } catch (requestError) {
+      setStopError(failure(requestError).text);
+    } finally {
+      setStopping(false);
+    }
+  }
+
+  async function replyApproval(item: CapabilityRecord["pending"][number], allow: boolean, scopeSession: boolean) {
+    if (!canApprove || !record || !current.turnId || !item.argumentsHash || !item.toolHash) return;
+    const requestKey = crypto.randomUUID();
+    await control(() => request(`${sessionBase()}/turns/${encodeURIComponent(current.turnId)}/approvals/${encodeURIComponent(item.requestId)}`, apiKey, {
+      request_key: requestKey, call_id: item.callId,
+      arguments_hash: item.argumentsHash ?? "", tool_hash: item.toolHash ?? "",
+      allow, ...(allow && scopeSession ? { scope: "session" } : {}),
+    }), "审批答复");
+  }
+
+  async function answerInteraction(item: InteractionRequest, body: Record<string, unknown>) {
+    await control(() => request(`${sessionBase()}/interactions/${encodeURIComponent(item.id)}/answer`, apiKey, {
+      request_key: crypto.randomUUID(), expected_revision: item.revision, ...body,
+    }), "交互答复");
+  }
+
+  async function replyToQuestion(item: InteractionRequest, action: "answer" | "cancel", body: InteractionAnswerBody | InteractionCancelBody) {
+    if (!canWrite || item.session_id !== current.sessionId || item.turn_id !== current.turnId || item.run_id !== runId) return;
+    await request(`${sessionBase()}/interactions/${encodeURIComponent(item.id)}/${action}`, apiKey, body);
+    onChanged();
+  }
+
+  function select(index: number) {
+    const launch = launches?.[index];
+    if (!launch) return;
+    setSelected(index);
+    const { controller, live } = begin();
+    void loadDetail(launch, controller.signal, live);
+  }
+
+  const issue = record ? reasonLabel(record.bindingError ?? record.sourceError ?? record.environmentReason) : "";
+  const rows: [string, string][] = record ? [
+    ["会话 ID", record.sessionId],
+    ["运行 ID", record.runId ?? "尚未运行"],
+    ["关联项目", record.projectId ?? "未关联项目"],
+    ["实际运行环境", record.environmentLabel],
+    ["环境选择来源", record.environment && typeof record.environment.selection_source === "string"
+      ? selectionSources[record.environment.selection_source] ?? "历史冻结" : "历史冻结"],
+    ["环境绑定修订", record.environment && typeof record.environment.revision === "number" ? String(record.environment.revision) : "—"],
+    ["配置模型", selectionText(record.configuredModel)],
+    ["模型继承来源", modelSources[record.modelSource] ?? "—"],
+    ["会话冻结模型", modelText(record.sessionModel)],
+    ["运行实际冻结模型", modelText(record.runModel)],
+    ["当前角色", record.configuredRoleName ?? "Code 会话"],
+    ["冻结角色版本", record.roleVersion !== null ? "v" + record.roleVersion : "Code 会话"],
+    ["环境支持工具", record.environmentTools.length + " 项"],
+    ["运行角色上限", namesLine(record.roleCeiling)],
+    ["来源工具上限", namesLine(record.sourceCeiling)],
+    ["策略允许范围", record.eligible.length + " 项"],
+    ["最近模型请求", record.lastRequestTools !== null ? record.lastRequestTools.length + " 个工具定义" : "尚无模型请求"],
+    ["审批策略", policies[record.executionPolicy] ?? record.executionPolicy],
+  ] : [];
+
+  return <Dialog open onOpenChange={open => { if (!open) onClose(); }}>
+    <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-2xl" aria-labelledby="collab-execution-title" aria-describedby="collab-execution-description">
+      <DialogHeader>
+        <DialogTitle id="collab-execution-title">{memberName} · 执行环境与能力</DialogTitle>
+        <p id="collab-execution-description" className="text-muted-foreground text-sm">显示该成员在此会话中的执行配置记录。</p>
+      </DialogHeader>
+      {error && <div className="text-destructive text-sm" role="alert">{error.text}{error.code && <code className="ml-2">{error.code}</code>}</div>}
+      {launches !== null && !launches.length && <p className="text-muted-foreground text-sm" role="status">该成员还没有已启动的执行记录。</p>}
+      {launches !== null && launches.length > 1 && <div className="mt-3">
+        <label className="text-muted-foreground text-sm" htmlFor="collab-execution-select">执行记录</label>
+        <select id="collab-execution-select" className="mt-1 w-full rounded-md border bg-transparent p-2 text-sm" value={selected} onChange={event => select(Number(event.target.value))}>
+          {launches.map((launch, index) => <option key={launch.deliveryId} value={index}>
+            {statusLabels[launch.status] ?? launch.status}{launch.runId ? " · " + launch.runId.slice(0, 8) : ""}
+          </option>)}
+        </select>
+      </div>}
+      {launches !== null && launches.length > 0 && runResolved && !runId && !error
+        ? <p className="mt-3 text-muted-foreground text-sm" role="status">投递已启动，运行尚未开始；开始后此处显示配置记录。</p>
+        : null}
+      {launches === null && !error && <p role="status">正在读取执行记录…</p>}
+      {record && <>
+        {issue && <div className="text-destructive text-sm" role="alert">{issue}</div>}
+        {actionError && <div className="text-destructive text-sm" role="alert">{actionError}</div>}
+        <div className="mt-3"><Facts rows={rows}/></div>
+        {record.rolePrompt && <Section title="冻结角色提示词"><p className="whitespace-pre-wrap break-words text-sm">{record.rolePrompt}</p></Section>}
+        {record.pending.length > 0 && <Section title="等待审批">
+          <p className="text-muted-foreground mb-2 text-sm">此请求等待原会话中的人工批复；答复需要审批能力，由服务端核验。</p>
+          {record.pending.map(item => <div key={item.requestId} className="mb-2">
+            <p>{item.name}</p>
+            <pre className="overflow-x-auto rounded-md bg-muted p-2 text-xs">{JSON.stringify(item.arguments, null, 2)}</pre>
+            <div className="mt-1 flex gap-2">
+              <Button variant="outline" size="sm" disabled={busy || !canWrite || !canApprove || !item.argumentsHash || !item.toolHash} onClick={() => void replyApproval(item, true, false)}>允许一次</Button>
+              <Button variant="outline" size="sm" disabled={busy || !canWrite || !canApprove || !item.argumentsHash || !item.toolHash} onClick={() => void replyApproval(item, true, true)}>允许本会话</Button>
+              <Button variant="outline" size="sm" disabled={busy || !canWrite || !canApprove || !item.argumentsHash || !item.toolHash} onClick={() => void replyApproval(item, false, false)}>拒绝</Button>
+            </div>
+          </div>)}
+        </Section>}
+        <Section title="等待回答">
+          {interactionError && <p className="text-destructive text-sm" role="alert">{interactionError}</p>}
+          {interactions === null && !interactionError && <p className="text-muted-foreground text-sm">正在读取等待回答的请求…</p>}
+          {interactions && !interactionError && interactions.pending.length === 0
+            ? <p className="text-muted-foreground text-sm">这次执行没有等待回答的问题。</p> : null}
+          {interactions?.pending.map(item => item.kind === "user_input" ? <UserQuestion key={item.id} request={item} disabled={busy || !canWrite}
+            onAnswer={(request, body) => replyToQuestion(request, "answer", body)}
+            onCancel={(request, body) => replyToQuestion(request, "cancel", body)}/>
+            : <div key={item.id} className="mb-3 rounded-md border p-2">
+              <p className="text-sm font-medium">计划确认</p>
+              <pre className="mt-1 overflow-x-auto rounded-md bg-muted p-2 text-xs">{item.payload.plan}</pre>
+              <div className="mt-2 flex flex-wrap gap-2">
+                <Button variant="outline" size="sm" disabled={busy || !canWrite} onClick={() => void answerInteraction(item, { answers: [], confirmed: true })}>确认执行</Button>
+                <Button variant="outline" size="sm" disabled={busy || !canWrite} onClick={() => void answerInteraction(item, { answers: [], confirmed: false })}>保持计划</Button>
+              </div>
+            </div>)}
+        </Section>
+        <Section title="会话上下文">
+          {record.contextPolicy ? <Facts rows={[
+            ["上下文上限", count(record.contextPolicy.max_tokens) + " tokens"],
+            ["压缩触发", count(record.contextPolicy.compaction_trigger_tokens) + " tokens"],
+            ["保留输出", count(record.contextPolicy.reserved_output_tokens) + " tokens"],
+            ["字节 / 消息上限", count(record.contextPolicy.max_bytes) + " / " + count(record.contextPolicy.max_messages)],
+            ["计数器", typeof record.contextPolicy.counter_version === "string" ? record.contextPolicy.counter_version : "—"],
+          ]}/> : <p className="text-muted-foreground text-sm">尚无会话上下文配置记录。</p>}
+        </Section>
+        <Section title="环境工具集合">
+          {record.environmentTools.length ? <p className="break-words text-sm">{record.environmentTools.join("、")}</p>
+            : <p className="text-muted-foreground text-sm">无项目工具</p>}
+        </Section>
+        <Section title="授权范围与执行前提">
+          <ul className="divide-y text-sm">
+            {record.tools.map(row => <li key={row.name} className="flex justify-between gap-3 py-1.5">
+              <code>{row.name}</code>
+              <span className="text-muted-foreground text-right">{row.unavailableReason
+                ? reasonLabel(row.unavailableReason)
+                : row.approval === "policy_evaluated_at_call" ? "按会话策略与具体参数审批" : "授权范围内，执行前复核"}</span>
+            </li>)}
+          </ul>
+        </Section>
+        <Section title="最近一次实际模型工具">
+          {record.lastRequestTools !== null && record.lastRequestTools.length
+            ? <p className="break-words text-sm">{record.lastRequestTools.join("、")}</p>
+            : <p className="text-muted-foreground text-sm">尚未向模型发送请求</p>}
+        </Section>
+        <Section title="子代理">
+          {subagentError && <p className="text-destructive text-sm" role="alert">{subagentError}</p>}
+          {subagents !== null && subagents.length > 0 && <ul className="divide-y text-sm">
+            {subagents.map(member => <li key={member.agent_id} className="flex items-center gap-2 py-1.5">
+              <SubagentStatus member={member}/>
+              <span>{memberTitle(member)}</span>
+              <code className="text-muted-foreground">{member.path}</code>
+              <span className="text-muted-foreground ml-auto">{stateLabels[subagentState(member)] ?? subagentState(member)}</span>
+            </li>)}
+          </ul>}
+          {subagents !== null && !subagents.length && <p className="text-muted-foreground text-sm">这次执行没有后台子代理。</p>}
+          {subagentsTruncated && <p className="text-muted-foreground mt-1 text-sm">子代理较多，仅显示前 50 个。</p>}
+          {subagents === null && !subagentError && <p className="text-muted-foreground text-sm">正在读取子代理列表…</p>}
+        </Section>
+      </>}
+      <DialogFooter>
+        {record && onTrace && <Button variant="outline" onClick={() => onTrace(current.sessionId, current.turnId)}>查看 Trace</Button>}
+        <Button variant="outline" disabled={!canWrite || stopping || !current.deliveryId
+          || terminalStatuses.includes(current.status)}
+          onClick={() => void stop()}>{stopping ? "停止中…" : "停止执行"}</Button>
+        <Button variant="outline" onClick={onClose}>关闭</Button>
+      </DialogFooter>
+      {stopError && <p className="text-destructive text-sm" role="alert">{stopError}</p>}
+    </DialogContent>
+  </Dialog>;
+}

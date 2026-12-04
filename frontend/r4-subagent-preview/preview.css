@@ -1,0 +1,23 @@
+/* Only the standalone host is new. Existing component selectors remain unchanged. */
+.r4-fixture-controls{display:flex;flex-wrap:wrap;gap:12px;padding:12px 20px;border-bottom:1px solid var(--border);background:var(--background);font-size:12px}
+.r4-fixture-controls label{display:flex;align-items:center;gap:8px;min-width:0}
+.r4-fixture-controls select{max-width:100%;padding:4px 6px;border:1px solid var(--border);border-radius:6px;background:var(--input-surface);color:var(--foreground);font:inherit}
+.r4-preview{display:block;min-height:calc(100dvh - 61px);padding:24px}
+.r4-member-detail{width:min(640px,100%);margin:0 auto;display:grid;gap:20px}
+.r4-member-detail header{display:grid;gap:8px}
+.r4-member-detail section>h2{margin-bottom:8px}
+.r4-scope{display:grid;grid-template-columns:60px minmax(0,1fr);gap:5px 12px;margin:0;font-size:12px}
+.r4-scope dt{color:var(--muted-foreground)}
+.r4-scope dd{margin:0;overflow-wrap:anywhere}
+.r4-members li{min-width:0}.r4-members li>svg{width:13px;height:13px;color:var(--muted-foreground)}
+.r4-member-title{flex:1;min-width:0;overflow-wrap:anywhere}
+.r4-member-title code{display:block;font:10px/1.5 var(--krim-font-mono)}
+.r4-members li>span:last-of-type{white-space:nowrap;font-size:11px}
+.r4-child-dialog.dev-dialog[data-slot=dialog-content]{width:min(680px,calc(100vw - 24px));height:min(840px,calc(100dvh - 24px));max-height:calc(100dvh - 24px);grid-template-rows:auto minmax(0,1fr) auto;overflow:hidden}
+.r4-panel-host.workbench-shell{display:flex;min-height:0;height:100%;padding:0;border:1px solid var(--border);border-radius:6px;overflow:hidden}
+.r4-panel-host>.sa-panel{width:100%;min-width:0}
+.r4-footer{display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap}
+.r4-panel-host[hidden]{display:none}
+.r4-child-dialog.r4-show-approvals.dev-dialog[data-slot=dialog-content]{height:auto;max-height:calc(100dvh - 24px);grid-template-rows:auto minmax(0,1fr) auto}
+.r4-approval-body.workbench-shell{display:block;min-height:0;height:auto;padding:0;max-width:100%;overflow-y:auto;overflow-x:hidden}
+@media(max-width:500px){.r4-preview{padding:16px 12px}.r4-fixture-controls{padding:10px 12px}.r4-fixture-controls label:first-child{width:100%}.r4-fixture-controls label:first-child select{flex:1;min-width:0}.r4-child-dialog.dev-dialog[data-slot=dialog-content]{padding:16px 12px}.r4-members li{gap:5px}.r4-members li>span:last-of-type{font-size:10px}}

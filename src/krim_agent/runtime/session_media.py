@@ -254,14 +254,18 @@ class SessionMediaHost:
     async def select(
         self, scope: SessionToolScope, history: list[Message],
     ) -> Sequence[MediaDelivery]:
+        scope.check()
+        context = self._context_results(history)
+        screenshots_enabled = self.include_screenshots and self.screenshots is not None
+        if not any(name == "view_image" or (name == "browser_screenshot" and screenshots_enabled)
+                   for name, _ in context.values()):
+            # No current-context source can supply an image. This only narrows
+            # selection; model authority is still rechecked at the model boundary.
+            return ()
         caps = await self.capabilities(scope)
         if not caps.vision:
             return ()
-        context = self._context_results(history)
-        if not context:
-            return ()
         records = await self._events(scope)
-        screenshots_enabled = self.include_screenshots and self.screenshots is not None
         captured: dict[tuple[str, str], AuthorizedMediaRef] = {}
         for event in records:
             if screenshots_enabled and event["kind"] == "media_source":

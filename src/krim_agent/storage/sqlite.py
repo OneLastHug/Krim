@@ -39,8 +39,28 @@ from krim_agent.runtime.contracts import RunEventPage, RunSnapshot, settled
 from . import sessions as session_sql
 from . import work as work_sql
 from .account_models import ACCOUNT_TABLE_NAMES, ACCOUNT_TABLES
+from .channel_models import CHANNEL_TABLE_NAMES, CHANNEL_TABLES
+from .collaboration_execution_models import (
+    EXECUTION_TABLE_NAMES,
+    EXECUTION_TABLES,
+    migrate_collaboration_execution,
+)
+from .collaboration_models import COLLABORATION_TABLE_NAMES, COLLABORATION_TABLES
+from .collaboration_resource_host_models import (
+    RESOURCE_HOST_TABLE_NAMES,
+    RESOURCE_HOST_TABLES,
+    migrate_resource_host,
+)
+from .collaboration_resource_models import (
+    COLLABORATION_RESOURCE_TABLE_NAMES,
+    COLLABORATION_RESOURCE_TABLES,
+)
 from .context_models import CONTEXT_TABLE_NAMES, CONTEXT_TABLES
 from .development_models import DEVELOPMENT_TABLE_NAMES, DEVELOPMENT_TABLES
+from .execution_environment_models import (
+    EXECUTION_ENVIRONMENT_TABLE_NAMES,
+    EXECUTION_ENVIRONMENT_TABLES,
+)
 from .execution_policy_models import EXECUTION_POLICY_TABLE_NAMES, EXECUTION_POLICY_TABLES
 from .extension_models import (
     EXTENSION_TABLE_NAMES,
@@ -63,6 +83,7 @@ from .models import (
     sessions,
     turns,
 )
+from .peer_workspace_models import PEER_WORKSPACE_TABLE_NAMES, PEER_WORKSPACE_TABLES
 from .planning_models import PLANNING_TABLE_NAMES, PLANNING_TABLES
 from .preview_models import PREVIEW_TABLE_NAMES, PREVIEW_TABLES
 from .project_membership_models import PROJECT_MEMBERSHIP_TABLE_NAMES, PROJECT_MEMBERSHIP_TABLES
@@ -85,7 +106,12 @@ APPLICATION_ID = 0x4B4C4331
 #     Team 任务板与持久请求预算。
 # 21: 侧栏布局按实际项目归组，保留独立显示别名（无列变更）。
 # 22: account model gateways, immutable credential revisions and mutation receipts.
-SCHEMA_VERSION = 22
+# 23: peer conversations, shared resources and durable channel inbox/outbox.
+# 24: host-verified process stop receipts for resource reconciliation.
+# 25: peer execution threads, authority segments, deliveries and publication proofs.
+# 26: 项目级默认执行环境偏好（脚本沙箱/开发工作区）；只存偏好，不创建环境。
+# 27: peer 副本选择、准备回执、不可变产物与显式处置动作。
+SCHEMA_VERSION = 27
 GENERAL_TABLE_NAMES = (
     PLANNING_TABLE_NAMES | INTERACTION_TABLE_NAMES | CONTEXT_TABLE_NAMES | GOAL_TABLE_NAMES
 )
@@ -125,6 +151,12 @@ class SQLiteStore:
         self.healthy = True
         self.closed = False
         self.schema_version = SCHEMA_VERSION
+        self.turn_environment_check: (
+            Callable[[AsyncConnection, str], Awaitable[None]] | None
+        ) = None
+        self.turn_role_prompt: (
+            Callable[[AsyncConnection, str], Awaitable[str | None]] | None
+        ) = None
 
     @staticmethod
     async def _validate_schema(
@@ -156,7 +188,16 @@ class SQLiteStore:
                 for constraint in table.constraints
                 if isinstance(constraint, UniqueConstraint)
             }
-            required.add(tuple(c.name for c in table.primary_key.columns))
+            primary = tuple(c.name for c in table.primary_key.columns)
+            required.add(primary)
+            # A single INTEGER PRIMARY KEY aliases SQLite's rowid, so it has
+            # no separate entry in index_list. table_info above already proves
+            # its type and primary-key position; recognize that implicit key.
+            if len(primary) == 1 and any(
+                row[1] == primary[0] and str(row[2]).upper() == "INTEGER" and row[5] == 1
+                for row in info
+            ):
+                uniques.add(primary)
             if uniques != required:
                 raise ServiceError("database_invalid")
             foreign = {
@@ -213,12 +254,21 @@ class SQLiteStore:
                     *TEAM_TABLES,
                     *BUDGET_TABLES,
                     *MODEL_GATEWAY_TABLES,
+                    *COLLABORATION_TABLES,
+                    *COLLABORATION_RESOURCE_TABLES,
+                    *CHANNEL_TABLES,
+                    *RESOURCE_HOST_TABLES,
+                    *EXECUTION_TABLES,
+                    *EXECUTION_ENVIRONMENT_TABLES,
+                    *PEER_WORKSPACE_TABLES,
                 ],
             )
         )
         from .observation_outbox import create_schema
 
         await create_schema(conn)
+        await migrate_resource_host(conn)
+        await migrate_collaboration_execution(conn)
         await migrate_memory_scopes(conn)
         from krim_agent.project_access.policy import migrate_project_access
 
@@ -311,7 +361,15 @@ class SQLiteStore:
                     await conn.exec_driver_sql(f"PRAGMA user_version={SCHEMA_VERSION}")
                 else:
                     current_tables = set(metadata.tables) | set(TABLES)
-                    schema22 = current_tables
+                    schema27 = current_tables
+                    schema26 = schema27 - PEER_WORKSPACE_TABLE_NAMES
+                    schema25 = schema26 - EXECUTION_ENVIRONMENT_TABLE_NAMES
+                    schema24 = schema25 - EXECUTION_TABLE_NAMES
+                    schema23 = schema24 - RESOURCE_HOST_TABLE_NAMES
+                    schema22 = (
+                        schema23 - COLLABORATION_TABLE_NAMES
+                        - COLLABORATION_RESOURCE_TABLE_NAMES - CHANNEL_TABLE_NAMES
+                    )
                     schema21 = schema22 - MODEL_GATEWAY_TABLE_NAMES
                     schema20 = schema21
                     schema19 = (
@@ -372,6 +430,11 @@ class SQLiteStore:
                         20: schema20,
                         21: schema21,
                         22: schema22,
+                        23: schema23,
+                        24: schema24,
+                        25: schema25,
+                        26: schema26,
+                        27: schema27,
                     }.get(version, set())
                     if (
                         application != APPLICATION_ID

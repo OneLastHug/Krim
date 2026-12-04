@@ -133,7 +133,11 @@ def transformed(
 
 def mutate(root: str, request: dict[str, Any]) -> dict[str, str | int | bool | None]:
     names = parts(request["path"])
-    if request["operation"] not in {"write", "edit"}:
+    if request["operation"] not in {"write", "edit", "remove"}:
+        raise FileRejected("invalid_input")
+    if request["operation"] == "remove" and not re.fullmatch(
+        r"[0-9a-f]{64}", str(request.get("expected_sha256", "")),
+    ):
         raise FileRejected("invalid_input")
     opened = []
     temporary = None
@@ -187,6 +191,22 @@ def mutate(root: str, request: dict[str, Any]) -> dict[str, str | int | bool | N
                     or prior_hash.hexdigest() != request["expected_sha256"]):
                 raise FileRejected("source_changed")
             os.lseek(original_fd, 0, os.SEEK_SET)
+        if request["operation"] == "remove":
+            if original is None or original_fd is None:
+                raise FileRejected("source_changed")
+            try:
+                current = os.stat(names[-1], dir_fd=parent, follow_symlinks=False)
+            except FileNotFoundError:
+                raise FileRejected("source_changed") from None
+            if (identity(current) != identity(original)
+                    or identity(os.fstat(original_fd)) != identity(original)):
+                raise FileRejected("source_changed")
+            os.unlink(names[-1], dir_fd=parent)
+            os.fsync(parent)
+            return {
+                "path": request["path"], "size": original.st_size,
+                "sha256": request["expected_sha256"], "removed": True,
+            }
         # Line statistics compare the exact bytes this mutation swaps, read
         # under the same lock; None means the comparison itself is unbounded.
         before_text = "" if original is None else None

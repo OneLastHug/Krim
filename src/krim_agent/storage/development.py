@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import asdict, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -447,6 +448,7 @@ class OperationRecords:
 class ProcessRecords:
     def __init__(self, owner: DevelopmentStore) -> None:
         self.owner = owner
+        self.on_saved: Callable[[ProcessRecord], Awaitable[None]] | None = None
 
     async def reserve(self, request: CommandRequest, request_digest: str) -> ProcessReservation:
         self.owner.require()
@@ -528,6 +530,33 @@ class ProcessRecords:
 
         return await self.owner.store._eval_write(write, confirm)
 
+    async def by_operation(self, identity: OperationIdentity) -> ProcessRecord | None:
+        """Read the original process; never admit, attach or dispatch a command."""
+        self.owner.require()
+        async with self.owner.store.lock, self.owner.store.engine.connect() as conn:
+            await self.owner.current_environment(conn, identity.environment)
+            receipt = await self.owner.operations._lookup(conn, identity)
+            row = (await conn.execute(select(processes).where(
+                processes.c.operation_id == identity.operation_id,
+            ))).mappings().first()
+            if row is None:
+                return None
+            if receipt is None:
+                raise ServiceError("facts_corrupt")
+            record = _process_record(row)
+            digest = await conn.scalar(select(operations.c.command_digest).where(
+                operations.c.operation_id == identity.operation_id,
+            ))
+            if (record.handle.operation_id != identity.operation_id
+                    or record.handle.ownership != identity.ownership
+                    or record.request.ownership != identity.ownership
+                    or environment_binding(record.request.environment)
+                    != environment_binding(identity.environment)
+                    or record.request_digest != digest
+                    or command_digest(record.request) != digest):
+                raise ServiceError("facts_corrupt")
+            return record
+
     async def get(self, process_id: str) -> ProcessRecord:
         self.owner.require()
         async with self.owner.store.lock, self.owner.store.engine.connect() as conn:
@@ -577,7 +606,10 @@ class ProcessRecords:
             found = await self.get(updated.handle.process_id)
             return found if found == updated else None
 
-        return await self.owner.store._eval_write(write, confirm)
+        saved = await self.owner.store._eval_write(write, confirm)
+        if self.on_saved is not None:
+            await self.on_saved(saved)
+        return saved
 
     async def list_environment(self, environment: EnvironmentHandle) -> tuple[ProcessRecord, ...]:
         self.owner.require()

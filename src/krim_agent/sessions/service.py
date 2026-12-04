@@ -27,6 +27,8 @@ from krim_agent.contracts import (
     fingerprint,
     parse_json,
 )
+from krim_agent.execution_environments import EnvironmentDecision
+from krim_agent.execution_environments.resolver import ExecutionEnvironmentResolver
 from krim_agent.providers.openai_compatible import OpenAICompatibleProvider
 from krim_agent.runtime.contracts import settled
 from krim_agent.runtime.service import RunBinding, RunService
@@ -208,12 +210,18 @@ class SessionService:
         identities: IdentityService | None = None,
         account_mcp: Any | None = None,
         goals: GoalService | None = None,
+        dispatch_ready: asyncio.Event | None = None,
+        environments: ExecutionEnvironmentResolver | None = None,
     ) -> None:
         self.store, self.runs, self.settings = store, runs, settings
+        # 统一执行环境解析：未显式指定目标的会话由它按项目与授权决定。
+        # 缺少解析器的宿主只接受显式目标，不猜测环境。
+        self.environments = environments
         # 稳定身份服务引用；托管模式由composition注入，legacy保持None。
         self.identities = identities
         self.account_mcp = account_mcp
         self.goals = goals
+        self._dispatch_ready = dispatch_ready
         # Runtime answer reconciliation shares this admission fence so a newly
         # accepted user turn supersedes old input before any resume/dispatch.
         self._input_lock: asyncio.Lock = (
@@ -342,12 +350,20 @@ class SessionService:
         )
 
     async def create(
-        self, principal: PrincipalContext, workspace: str, request: SessionCreate
+        self, principal: PrincipalContext, workspace: str, request: SessionCreate,
+        *, use_default_project: bool = True,
+        resolved_environment: EnvironmentDecision | None = None,
     ) -> SessionView:
         self._admitting()
         principal = self._live_principal(principal)
         principal.member(workspace, write=True)
+        explicit_development = ("target_key" in request.model_fields_set
+                                and request.target_key == "target-development")
         body = SessionCreate.model_validate_json(request.model_dump_json())
+        if explicit_development and body.environment not in {None, "development"}:
+            raise ServiceError("invalid_input", 422)
+        # Replay the original request before reading mutable environment/model
+        # defaults. A new configuration cannot rewrite an existing create key.
         try:
             await sql.by_key(self.store, workspace, principal.principal_id, body.request_key)
         except ServiceError as error:
@@ -355,28 +371,38 @@ class SessionService:
                 raise
         else:
             return await sql.create_session(
-                self.store,
-                workspace,
-                principal.principal_id,
-                body,
-                {},
-                ContextPolicy(),
-                self.settings,
-                principal=principal,
+                self.store, workspace, principal.principal_id, body, {}, ContextPolicy(),
+                self.settings, principal=principal, use_default_project=use_default_project,
             )
-        if body.target_key in RETIRED_TARGETS:
+        decision = resolved_environment
+        if body.target_key in {"target-http", "target-development"}:
+            if self.environments is None:
+                raise ServiceError("environment_not_configured", 503)
+            if decision is None:
+                decision = await self.environments.decide_for_session(
+                    principal=principal, workspace=workspace, requested_project=body.project_id,
+                    use_default_project=use_default_project,
+                    requested=(body.environment if body.environment is not None
+                               else "development" if explicit_development else None),
+                )
+            target_key: str = decision.target_key
+        else:
+            if body.environment is not None or decision is not None:
+                raise ServiceError("invalid_input", 422)
+            target_key = body.target_key
+        if target_key in RETIRED_TARGETS:
             raise ServiceError("target_retired", 410)
         gateway = getattr(self.runs, "model_gateway", None)
         if gateway is not None:
             # 每会话模型选择：显式选择或账号默认冻结进descriptor；无默认且
             # 无选择时保持宿主绑定，错误语义与直连bindings完全一致。
             binding = await gateway.for_create(
-                principal.principal_id, body.target_key, body.model_selection
+                principal.principal_id, target_key, body.model_selection
             )
         else:
             if body.model_selection is not None:
                 raise ServiceError("provider_not_configured", 503)
-            binding = self.runs.bindings.get(body.target_key)
+            binding = self.runs.bindings.get(target_key)
             if binding is None:
                 if not self.runs.bindings:
                     raise ServiceError("provider_not_configured", 503)
@@ -422,6 +448,9 @@ class SessionService:
             policy,
             self.settings,
             principal=principal,
+            use_default_project=use_default_project,
+            environment=decision,
+            environment_resolver=self.environments,
         )
 
     async def submit(
@@ -606,11 +635,27 @@ class SessionService:
         from krim_agent.storage.goal_models import goal_continuations
 
         async def current(conn: Any) -> tuple[bool, builtins.list[str]]:
-            newer_intent = await conn.scalar(select(goal_continuations.c.request_key).where(
-                goal_continuations.c.session_id == accepted.session_id,
-                goal_continuations.c.status == "queued",
-                goal_continuations.c.created_at > accepted.created_at,
-            ).limit(1))
+            source = turns.alias("goal_supersession_source")
+            # Automatic intents follow their source turn's durable order, even
+            # before enqueue and across wall-clock corrections. Explicit resumes
+            # have no source turn; retain their existing replay protection.
+            newer_intent = await conn.scalar(
+                select(goal_continuations.c.request_key).outerjoin(
+                    source,
+                    (source.c.id == goal_continuations.c.source_turn_id)
+                    & (source.c.session_id == goal_continuations.c.session_id),
+                ).where(
+                    goal_continuations.c.session_id == accepted.session_id,
+                    goal_continuations.c.status == "queued",
+                    (
+                        goal_continuations.c.source_turn_id.is_not(None)
+                        & (source.c.ordinal >= accepted.ordinal)
+                    ) | (
+                        goal_continuations.c.source_turn_id.is_(None)
+                        & (goal_continuations.c.created_at > accepted.created_at)
+                    ),
+                ).limit(1)
+            )
             if newer_intent is not None:
                 return False, []
             later = await conn.scalar(select(turns.c.id).where(
@@ -619,7 +664,7 @@ class SessionService:
             ids = list(await conn.scalars(select(turns.c.id).where(
                 turns.c.session_id == accepted.session_id,
                 turns.c.status.in_(("queued", "running")),
-                turns.c.created_at <= accepted.created_at,
+                turns.c.ordinal < accepted.ordinal,
                 turns.c.request_key.startswith(INTERNAL_TURN_PREFIXES[0])
                 | turns.c.request_key.startswith(INTERNAL_TURN_PREFIXES[1]),
             )))
@@ -1116,6 +1161,8 @@ class SessionService:
                     raise
 
     async def _dispatch(self) -> None:
+        if self._dispatch_ready is not None:
+            await self._dispatch_ready.wait()
         last_session: str | None = None
         while not self.closed:
             self.runs.slot_changed.clear()
@@ -1322,6 +1369,8 @@ class SessionService:
 
     async def _close(self) -> None:
         self.closed = True
+        if self._dispatch_ready is not None:
+            self._dispatch_ready.set()
         self.runs.slot_changed.set()
         try:
             await self._dispatcher

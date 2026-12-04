@@ -12,6 +12,7 @@ from krim_agent.agent_sdk.host import HostExecution
 from krim_agent.agent_sdk.model import HostModelProvider
 from krim_agent.context.compaction import Compactor
 from krim_agent.context.compaction_source import WorkspaceCompactionSource
+from krim_agent.context.counter import DEFAULT_COUNTER, TOKEN_WINDOW_VERSION
 from krim_agent.context.types import CompactionPolicy, ContextPolicy
 from krim_agent.contracts import Message, ServiceError, encoded, fingerprint
 from krim_agent.providers.types import ModelText, ModelToolCall
@@ -76,6 +77,8 @@ class FixtureCompactor(Compactor):
         self.policy = ContextPolicy(max_bytes=10000, reserved_output_tokens=64)
         self.compaction = CompactionPolicy()
         self.step = step
+        self.counts_tokens = self.policy.counter_version == TOKEN_WINDOW_VERSION
+        self._counter = step.token_counter if self.counts_tokens else DEFAULT_COUNTER
         self.request_limit = 65536
         self.extension_snapshot = {"version": "extensions/2", "revision": 0, "items": []}
         self.history = history if history is not None else []

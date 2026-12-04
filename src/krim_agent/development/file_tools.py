@@ -41,6 +41,10 @@ class WriteInput(FileInput):
     expected_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
 
+class RemoveInput(FileInput):
+    expected_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
 class EditInput(FileInput):
     old_string: str = Field(min_length=1)
     new_string: str
@@ -83,7 +87,9 @@ def implementation_digest(source: str) -> str:
     ).hexdigest()
 
 
-def mutation_chunks(request: WriteInput | EditInput, chunk_size: int = 8192) -> Iterator[str]:
+def mutation_chunks(
+    request: WriteInput | EditInput | RemoveInput, chunk_size: int = 8192,
+) -> Iterator[str]:
     """ASCII JSON chunks for authenticated stdin; chunk_size is a transport window.
 
     Reiteration produces the identical bytes used by mutation_command's digest.
@@ -92,7 +98,8 @@ def mutation_chunks(request: WriteInput | EditInput, chunk_size: int = 8192) -> 
     if not 1 <= chunk_size <= 8192:
         raise ValueError("invalid stdin chunk size")
     payload = {
-        "operation": "edit" if isinstance(request, EditInput) else "write",
+        "operation": ("edit" if isinstance(request, EditInput)
+                      else "remove" if isinstance(request, RemoveInput) else "write"),
         **request.model_dump(mode="json"),
     }
     encoder = json.JSONEncoder(ensure_ascii=True, sort_keys=True, separators=(",", ":"),
@@ -102,7 +109,7 @@ def mutation_chunks(request: WriteInput | EditInput, chunk_size: int = 8192) -> 
             yield part[start:start + chunk_size]
 
 
-def mutation_command(request: WriteInput | EditInput, source: str) -> str:
+def mutation_command(request: WriteInput | EditInput | RemoveInput, source: str) -> str:
     digest = hashlib.sha256()
     for chunk in mutation_chunks(request):
         digest.update(chunk.encode("ascii"))

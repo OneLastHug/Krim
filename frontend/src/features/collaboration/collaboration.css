@@ -1,0 +1,24 @@
+.collaboration-room-list { flex: 1 1 0; min-height: 0; overflow: auto; }
+.collaboration-room-list .sidebar-code-action { overflow: hidden; }
+.collaboration-room-list button span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.collaboration-room-list .workspace-label { display: block; margin: 10px 0 4px; }
+.collaboration-thread { height: 100%; }
+.collaboration-members { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding-block: 4px; border-bottom: 1px solid var(--border); }
+.collaboration-members button { max-width: 100%; white-space: normal; }
+.collaboration-members span, .collaboration-message-heading small, .collaboration-audience { color: var(--muted-foreground); font-size: 12px; }
+.collaboration-message-heading { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px; overflow-wrap: anywhere; margin-bottom: 6px; }
+.collaboration-message .chat-user-message { margin-bottom: 0; }
+.collaboration-thread .collaboration-message { margin-bottom: 20px; }
+.collaboration-composer #agent-chat-prompt { display: block; flex: 1; width: 100%; min-width: 0; min-height: 20px; max-height: min(220px,34dvh); margin: 0; padding: 0; border: 0; border-radius: 0; box-shadow: none; outline: 0; resize: none; field-sizing: fixed; background: transparent; color: var(--foreground); font: 14px/18px var(--krim-font-sans); }
+.collaboration-composer #agent-chat-prompt:focus-visible { box-shadow: none; outline: 0; }
+.collaboration-mentions { position: absolute; z-index: 1; left: 0; bottom: calc(100% + 4px); display: grid; overflow: auto; max-width: 100%; max-height: 35dvh; padding: 4px; background: var(--popover); border: 1px solid var(--border); border-radius: 8px; }
+.collaboration-mentions button { justify-content: flex-start; white-space: normal; overflow-wrap: anywhere; }
+.collaboration-dialog[data-slot="dialog-content"] { width: min(650px, calc(100% - 24px)); max-width: none; max-height: calc(100dvh - 24px); grid-template-rows: auto minmax(0, 1fr) auto; overflow: auto; overflow-wrap: anywhere; }
+.collaboration-scroll { min-width: 0; min-height: 0; overflow: auto; overscroll-behavior: contain; }
+.collaboration-fields { display: grid; gap: 12px; min-width: 0; }
+.collaboration-fields :is(input, select, textarea) { max-width: 100%; }
+.collaboration-fields label { min-width: 0; }
+.collaboration-fields pre { max-width: 100%; overflow: auto; }
+.collaboration-fields :is(h3, p, dl) { margin: 0; }
+.collaboration-fields h3 { font-weight: 600; }
+.collaboration-fields footer { display: flex; gap: 8px; flex-wrap: wrap; justify-content: end; }

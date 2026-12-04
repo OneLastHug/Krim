@@ -115,6 +115,31 @@ SCHEMA22_ADDITIONS = frozenset(
 
 HISTORICAL_TABLES[22] = HISTORICAL_TABLES[21] | SCHEMA22_ADDITIONS
 
+SCHEMA23_ADDITIONS = {
+    "collab_agents", "collab_agent_versions", "collab_conversations", "collab_members",
+    "collab_topics", "collab_grants", "collab_messages", "collab_message_revisions",
+    "collab_deliveries", "collab_events", "collaboration_resource_owners",
+    "collaboration_resource_requests", "collaboration_resource_locks",
+    "collaboration_workspace_bindings", "collaboration_workspace_decisions",
+    "collaboration_workspace_current", "channel_installations", "channel_mutations",
+    "channel_endpoint_bindings", "channel_identities", "channel_identity_challenges",
+    "channel_inbox", "channel_outbox", "channel_attempts", "channel_message_refs",
+    "channel_rate_limits",
+}
+HISTORICAL_TABLES[23] = HISTORICAL_TABLES[22] | SCHEMA23_ADDITIONS
+HISTORICAL_TABLES[24] = HISTORICAL_TABLES[23] | {"collaboration_resource_stop_proofs"}
+HISTORICAL_TABLES[25] = HISTORICAL_TABLES[24] | {
+    "collab_execution_threads", "collab_execution_segments", "collab_execution_deliveries",
+    "collab_execution_publications",
+}
+HISTORICAL_TABLES[26] = HISTORICAL_TABLES[25] | {
+    "project_execution_environments", "session_execution_environments",
+}
+HISTORICAL_TABLES[27] = HISTORICAL_TABLES[26] | {
+    "collab_peer_workspace_selections", "collab_peer_workspace_preparations",
+    "collab_peer_workspace_artifacts", "collab_peer_workspace_actions",
+}
+
 
 def downgrade_to_version(path, version):
     with sqlite3.connect(path) as conn:
@@ -152,8 +177,8 @@ async def test_fresh_schema18_registers_all_feature_tables(tmp_path):
     database = tmp_path / "fresh.sqlite"
     store = await SQLiteStore.open(database)
     try:
-        assert store.schema_version == SCHEMA_VERSION == 22
-        assert table_names(database) == HISTORICAL_TABLES[22]
+        assert store.schema_version == SCHEMA_VERSION
+        assert table_names(database) == HISTORICAL_TABLES[SCHEMA_VERSION]
         assert EXTENSION_TABLE_NAMES <= table_names(database)
     finally:
         await store.close()
@@ -169,8 +194,8 @@ async def test_feature_upgrade_preserves_data(tmp_path, version):
     assert table_names(database) == HISTORICAL_TABLES[version]
     store = await SQLiteStore.open(database)
     try:
-        assert store.schema_version == SCHEMA_VERSION == 22
-        assert table_names(database) == HISTORICAL_TABLES[22]
+        assert store.schema_version == SCHEMA_VERSION
+        assert table_names(database) == HISTORICAL_TABLES[SCHEMA_VERSION]
         assert rows(database, "runs") == before
         assert (await store.snapshot(run.id)).request.text == "保留的运行"
     finally:
@@ -178,7 +203,7 @@ async def test_feature_upgrade_preserves_data(tmp_path, version):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("version", range(1, 22))
+@pytest.mark.parametrize("version", range(1, SCHEMA_VERSION))
 async def test_all_historical_versions_readonly_then_upgrade(tmp_path, version):
     database = tmp_path / f"historical-v{version}.sqlite"
     run = await seed_run(database)
@@ -201,8 +226,8 @@ async def test_all_historical_versions_readonly_then_upgrade(tmp_path, version):
 
     writer = await SQLiteStore.open(database)
     try:
-        assert writer.schema_version == SCHEMA_VERSION == 22
-        assert table_names(database) == HISTORICAL_TABLES[22]
+        assert writer.schema_version == SCHEMA_VERSION
+        assert table_names(database) == HISTORICAL_TABLES[SCHEMA_VERSION]
         assert (await writer.snapshot(run.id)).request.text == "保留的运行"
         for name in expected:
             assert rows(database, name) == before_rows[name]
@@ -219,7 +244,7 @@ async def test_all_historical_versions_readonly_then_upgrade(tmp_path, version):
 
     reader = await SQLiteStore.open(database, readonly=True)
     try:
-        assert reader.schema_version == 22
+        assert reader.schema_version == SCHEMA_VERSION
         assert (await reader.snapshot(run.id)).run.id == run.id
     finally:
         await reader.close()

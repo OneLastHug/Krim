@@ -201,6 +201,22 @@ async def test_database_upgrades_gateway_tables_and_keeps_existing_facts(
     try:
         run, _ = await store.begin(RunRequest(text="existing", request_key="before-upgrade"), {})
         async with store.engine.begin() as conn:
+            from krim_agent.storage.channel_models import CHANNEL_TABLES
+            from krim_agent.storage.collaboration_execution_models import EXECUTION_TABLES
+            from krim_agent.storage.collaboration_models import COLLABORATION_TABLES
+            from krim_agent.storage.collaboration_resource_host_models import RESOURCE_HOST_TABLES
+            from krim_agent.storage.collaboration_resource_models import (
+                COLLABORATION_RESOURCE_TABLES,
+            )
+            from krim_agent.storage.execution_environment_models import (
+                EXECUTION_ENVIRONMENT_TABLES,
+            )
+
+            for table in reversed((
+                *COLLABORATION_TABLES, *COLLABORATION_RESOURCE_TABLES, *CHANNEL_TABLES,
+                *RESOURCE_HOST_TABLES, *EXECUTION_TABLES, *EXECUTION_ENVIRONMENT_TABLES,
+            )):
+                await conn.run_sync(table.drop)
             for table in reversed(MODEL_GATEWAY_TABLES):
                 await conn.run_sync(table.drop)
             await conn.exec_driver_sql(f"PRAGMA user_version={legacy_version}")
@@ -208,7 +224,7 @@ async def test_database_upgrades_gateway_tables_and_keeps_existing_facts(
         await store.close()
     store = await SQLiteStore.open(path)
     try:
-        assert store.schema_version == SCHEMA_VERSION == 22
+        assert store.schema_version == SCHEMA_VERSION
         assert (await store.snapshot(run.id)).run.status == "queued"
         async with store.engine.begin() as conn:
             for table in MODEL_GATEWAY_TABLES:

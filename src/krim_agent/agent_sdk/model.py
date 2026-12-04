@@ -64,6 +64,7 @@ def host_messages(history: Sequence[sdk.Message]) -> list[Message]:
                 if isinstance(value, dict) and value.get("status") == "ok" and "value" in value:
                     value = value["value"]
                 elif (isinstance(value, dict) and value.get("status") == "denied"
+                      and value.get("outcome_version") is None
                       and isinstance(value.get("call_id"), str)
                       and isinstance(value.get("name"), str)):
                     value = {

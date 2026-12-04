@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
@@ -39,13 +40,15 @@ class ApprovedIntegrationPort(SandboxWorkspaceReader):
     """
 
     def __init__(
-        self, service: Any, caller: Any, invocation: Invocation, check: Callable[[], None]
+        self, service: Any, caller: Any, invocation: Invocation, check: Callable[[], None],
+        *, context: ToolContext | None = None,
     ) -> None:
         super().__init__(service, caller.scope.actor)
         self.service = service
         self.caller = caller
         self.invocation = invocation
         self.check = check
+        self.context = context
         self.operations = SandboxOperations(service)
         self.budget = ExecutionBudget(None)
 
@@ -65,9 +68,11 @@ class ApprovedIntegrationPort(SandboxWorkspaceReader):
         selected = await read_binding(
             self.service, self.caller.scope.actor, self.caller.scope.session_id
         )
+        spec = self.operations.registry().get(operation)
         command = replace(
             self.invocation,
             name=operation,
+            tool_hash=spec.fingerprint,
             call_id="integrate-"
             + fingerprint(
                 {
@@ -90,10 +95,22 @@ class ApprovedIntegrationPort(SandboxWorkspaceReader):
             project_id=selected["project_id"],
             binding_revision=selected["revision"],
         )
+        effect_scope = getattr(self.service, "resource_effect_scope", None)
+        if effect_scope is not None and self.context is None:
+            raise ServiceError("workspace_contract_required")
+        context = (
+            replace(self.context, scope=cast(Any, scope), startup_gate=None)
+            if self.context is not None else None
+        )
         with _calling(command):
             token = CURRENT.set(cast(Any, scope))
             try:
-                result = await self.operations.execute(command, values, None)
+                async with (
+                    effect_scope(command, spec, values, context)
+                    if effect_scope is not None else nullcontext()
+                ):
+                    self.check()
+                    result = await self.operations.execute(command, values, context)
             finally:
                 CURRENT.reset(token)
         if not isinstance(result, dict):
@@ -184,7 +201,9 @@ def bundle(service: Any, resolve: SessionScopeResolver) -> ToolBundle:
             caller.scope.check()
             context.assert_target_current()
 
-        port = ApprovedIntegrationPort(service.sandbox_service, caller, invocation, check)
+        port = ApprovedIntegrationPort(
+            service.sandbox_service, caller, invocation, check, context=context,
+        )
         result = await root_merge(
             service.store,
             caller,

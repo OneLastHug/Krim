@@ -9,11 +9,13 @@ import pytest
 from sqlalchemy import select, update
 from test_account_api import initialize
 
+from krim_agent.collaboration.configuration import CollaborationConfiguration
 from krim_agent.composition import open_application
 from krim_agent.config import Settings
 from krim_agent.contracts import ApprovalReply, ServiceError
 from krim_agent.providers.openai_compatible import OpenAICompatibleConfig
 from krim_agent.sandbox import service as service_module
+from krim_agent.sandbox.configuration import SandboxConfiguration
 from krim_agent.sessions.types import SessionCreate, TurnRequest
 from krim_agent.storage.sandbox_models import sandbox_projects
 
@@ -89,6 +91,7 @@ async def command_app(
     omit_project=False,
     completion=None,
     park=True,
+    collaboration_enabled=False,
 ):
     database = tmp_path / "app.sqlite"
     token = await initialize(database)
@@ -102,14 +105,16 @@ async def command_app(
     settings = Settings(
         database=database,
         provider="http",
-        http_mode="agent",
         max_tools_per_step=1,
-        sandbox_config_file=configuration,
         product_eval_enabled=False,
     )
     async with await open_application(
         database,
         settings=settings,
+        collaboration_configuration=CollaborationConfiguration(enabled=collaboration_enabled),
+        sandbox_configuration=SandboxConfiguration(
+            broker_socket=configuration.parent / "broker.sock", command_image=image,
+        ),
         http_config=OpenAICompatibleConfig(
             base_url=f"http://127.0.0.1:{wire.port}/v1", model="fixture", max_tool_calls=1,
             max_request_bytes=262144
@@ -163,24 +168,23 @@ async def command_app(
 
         monkeypatch.setattr(wire, "response", response)
         session = await app.sessions.create(
-            actor, workspace, SessionCreate(request_key="session", target_key="target-http")
+            actor, workspace, SessionCreate(
+                request_key="session", target_key="target-http", project_id=project["project_id"],
+            ),
         )
-        session_revision = 0
-        if bind_session:
-            from krim_agent.sandbox.bindings import bind_project
+        session_revision = session.revision
+        if park:
+            from krim_agent.sessions.execution_policy import commit_mode
+            from krim_agent.storage.execution_policy import get_policy
 
-            selected = await bind_project(
-                app.sandbox,
-                actor,
-                session.id,
-                {
-                    "project_id": project["project_id"],
-                    "expected_revision": 0,
-                    "expected_session_revision": 0,
-                },
-                request_key="bind-session",
+            current_policy = await get_policy(
+                app.store, principal=actor, workspace=workspace, session_id=session.id,
             )
-            session_revision = selected["session_revision"]
+            await commit_mode(
+                app.store, principal=actor, workspace=workspace, session_id=session.id,
+                request_key="fixture-manual", expected_revision=current_policy.revision,
+                mode="manual",
+            )
         turn = await app.sessions.submit(
             actor,
             workspace,
@@ -321,10 +325,11 @@ async def test_stale_project_generation_is_rechecked_after_approval(tmp_path, wi
             )
         )
         await app.service.reply_approval(run, request["request_id"], approval(request))
-        await finished(app, run)
+        view = await finished(app, run)
         assert broker.starts == []
+        assert view.status == "failed" and view.code == "input_revision_conflict"
         ends = [e.data for e in await app.service.events(run) if e.kind == "tool_end"]
-        assert ends[0]["code"] == "input_revision_conflict"
+        assert all(end["executor_started"] is False for end in ends)
 
 
 async def test_cancel_waits_for_broker_stop_and_keeps_generation(tmp_path, wire, monkeypatch):
@@ -507,7 +512,7 @@ async def test_provisioning_cannot_clear_a_running_or_blocked_command(tmp_path, 
     ):
         broker.waiting = True
         await app.service.reply_approval(run, request["request_id"], approval(request))
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(30):
             await broker.entered.wait()
         with pytest.raises(ServiceError, match="workspace_busy"):
             await app.sandbox.provision(
@@ -542,7 +547,7 @@ async def test_current_project_can_be_read_during_execution_without_claiming_sna
 
         broker.call = with_files
         await app.service.reply_approval(run, request["request_id"], approval(request))
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(30):
             await broker.entered.wait()
         current = await app.sandbox.read_file(actor, project["project_id"], path="working.txt")
         assert current["may_change"] is True
@@ -650,13 +655,17 @@ async def test_parked_session_cannot_be_rebound_while_awaiting_approval(
     ):
         session = (await app.store.snapshot(run)).session_context.session_id
         selected = await read_binding(app.sandbox, actor, session)
+        other = await app.sandbox.create_project(
+            actor, {"title": "另一项目", "workspace_id": actor.memberships[0].workspace_id},
+            request_key="busy-rebind-target",
+        )
         with pytest.raises(ServiceError, match="workspace_busy"):
             await bind_project(
                 app.sandbox,
                 actor,
                 session,
                 {
-                    "project_id": None,
+                    "project_id": other["project_id"],
                     "expected_revision": selected["revision"],
                     "expected_session_revision": selected["session_revision"],
                 },

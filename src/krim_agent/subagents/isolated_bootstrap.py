@@ -41,6 +41,8 @@ from krim_agent.tools.core import Invocation
 
 POLL_CAP_SECONDS = 120.0
 POLL_INTERVAL_SECONDS = 0.1
+_RESULT_KIND = "bootstrap_result"
+_RESULT_FORMAT = "isolated-bootstrap-result/1"
 
 
 async def _prior_prepared(
@@ -201,6 +203,8 @@ async def _await_exit_and_collect(
             executor, context, "process_status", {"process_id": process_id},
             run_id=run_id, tag="status",
         )
+        if status.get("process_id") != process_id:
+            raise ServiceError("subagent_capability")
         state = status.get("state")
         exit_code = status.get("exit_code")
         if state in {"exited", "cancelled", "failed", "unknown"}:
@@ -336,14 +340,44 @@ async def prepare_isolated_workspace(
 
     existing = await operations.lookup(identity)
     if existing is not None and existing.state == "completed":
-        # 持久条目已完成：持久 tool_end 证实 exit 0/未截断才标记，不重跑。
+        # 持久条目已完成：持久终局或显式完整结果证据证实 exit 0/未截断才标记，不重跑。
         manifest = await _verify_completed_receipt(store, run_id, existing)
         await prepared(manifest, existing, replayed=True)
         return
+    if existing is not None and existing.state == "accepted":
+        # 结果证据已落库但完成回执尚未写入（两次持久写之间崩溃）时，可只读
+        # 证据补记完成；没有证据仍走未知写保护，不重派。
+        recovered = await _recover_completed_from_evidence(store, run_id, existing)
+        if recovered is not None:
+            check()
+            completed = existing.model_copy(update={
+                "state": "completed", "result_ref": existing.identity.call_id,
+            })
+            await operations.save_receipt(completed)
+            await prepared(recovered, completed, replayed=True)
+            return
 
     admission = await executor.admit(invocation, context, timeout_seconds=None)
     replies = getattr(resume, "replies", None) or {}
     replayed_approval = resume is not None and replies.get(invocation.call_id) is True
+    if (admission.decision == "deny"
+            or resume is not None and replies.get(invocation.call_id) is False):
+        # Rejection precedes operation admission. It is a durable zero-dispatch
+        # fact, not an invitation to park again or create another operation.
+        from krim_agent.contracts import ToolObservation
+        from krim_agent.tools.outcomes import VERSION
+
+        denied = ToolObservation(
+            call_id=invocation.call_id, span_id=invocation.span_id,
+            step_index=invocation.step_index, name=invocation.name,
+            arguments=cast(dict[str, Any], parse_json(invocation.arguments_json)),
+            status="denied", executor_started=False, result_available=False,
+            code="approval_denied" if admission.decision != "deny" else
+            (admission.code or "permission_denied"), decision="deny",
+            outcome_version=VERSION, failure_origin="denial", failure_disposition="model_continue",
+        )
+        await emit("tool_end", denied.model_dump(mode="json"))
+        raise ServiceError(denied.code or "approval_denied")
     if admission.decision == "ask" and not admission.approved:
         if not replayed_approval:
             data = await approval_request(invocation, budget.remaining)
@@ -392,8 +426,13 @@ async def prepare_isolated_workspace(
         await operations.save_receipt(receipt.model_copy(
             update={"state": "unknown", "result_ref": None},
         ))
+        from krim_agent.tools.outcomes import VERSION, HostToolError, is_fatal
+
+        if observation.outcome_version == VERSION and is_fatal(observation):
+            raise HostToolError(observation.code or "execution_error")
         raise ServiceError(observation.code or "execution_error")
     receipt_value = observation.value if isinstance(observation.value, dict) else {}
+    async_process_id: str | None = None
     if receipt_value.get("state") != "exited":
         process_id = receipt_value.get("process_id")
         if not isinstance(process_id, str) or not process_id:
@@ -401,6 +440,7 @@ async def prepare_isolated_workspace(
                 update={"state": "unknown", "result_ref": None},
             ))
             raise ServiceError("execution_unknown")
+        async_process_id = process_id
         try:
             receipt_value = await _await_exit_and_collect(
                 executor, context, run_id=run_id, process_id=process_id, budget=budget,
@@ -418,6 +458,15 @@ async def prepare_isolated_workspace(
             update={"state": "failed", "result_ref": None},
         ))
         raise
+    if async_process_id is not None:
+        # 异步 shell 的初始 tool_end 只是 running 句柄，不能证明完成。先在
+        # 真实输出核验后持久完整结果，再写 completed 回执；两次写之间崩溃
+        # 时，恢复只补记该证据，不重派 shell。
+        check()
+        await store.append(
+            run_id, _RESULT_KIND,
+            _bootstrap_result_evidence(identity, async_process_id, receipt_value),
+        )
     # completed 只在真实退出且结果核实后落库；等待中的句柄绝不提前记账。
     receipt = receipt.model_copy(update={
         "state": "completed", "result_ref": invocation.call_id,
@@ -429,10 +478,21 @@ async def prepare_isolated_workspace(
 async def _verify_completed_receipt(
     store: Any, run_id: str, receipt: OperationReceipt
 ) -> dict[str, Any]:
-    """Verify the persisted tool_end of a completed bootstrap operation."""
-    if receipt.result_ref is None:
+    """Verify a completed async bootstrap from durable final-result evidence.
+
+    A synchronous shell puts the verified exit and manifest in its own
+    ``tool_end``. An asynchronous shell first returns a running handle, so that
+    ``tool_end`` cannot prove completion after a crash. The helper records one
+    full-result event before it marks the operation completed; recovery must
+    use that event and cross-check the original handle, or fall back to the
+    legacy synchronous ``tool_end`` path. Missing or mismatched facts reject.
+    """
+    if receipt.result_ref is None or receipt.result_ref != receipt.identity.call_id:
         raise ServiceError("facts_corrupt")
     snapshot = await store.snapshot(run_id)
+    evidence = _persisted_result(snapshot.events, receipt)
+    if evidence is not None:
+        return _verify_result_evidence(evidence, receipt, snapshot.events)
     event = next(
         (
             item for item in reversed(snapshot.events)
@@ -446,3 +506,135 @@ async def _verify_completed_receipt(
     if observed.status != "ok" or observed.result_available is not True:
         raise ServiceError("facts_corrupt")
     return _verified_result(observed.value)
+
+
+def _result_value(output: dict[str, Any]) -> dict[str, Any]:
+    return {"state": "exited", "exit_code": 0, "output": output}
+
+
+def _bootstrap_result_evidence(
+    identity: OperationIdentity, process_id: str, value: dict[str, Any],
+) -> dict[str, Any]:
+    """Persist one full final result; never a bare completed boolean."""
+    output = value.get("output")
+    if not isinstance(output, dict):
+        raise ServiceError("subagent_capability")
+    return {
+        "format": _RESULT_FORMAT,
+        "operation_id": identity.operation_id,
+        "call_id": identity.call_id,
+        "request_digest": identity.request_digest,
+        "environment": identity.environment.model_dump(mode="json"),
+        "ownership": identity.ownership.model_dump(mode="json"),
+        "process_id": process_id,
+        "state": "exited",
+        "exit_code": 0,
+        "output": output,
+        "complete": True,
+        "result_fingerprint": fingerprint(_result_value(output)),
+    }
+
+
+def _persisted_result(
+    events: Any, receipt: OperationReceipt,
+) -> dict[str, Any] | None:
+    """Return the single full-result event for this bootstrap, if any."""
+    found: list[dict[str, Any]] = []
+    for event in events:
+        if event.kind != _RESULT_KIND:
+            continue
+        data = event.data
+        if not isinstance(data, dict):
+            raise ServiceError("facts_corrupt")
+        if (
+            data.get("operation_id") != receipt.identity.operation_id
+            or data.get("call_id") != receipt.identity.call_id
+        ):
+            raise ServiceError("facts_corrupt")
+        found.append(data)
+    if not found:
+        return None
+    first = found[0]
+    if any(item != first for item in found[1:]):
+        raise ServiceError("facts_corrupt")
+    return first
+
+
+def _initial_bootstrap_end(events: Any, call_id: str) -> Any:
+    ends = [
+        item for item in events
+        if item.kind == "tool_end" and item.data.get("call_id") == call_id
+    ]
+    return ends[-1] if ends else None
+
+
+def _verify_result_evidence(
+    evidence: dict[str, Any], receipt: OperationReceipt, events: Any,
+) -> dict[str, Any]:
+    """Verify full-result evidence against the operation, handle and output."""
+    identity = receipt.identity
+    if (
+        evidence.get("format") != _RESULT_FORMAT
+        or evidence.get("operation_id") != identity.operation_id
+        or evidence.get("call_id") != identity.call_id
+        or evidence.get("request_digest") != identity.request_digest
+        or evidence.get("environment") != identity.environment.model_dump(mode="json")
+        or evidence.get("ownership") != identity.ownership.model_dump(mode="json")
+        or evidence.get("complete") is not True
+        or evidence.get("state") != "exited"
+        or type(evidence.get("exit_code")) is not int
+        or evidence.get("exit_code") != 0
+    ):
+        raise ServiceError("facts_corrupt")
+    process_id = evidence.get("process_id")
+    output = evidence.get("output")
+    if (
+        not isinstance(process_id, str) or not process_id
+        or not isinstance(output, dict)
+        or output.get("eof") is not True
+        or output.get("truncated") is not False
+        or not isinstance(output.get("text"), str)
+    ):
+        raise ServiceError("facts_corrupt")
+    value = _result_value(output)
+    manifest = _verified_result(value)
+    if evidence.get("result_fingerprint") != fingerprint(value):
+        raise ServiceError("facts_corrupt")
+    end = _initial_bootstrap_end(events, identity.call_id)
+    if end is None:
+        raise ServiceError("facts_corrupt")
+    observed = ToolObservation.model_validate(end.data)
+    if (
+        observed.call_id != identity.call_id
+        or observed.name != "shell"
+        or observed.status != "ok"
+        or observed.result_available is not True
+        or not isinstance(observed.value, dict)
+    ):
+        raise ServiceError("facts_corrupt")
+    handle = observed.value
+    if handle.get("state") == "exited":
+        # A synchronous shell must match this full result exactly.
+        if handle != value:
+            raise ServiceError("facts_corrupt")
+    elif (
+        handle.get("state") not in {"accepted", "running"}
+        or handle.get("process_id") != process_id
+    ):
+        raise ServiceError("facts_corrupt")
+    # Bind optional handle identity fields when the real handle carries them;
+    # never invent a stronger requirement for a response that omits a field.
+    for key in ("environment", "ownership"):
+        if key in handle and handle[key] != evidence.get(key):
+            raise ServiceError("facts_corrupt")
+    return manifest
+
+
+async def _recover_completed_from_evidence(
+    store: Any, run_id: str, receipt: OperationReceipt,
+) -> dict[str, Any] | None:
+    snapshot = await store.snapshot(run_id)
+    evidence = _persisted_result(snapshot.events, receipt)
+    if evidence is None:
+        return None
+    return _verify_result_evidence(evidence, receipt, snapshot.events)

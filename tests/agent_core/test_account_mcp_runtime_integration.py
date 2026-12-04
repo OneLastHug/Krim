@@ -202,11 +202,11 @@ async def open_managed_app(
                 run_timeout=60.0,
                 tool_timeout=6.0,
                 approval_timeout=60.0,
-                personal_mcp_key_file=key_file,
                 context_max_bytes=512 * 1024,
                 max_request_bytes=1024 * 1024,
             ),
             provider=provider,
+            personal_mcp_key_file=key_file,
             registry=wire.registry() if registry is None else registry,
             pre=pre,
             post=post,
@@ -243,7 +243,7 @@ async def connect_and_select(app, owner, workspace, session_id, url: str):
             url=url,
             allowed_hosts=("127.0.0.1",),
             selected_tools=("search",),
-            readonly_tools=("search",),
+            readonly_tools=(),
             credentials={"X-Test-Credential": CREDENTIAL},
             timeout_seconds=10.0,
         ),
@@ -262,11 +262,23 @@ async def connect_and_select(app, owner, workspace, session_id, url: str):
 
 
 async def park_turn(app, owner, workspace, session_id, request_key: str, text: str):
+    from krim_agent.sessions.execution_policy import commit_mode
+    from krim_agent.storage.execution_policy import get_policy
+
+    policy = await get_policy(
+        app.store, principal=owner, workspace=workspace, session_id=session_id,
+    )
+    await commit_mode(
+        app.store, principal=owner, workspace=workspace, session_id=session_id,
+        request_key="fixture-manual-" + request_key, expected_revision=policy.revision,
+        mode="manual",
+    )
+    session = await app.sessions.get(owner, workspace, session_id)
     turn = await app.sessions.submit(
         owner,
         workspace,
         session_id,
-        TurnRequest(request_key=request_key, text=text, expected_revision=0),
+        TurnRequest(request_key=request_key, text=text, expected_revision=session.revision),
     )
     async with asyncio.timeout(50):
         while True:

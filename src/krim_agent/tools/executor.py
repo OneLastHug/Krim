@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from contextlib import AbstractAsyncContextManager, nullcontext
 from dataclasses import asdict, dataclass, replace
 from typing import cast
 
@@ -23,6 +24,7 @@ from krim_agent.runtime.contracts import ExecutionBudget, settled
 from .core import Decision, Invocation, Policy, PostHook, PreHook, ToolSpec
 from .input_errors import ToolInputError
 from .mcp_schema import MCPContract
+from .outcomes import VERSION, FailureOrigin, HostToolError, disposition
 from .output import OutputContract
 from .pipeline import CURRENT, Middleware, Scope, Wrap, _calling
 from .registry import ToolRegistry
@@ -55,6 +57,11 @@ class ToolContext:
     startup_gate: StartupHandoff | None = None
 
 
+type EffectScope = Callable[
+    [Invocation, ToolSpec, BaseModel, ToolContext], AbstractAsyncContextManager[None]
+]
+
+
 @dataclass(frozen=True)
 class Admission:
     """入场判定结果（ADR-0015）：工具档案、已校验参数、策略判定。
@@ -82,9 +89,11 @@ class ToolExecutor:
         *,
         middleware: tuple[Middleware, ...] = (),
         wrap: Wrap | None = None,
+        effect_scope: EffectScope | None = None,
     ) -> None:
         self.registry, self.policy, self.pre, self.post = registry, policy, pre, post
         self.middleware, self.wrap = tuple(middleware), wrap
+        self.effect_scope = effect_scope
 
     async def _decision(self, invocation: Invocation, spec: ToolSpec) -> Decision:
         if self.policy is None:
@@ -205,6 +214,7 @@ class ToolExecutor:
             entering = returned = available = cancelled = False
             value: JsonValue = None
             code: str | None = None
+            origin: FailureOrigin = "admission"
             first: asyncio.Task[JsonValue] | None = None
             repeated = False
             handoff = context.startup_gate if admission is not None else None
@@ -221,24 +231,42 @@ class ToolExecutor:
                 invocation=invocation) if context.scope is not None else None)
 
             def check() -> None:
-                self.registry.assert_current()
-                context.assert_target_current()
-                if context.scope is not None:
-                    context.scope.check()
+                try:
+                    self.registry.assert_current()
+                    context.assert_target_current()
+                    if context.scope is not None:
+                        context.scope.check()
+                except ServiceError as error:
+                    raise HostToolError(error.code, error.status) from error
                 if first is not None and repeated:
-                    raise ServiceError("wrap_reentry")
+                    raise HostToolError("wrap_reentry", origin="middleware")
+
+            async def emit(kind: str, data: dict[str, JsonValue]) -> RunEvent:
+                try:
+                    return await context.emit(kind, data)
+                except ServiceError as error:
+                    raise HostToolError(
+                        error.code, error.status, origin="persistence",
+                    ) from error
+                except Exception as error:
+                    raise HostToolError("storage_unavailable", origin="persistence") from error
 
             try:
                 if admission is None:
                     # 直接调用路径：入场判定内联完成（引擎路径先 admit 再 execute）。
-                    admission = await self.admit(
-                        invocation, context, timeout_seconds=context.timeout)
+                    try:
+                        admission = await self.admit(
+                            invocation, context, timeout_seconds=context.timeout)
+                    except ToolInputError:
+                        raise
+                    except ServiceError as error:
+                        raise HostToolError(error.code, error.status) from error
                 spec = admission.spec
                 parsed = admission.parsed
                 decision = admission.decision
                 if not admission.start_emitted and context.scope is None:
                     # legacy的tool_start仍在原工具timeout之外。
-                    await context.emit("tool_start", outcome.model_dump(mode="json"))
+                    await emit("tool_start", outcome.model_dump(mode="json"))
                 if context.scope is None and context.timeout is not None:
                     deadline = clock() + context.timeout
                 tool_budget = ExecutionBudget(deadline)
@@ -246,13 +274,14 @@ class ToolExecutor:
                 tool_budget.bind(tool_timeout)
                 async with tool_timeout:
                     if not admission.start_emitted and context.scope is not None:
-                        await context.emit("tool_start", outcome.model_dump(mode="json"))
+                        await emit("tool_start", outcome.model_dump(mode="json"))
                     check()
 
                     async def security() -> JsonValue:
-                        nonlocal entering, returned, available, value
+                        nonlocal entering, returned, available, value, origin
                         check()
                         if decision == "deny":
+                            origin = "denial"
                             raise ServiceError(admission.code or "permission_denied")
                         if parsed is None:
                             raise ServiceError("invalid_input")
@@ -263,36 +292,48 @@ class ToolExecutor:
                                     invocation, context.approval_timeout)
                             check()
                             if not approved:
+                                origin = "denial"
                                 raise ServiceError("approval_denied")
                         check()
-                        await context.emit("tool_intent", {
+                        await emit("tool_intent", {
                             "call_id": invocation.call_id, "span_id": invocation.span_id,
                             "step_index": invocation.step_index, "decision": decision,
                         })
                         check()
-                        entering = True
-                        # 交接完成：started 标记与 intent 已落库，真实执行在
-                        # 闸门外进行，模式切换只能约束之后排队的调用。
+                        # Resource waiting must not retain the session startup gate.
                         release_handoff()
-                        if spec.external_executor is not None:
-                            raw = await spec.external_executor(invocation, parsed)
-                        elif spec.scoped_executor is None:
-                            raw = await spec.executor(parsed)
-                        elif context.scope is None and spec.capability not in SESSION_RISKS:
-                            entering = False
-                            raise ServiceError("workspace_contract_required")
-                        else:
-                            raw = await spec.scoped_executor(invocation, parsed, context)
-                        returned = True
-                        try:
-                            value = parse_json(encoded(raw))
-                            contract = (MCPContract(spec.output_schema)
-                                if spec.source is not None and spec.source.kind == "mcp"
-                                else OutputContract(spec.output_schema))
-                            contract.validate(value)
-                            available = True
-                        except (TypeError, ValueError, RecursionError):
-                            raise ServiceError("invalid_output") from None
+                        origin = "resource"
+                        async with (
+                            self.effect_scope(invocation, spec, parsed, context)
+                            if self.effect_scope is not None else nullcontext()
+                        ):
+                            check()
+                            entering = True
+                            origin = "tool"
+                            if spec.external_executor is not None:
+                                raw = await spec.external_executor(invocation, parsed)
+                            elif spec.scoped_executor is None:
+                                raw = await spec.executor(parsed)
+                            elif context.scope is None and spec.capability not in SESSION_RISKS:
+                                entering = False
+                                raise ServiceError("workspace_contract_required")
+                            else:
+                                raw = await spec.scoped_executor(invocation, parsed, context)
+                            returned = True
+                            origin = "output"
+                            try:
+                                value = parse_json(encoded(raw))
+                                contract = (MCPContract(spec.output_schema)
+                                    if spec.source is not None and spec.source.kind == "mcp"
+                                    else OutputContract(spec.output_schema))
+                                contract.validate(value)
+                                available = True
+                            except (TypeError, ValueError, RecursionError):
+                                raise HostToolError("invalid_output", origin="output") from None
+                            origin = "resource"
+                        origin = "tool"
+                        if not returned:
+                            raise ServiceError("execution_error")
                         # 已发生结果先固定；fence失败不能抹除写入和已知结果。
                         check()
                         return parse_json(encoded(value))
@@ -301,7 +342,7 @@ class ToolExecutor:
                         nonlocal first, repeated
                         if first is not None:
                             repeated = True
-                            raise ServiceError("wrap_reentry")
+                            raise HostToolError("wrap_reentry", origin="middleware")
                         # 同步置位先于首次await；所有者始终join这一个真实内核Task。
                         first = asyncio.create_task(security())
                         return first
@@ -315,16 +356,23 @@ class ToolExecutor:
                             before = asdict(snapshot)
                             try:
                                 response = await self.wrap(snapshot, next_once)
-                            except (ServiceError, RequestPending):
+                            except RequestPending:
                                 raise
+                            except ServiceError as error:
+                                if (first is not None and first.done() and not first.cancelled()
+                                        and first.exception() is error):
+                                    raise
+                                raise HostToolError(error.code, error.status,
+                                                    origin="middleware") from error
                             except Exception:
-                                raise ServiceError("middleware_error") from None
+                                raise HostToolError("middleware_error",
+                                                    origin="middleware") from None
                             check()
                             if first is None or not first.done() or asdict(snapshot) != before:
-                                raise ServiceError("middleware_error")
+                                raise HostToolError("middleware_error", origin="middleware")
                             actual = first.result()
                             if encoded(response) != encoded(actual):
-                                raise ServiceError("middleware_error")
+                                raise HostToolError("middleware_error", origin="middleware")
                     finally:
                         if first is not None:
                             if not first.done():
@@ -347,7 +395,7 @@ class ToolExecutor:
                                 snapshot_invocation) != asdict(invocation):
                                 raise ValueError("Hook不得修改结果")
                         except Exception:
-                            raise ServiceError("post_hook_error") from None
+                            raise HostToolError("post_hook_error", origin="middleware") from None
                         check()
             except RequestPending:
                 # Durable user input yields without recording a failed tool result.
@@ -355,26 +403,57 @@ class ToolExecutor:
                 CURRENT.reset(token)
                 raise
             except asyncio.CancelledError:
-                cancelled, code = True, "cancelled"
+                cancelled, code, origin = True, "cancelled", "cancelled"
             except TimeoutError:
-                code = "tool_timeout"
+                code, origin = "tool_timeout", "timeout"
+            except HostToolError as error:
+                code, origin = error.code, error.origin
             except ServiceError as error:
                 code = error.code
             except Exception:
                 code = "tool_error"
             try:
+                if code is not None and not cancelled:
+                    # A task/path failure does not waive the current host fences.
+                    # Policy resolution rechecks async grants as well as the
+                    # synchronous scope. A newly denied authority cannot be
+                    # mistaken for the original recoverable tool exception.
+                    try:
+                        check()
+                        if (origin in {"tool", "timeout", "resource"}
+                                and admission is not None
+                                and admission.decision != "deny"):
+                            current = await self.redecide(invocation, admission.spec, context.scope)
+                            check()
+                            if current == "deny":
+                                code, origin = "permission_denied", "authority"
+                    except ServiceError as error:
+                        code, origin = error.code, "authority"
                 started: bool | None = True if returned else None if entering else False
                 result_available: bool | None = (
                     True if available else None if entering and not returned else False
                 )
-                if context.scope is not None and entering and not returned:
-                    observed = await settled(context.scope.operations.observe(invocation))
+                if (context.scope is not None and entering and not returned
+                        and disposition(code, origin) != "host_fatal"):
+                    try:
+                        observed = await settled(context.scope.operations.observe(invocation))
+                    except HostToolError:
+                        raise
+                    except ServiceError as error:
+                        if disposition(error.code, "observation") == "host_fatal":
+                            raise
+                        observed = None
                     if observed is not None:
-                        started = cast(bool | None, observed["executor_started"])
-                        result_available = True if observed["output_complete"] is True else None
+                        # Output/log completeness is not tool-result completeness.
+                        result_available = (True if observed.get("result_available") is True
+                                            else None)
                         value = observed
                         available = True
+                    check()
                 outcome = ToolObservation(call_id=invocation.call_id,
+                    outcome_version=VERSION if code is not None else None,
+                    failure_origin=origin if code is not None else None,
+                    failure_disposition=disposition(code, origin) if code is not None else None,
                     provider_call_id=invocation.provider_call_id,
                     arguments=cast(dict[str, JsonValue], parse_json(invocation.arguments_json)),
                     span_id=invocation.span_id, step_index=invocation.step_index,

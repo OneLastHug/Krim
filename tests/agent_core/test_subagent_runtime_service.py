@@ -281,8 +281,12 @@ async def test_child_tool_failure_is_returned_not_fatal(tmp_path: Path) -> None:
             text="/note k", request_key="root-note", target="target-http",
         ))
         root_result = await asyncio.wait_for(h.service.wait(failed.id), 10)
-        # 同一错误在单代理默认语义下仍然使运行失败（fail_on_tool_error=True）。
-        assert root_result.status == "failed"
+        # Root Code and child now share the same ordinary-error disposition.
+        assert root_result.status == "completed", root_result.code
+        root_facts = await h.service.result(failed.id)
+        failure = next(item for item in root_facts.tools if item.name == "lookup_note")
+        assert failure.code == "tool_error" and failure.failure_disposition == "model_continue"
+        assert root_facts.model_steps >= 2
     finally:
         await close_harness(h)
 

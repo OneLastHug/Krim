@@ -62,6 +62,8 @@ class SDKExecutionPolicy:
     tool_timeout: float | None = None
     approval_timeout: float | None = None
     batch_approvals: bool = True
+    # Compatibility for unclassified historical observations only. New host
+    # outcomes always use their trusted disposition, independent of this flag.
     fail_on_tool_error: bool = True
 
     def __post_init__(self) -> None:
@@ -131,6 +133,7 @@ class SDKExecutionPlan:
     on_completed: CompletionHook | None = None
     subagents: Any | None = None
     stream_check: Callable[[], None] | None = None
+    authorize_request: Callable[[], Awaitable[None]] | None = None
 
 
 async def execute_sdk(plan: SDKExecutionPlan) -> ProbeResult:
@@ -153,6 +156,7 @@ async def execute_sdk(plan: SDKExecutionPlan) -> ProbeResult:
         workspace=plan.workspace,
         execution_budget=plan.execution_budget,
         stream_check=plan.stream_check,
+        authorize_request=plan.authorize_request,
         request_slot=(
             (lambda index: plan.subagents.request_slot(plan.run_id, index, plan.check))
             if plan.subagents is not None else None

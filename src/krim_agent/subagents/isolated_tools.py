@@ -244,4 +244,5 @@ def isolated_executor(base: ToolExecutor, directory: str) -> ToolExecutor:
         base.post,
         middleware=base.middleware,
         wrap=base.wrap,
+        effect_scope=base.effect_scope,
     )

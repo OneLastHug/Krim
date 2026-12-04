@@ -105,12 +105,14 @@ class ToolCatalogService:
         key = self._check(scope)
         names = self._names(handles)
         self._active.setdefault(key, set(self._initial)).update(names)
-        return self.active_specs(scope)
+        return self._active_specs(key)
 
-    def active_specs(self, scope: SessionToolScope) -> tuple[ToolSpec, ...]:
-        key = self._check(scope)
+    def _active_specs(self, key: tuple[str, ...]) -> tuple[ToolSpec, ...]:
         active = self._active.get(key, self._initial)
         return tuple(spec for name, spec in self._specs.items() if name in active)
+
+    def active_specs(self, scope: SessionToolScope) -> tuple[ToolSpec, ...]:
+        return self._active_specs(self._check(scope))
 
     def snapshot(self, scope: SessionToolScope) -> dict[str, JsonValue]:
         key = self._check(scope)
@@ -118,7 +120,7 @@ class ToolCatalogService:
             "version": "tool-catalog/1",
             "scope_fingerprint": fingerprint(list(key)),
             "catalog_fingerprint": self._catalog_hash,
-            "active_handles": [self._handle(spec.name) for spec in self.active_specs(scope)],
+            "active_handles": [self._handle(spec.name) for spec in self._active_specs(key)],
         }
 
     def restore(self, scope: SessionToolScope, snapshot: Mapping[str, Any]) -> None:

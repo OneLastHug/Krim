@@ -22,7 +22,7 @@ from krim_agent.runtime.contracts import settled
 from krim_agent.tools.bundles import ModeGuard, compose_executor
 from krim_agent.tools.catalog_search import ToolCatalogService, scope_key
 from krim_agent.tools.core import Decision, Invocation, ToolSpec
-from krim_agent.tools.executor import ToolExecutor
+from krim_agent.tools.executor import EffectScope, ToolExecutor
 from krim_agent.tools.mcp_resources import (
     MCPResourceBinding,
     MCPResourceService,
@@ -108,14 +108,18 @@ class RunTools:
         self._registry_hash = fingerprint(executor.registry.schemas())
         self._close_task: asyncio.Task[None] | None = None
 
-    def _check(self) -> None:
+    def _check(self) -> list[dict[str, JsonValue]]:
         if self._close_task is not None:
             raise ServiceError("closed", 409)
         if scope_key(self.scope) != self._scope_key:
             raise ServiceError("permission_denied", 403)
-        self.executor.registry.assert_current()
-        if fingerprint(self.executor.registry.schemas()) != self._registry_hash:
+        # schemas() already checks every source registry and live definition.
+        # Reuse this result only in the current synchronous call, never across
+        # an await or a later model/tool boundary.
+        schemas = self.executor.registry.schemas()
+        if fingerprint(schemas) != self._registry_hash:
             raise ServiceError("tool_binding_changed")
+        return schemas
 
     @property
     def trusted_readonly_names(self) -> frozenset[str]:
@@ -126,13 +130,11 @@ class RunTools:
 
     def schemas(self) -> list[dict[str, JsonValue]]:
         """Current model input; complete executor authority is not reduced."""
-        self._check()
         active = {spec.name for spec in self.catalog.active_specs(self.scope)}
         active.add("tool_search")
         if self.visible is not None:
             active &= self.visible
-        return [descriptor for descriptor in self.executor.registry.schemas()
-                if descriptor["name"] in active]
+        return [descriptor for descriptor in self._check() if descriptor["name"] in active]
 
     def checkpoint(self) -> dict[str, Any]:
         self._check()
@@ -196,6 +198,67 @@ class RunTools:
             self.resources.release(cleanup_scope)
 
 
+def assemble_run_catalog(
+    base: ToolExecutor,
+    *,
+    resolve: SessionScopeResolver,
+    host: ToolRuntime | None = None,
+    bundles: Iterable[ToolBundle] = (),
+    account_bundle: ToolBundle | None = None,
+    resource_bindings: Iterable[MCPResourceBinding] = (),
+    owner_scope: SessionToolScope | None = None,
+    guard: ModeGuard | None = None,
+    media_sink: ResourceMediaSink | None = None,
+    effect_scope: EffectScope | None = None,
+) -> tuple[ToolExecutor, ToolCatalogService, MCPResourceService]:
+    """The shared, side-effect-free catalog assembly for execution and views.
+
+    This only composes already-owned bindings. It never opens a connection,
+    resolves a producer, invokes a tool or grants execution authority. Views use
+    no owner scope; actual per-Run fingerprints remain in model_start snapshots.
+    """
+    base.registry.assert_current()
+    selected = list(bundles)
+    bindings: list[MCPResourceBinding] = []
+    if host is not None:
+        host_bundle = host.bundle(resolve)
+        host_specs = {spec.name: spec for spec in host_bundle.specs}
+        retained = []
+        for spec, frozen_hash in base.registry._frozen:
+            replacement = host_specs.get(spec.name)
+            if replacement is None:
+                retained.append(spec)
+            elif frozen_hash != replacement.fingerprint:
+                raise ServiceError("tool_binding_changed")
+        if len(retained) != len(base.registry._frozen):
+            # Rebind only identical host tools; retain the native policy/hooks.
+            base = ToolExecutor(
+                ToolRegistry(tuple(retained), dependencies=(base.registry,)),
+                base.policy, base.pre, base.post,
+                middleware=base.middleware, wrap=base.wrap,
+                effect_scope=base.effect_scope,
+            )
+        selected.append(host_bundle)
+        bindings.extend(MCPResourceBinding(
+            "host:" + connection.config.name, connection, owner_scope,
+        ) for connection in host.connections)
+    if account_bundle is not None:
+        selected.append(account_bundle)
+    bindings.extend(resource_bindings)
+    resources = MCPResourceService(bindings, media_sink=media_sink)
+    selected.append(resources.bundle(resolve))
+    ordinary = compose_executor(base, selected)
+    ordinary_specs = tuple(spec for spec, _ in ordinary.registry._frozen)
+    catalog = ToolCatalogService(ordinary_specs, owner_scope=owner_scope)
+    executor = compose_executor(
+        ordinary, (catalog.bundle(resolve),), guard=guard,
+        guard_confirms=(guard is not None and owner_scope is not None
+                        and owner_scope.project_id is not None),
+        effect_scope=effect_scope,
+    )
+    return executor, catalog, resources
+
+
 async def open_run_tools(
     base: ToolExecutor,
     *,
@@ -208,20 +271,16 @@ async def open_run_tools(
     media_sink: ResourceMediaSink | None = None,
     visible: frozenset[str] | None = None,
     deny: Iterable[str] = (),
+    effect_scope: EffectScope | None = None,
 ) -> RunTools:
-    """Compose one executor, preserving base hooks and guarding every tool.
+    """Open account connections, then compose the same catalog used by views.
 
-    scope comes from SessionToolHost.by_run(run_id), not a fabricated Invocation.
-    Tool execution policies still call resolve(invocation) to reauthorize live
-    access. Guard is the host's current plan-mode policy and also covers account
-    tools with unknown side effects. The run owner must persist checkpoint data
-    outside compacted model text before disposing this object.
+    scope comes from SessionToolHost.by_run(run_id). Every real invocation still
+    resolves its live scope through the original policy and effect pipeline.
     """
     scope_key(scope)
-    base.registry.assert_current()
     denied = frozenset(deny)
     if denied:
-        # 子代理profile排除集（如ask_user）：deny只收敛，绝不放行既有ask。
         inner = guard
 
         async def deny_guard(invocation: Invocation) -> Decision:
@@ -231,55 +290,24 @@ async def open_run_tools(
 
         guard = deny_guard
     account: AccountMCPBundle | None = None
-    selected = list(bundles)
-    bindings: list[MCPResourceBinding] = []
     try:
-        if host is not None:
-            host_bundle = host.bundle(resolve)
-            host_specs = {spec.name: spec for spec in host_bundle.specs}
-            retained = []
-            for spec, frozen_hash in base.registry._frozen:
-                replacement = host_specs.get(spec.name)
-                if replacement is None:
-                    retained.append(spec)
-                elif frozen_hash != replacement.fingerprint:
-                    raise ServiceError("tool_binding_changed")
-            if len(retained) != len(base.registry._frozen):
-                # Early legacy composition already included these exact host
-                # tools. Rebind only identical specs to live scope wrappers;
-                # keep the base native policy and the complete host pipeline.
-                base = ToolExecutor(
-                    ToolRegistry(tuple(retained), dependencies=(base.registry,)),
-                    base.policy, base.pre, base.post,
-                    middleware=base.middleware, wrap=base.wrap,
-                )
-            selected.append(host_bundle)
-            bindings.extend(MCPResourceBinding(
-                "host:" + connection.config.name, connection, scope,
-            ) for connection in host.connections)
+        bindings: list[MCPResourceBinding] = []
         if account_mcp is not None:
             configs = await account_mcp.configurations_for_turn(scope.turn_id)
             scope.check()
             account = await account_mcp.open_bundle(configs, resolve, scope=scope)
-            selected.append(account.bundle)
             bindings.extend(MCPResourceBinding(
                 "account:" + connection.config.name, connection, scope,
             ) for connection in account.connections)
-        resources = MCPResourceService(bindings, media_sink=media_sink)
-        selected.append(resources.bundle(resolve))
-        ordinary = compose_executor(base, selected)
-        # Source-less native/session tools form the small always-active core;
-        # external schemas load via discovery. tool_search itself is appended
-        # separately so it can never be hidden by its own selection state.
-        ordinary_specs = tuple(spec for spec, _ in ordinary.registry._frozen)
-        catalog = ToolCatalogService(ordinary_specs, owner_scope=scope)
-        executor = compose_executor(
-            ordinary, (catalog.bundle(resolve),), guard=guard,
-            guard_confirms=guard is not None and scope.project_id is not None,
+        executor, catalog, resources = assemble_run_catalog(
+            base, resolve=resolve, host=host, bundles=bundles,
+            account_bundle=account.bundle if account is not None else None,
+            resource_bindings=bindings, owner_scope=scope, guard=guard,
+            media_sink=media_sink, effect_scope=effect_scope,
         )
         return RunTools(
             executor, scope, catalog, resources, account=account,
-            connections=(binding.connection for binding in bindings),
+            connections=resources._bindings.values(),
             web=(cast(WebResultState, host.web)
                  if host is not None and host.web is not None else None),
             visible=visible,

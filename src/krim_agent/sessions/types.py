@@ -12,6 +12,7 @@ from pydantic import (
 
 from krim_agent.context.types import ContextPolicy
 from krim_agent.contracts import Message, StrictModel
+from krim_agent.execution_environments.contracts import EnvironmentMode
 from krim_agent.sandbox.tasks import SandboxCompletion
 
 TargetKey = Literal[
@@ -24,9 +25,15 @@ Key = str
 class SessionCreate(StrictModel):
     request_key: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$")
     title: str = Field(default="新对话", min_length=1, max_length=128)
+    # target-http 为历史通用入口；环境由 environment / 项目默认解析。
+    # 显式 target-development 兼容为明确开发环境请求，不可用时拒绝。
+    # demo / retired / workspace 等历史适配器不参与环境解析。
     target_key: TargetKey = "target-http"
     context_policy: ContextPolicy | None = None
     project_id: str | None = Field(default=None, min_length=1, max_length=128)
+    # 用户明确选择的环境模式（脚本沙箱/开发工作区）。target-http 是通用
+    # 入口；显式 target-development 只能与 development 同时给出。
+    environment: EnvironmentMode | None = None
     # 每会话自定义模型选择（model_gateway.GatewaySelection 的 JSON 形状）。
     # None 时使用账号默认选择，仍无默认则保持宿主目标。字段用 dict 入口，
     # 避免 sessions 与 model_gateway 包互相导入；形状由配置域解析时校验。
@@ -39,10 +46,15 @@ class SessionCreate(StrictModel):
         return value.model_dump(mode="json") if isinstance(value, BaseModel) else value
 
     def model_dump(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
-        """旧 create 请求摘要兼容：未选择自定义模型时该字段不参与哈希。"""
+        """旧 create 请求摘要兼容：未给定的字段不参与哈希。
+
+        未指定目标或环境时，解析结果由宿主在创建时决定并落库；请求身份仍
+        只是这次请求本身，环境变化不会改变同一请求键的含义。
+        """
         document = super().model_dump(*args, **kwargs)
-        if document.get("model_selection") is None:
-            document.pop("model_selection", None)
+        for optional in ("model_selection", "target_key", "environment"):
+            if document.get(optional) is None:
+                document.pop(optional, None)
         return document
 
 

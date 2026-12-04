@@ -10,7 +10,7 @@ import type { ObsPage } from "../observability/obs-route";
 import { openDevelopmentPanel, type DevelopmentPanelSnapshot } from "../lib/workbench-events";
 import { request } from "../api";
 import { parseSidebar } from "../lib/session-sidebar";
-import { AppSidebar } from "./AppSidebar";
+import { AppSidebar, type CollaborationNavigation } from "./AppSidebar";
 import { PopoverMenu } from "./popover-menu";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
@@ -43,7 +43,9 @@ const themes: { id: DisplayTheme; label: string }[] = [
 ];
 const readingSizes = [12, 14, 16] as const;
 
-export function WorkbenchLayout({ view, apiKey = "", identity, identityLoading, identityError, accountName = "", gatewayName = "", workspaceNames = {}, accountAdmin = false, onAccountTab, onLogout, theme, onThemeSelect, readingSize, onReadingSizeSelect, chatTitle, chat, httpEnabled, beforeSessionSelect, onNavigate, onConnect, onOpenTask, canOpenTask, actions, inspector, children, onObservabilityPage, observabilityPage }: {
+export function WorkbenchLayout({ collaboration, collaborationTitle, collaborationActions, onAgent, onCode, view, apiKey = "", identity, identityLoading, identityError, accountName = "", gatewayName = "", workspaceNames = {}, accountAdmin = false, onAccountTab, onLogout, theme, onThemeSelect, readingSize, onReadingSizeSelect, chatTitle, chat, httpEnabled, beforeSessionSelect, onNavigate, onConnect, onOpenTask, canOpenTask, actions, inspector, children, onObservabilityPage, observabilityPage }: {
+  collaboration?: CollaborationNavigation; collaborationTitle?: string; collaborationActions?: ReactNode;
+  onAgent?: () => void; onCode?: () => void;
   apiKey?: string;
   view: WorkbenchView; identity: Actor | null; identityLoading: boolean; identityError: string;
   accountName?: string; gatewayName?: string; workspaceNames?: Record<string, string>; accountAdmin?: boolean;
@@ -63,9 +65,10 @@ export function WorkbenchLayout({ view, apiKey = "", identity, identityLoading, 
   const [searchOpen, setSearchOpen] = useState(false), [query, setQuery] = useState(""), [searchIndex, setSearchIndex] = useState(0);
   const moreRef = useRef<HTMLButtonElement>(null);
   const previousIdentity = useRef("");
-  const currentTitle = view === "chat" ? chatTitle || workbenchTitles[view] : workbenchTitles[view];
-  const sidebarProps = { active: view, apiKey, onCreateInGroup: openCreate, identity, identityLoading, identityError, chat, httpEnabled, beforeSessionSelect, onClose: () => setNavOpen(false), accountName, gatewayName, workspaceNames, accountAdmin, onAccountTab, onLogout, onObservabilityPage, observabilityPage };
-  const chatSession = view === "chat" ? chat : null;
+  const isChat = view === "chat" && !collaboration;
+  const currentTitle = collaboration ? collaborationTitle || "协作" : isChat ? chatTitle || workbenchTitles[view] : workbenchTitles[view];
+  const sidebarProps = { active: view, apiKey, onCreateInGroup: openCreate, identity, identityLoading, identityError, chat, httpEnabled, beforeSessionSelect, onClose: () => setNavOpen(false), accountName, gatewayName, workspaceNames, accountAdmin, onAccountTab, onLogout, onObservabilityPage, observabilityPage, collaboration, onAgent, onCode };
+  const chatSession = isChat ? chat : null;
   const canCreate = !!chatSession?.ready && chatSession.canWrite;
   const canRefresh = !!chatSession?.ready && !!chatSession.session;
   const canCloseSession = canRefresh && chatSession.session?.status === "open" && chatSession.canWrite && !chatSession.controlling;
@@ -87,6 +90,7 @@ export function WorkbenchLayout({ view, apiKey = "", identity, identityLoading, 
     return () => window.removeEventListener("krim:development-state", receive);
   }, [snapshotScope, chat?.ready]);
   function openCreate(groupId?: string) {
+    if (collaboration) { if (collaboration.canCreate) { collaboration.create(); setNavOpen(false); } return; }
     if (!chat?.ready || !chat.canWrite || chat.creating || chat.newPending) return;
     beforeSessionSelect?.(chat.workspace, "");
     chat.select(chat.workspace, "");
@@ -107,6 +111,7 @@ export function WorkbenchLayout({ view, apiKey = "", identity, identityLoading, 
   }, [searchOpen, apiKey, chat?.ready, chat?.workspace, identity?.principal_id, identity?.generation]);
   function openSearch() {
     if (!identity) return;
+    if (collaboration) { setNavOpen(false); collaboration.search(); return; }
     if (view !== "chat") onNavigate("chat");
     setNavOpen(false); setQuery(""); setSearchIndex(0); setSearchOpen(true);
   }
@@ -119,6 +124,9 @@ export function WorkbenchLayout({ view, apiKey = "", identity, identityLoading, 
     if (identityError || next && previousIdentity.current && next !== previousIdentity.current) { setSearchOpen(false); setQuery(""); }
     if (next) previousIdentity.current = next;
   }, [identity?.principal_id, identity?.generation, identityError]);
+  useEffect(() => {
+    setSearchOpen(false); setInspectorOpen(false); setMoreOpen(false);
+  }, [!!collaboration]);
   useEffect(() => {
     const keydown = (event: KeyboardEvent) => {
       if ((event.ctrlKey || event.metaKey) && !event.isComposing && !document.querySelector('[role="dialog"]')) {
@@ -141,20 +149,21 @@ export function WorkbenchLayout({ view, apiKey = "", identity, identityLoading, 
         onCreate={() => openCreate()} />
     </div>}
     <div className="workbench-main">
-      <header className={`chat-toolbar${view !== "chat" ? " is-bordered" : ""}`} aria-label="会话标题栏">
+      <header className={`chat-toolbar${!isChat ? " is-bordered" : ""}`} aria-label="会话标题栏">
         <Button variant="ghost" className="icon-button" aria-label={mobile ? "打开导航" : collapsed ? "展开侧栏" : "收起侧栏"} title={mobile ? "打开导航" : collapsed ? "展开侧栏" : "收起侧栏"} aria-expanded={mobile ? navOpen : !collapsed} onClick={() => mobile ? setNavOpen(true) : setCollapsed(value => !value)}><PanelLeft aria-hidden="true" /></Button>
         <span className="actions-divider" aria-hidden="true"></span>
-        <div className="toolbar-title"><h1 title={currentTitle}>{currentTitle}</h1>{view === "chat" && panel?.projectTitle && <button type="button" className="toolbar-project-pill" title="查看项目权限详情" onClick={() => chat && openDevelopmentPanel(chat, "project")}><Folder aria-hidden="true"/>{panel.projectTitle}</button>}</div>
+        <div className="toolbar-title"><h1 title={currentTitle}>{currentTitle}</h1>{isChat && panel?.projectTitle && <button type="button" className="toolbar-project-pill" title="查看项目权限详情" onClick={() => chat && openDevelopmentPanel(chat, "project")}><Folder aria-hidden="true"/>{panel.projectTitle}</button>}</div>
         <div className="toolbar-actions">
-          {view === "chat" && <Button variant="ghost" className="icon-button" aria-label="新建对话" title="新建对话" disabled={!canCreate} onClick={() => openCreate()}><SquarePlus aria-hidden="true" /></Button>}
-          {view === "chat" && <>
+          {collaboration && collaborationActions}
+          {isChat && <Button variant="ghost" className="icon-button" aria-label="新建对话" title="新建对话" disabled={!canCreate} onClick={() => openCreate()}><SquarePlus aria-hidden="true" /></Button>}
+          {isChat && <>
             <Button variant="ghost" className="icon-button" aria-label="项目文件工作区" title="项目文件工作区" aria-pressed={panel?.filesOpen ?? false} disabled={!chat?.ready} onClick={() => chat && openDevelopmentPanel(chat, "files")}><Folder aria-hidden="true"/></Button>
             <Button variant="ghost" className="icon-button" aria-label="浏览器预览" title="浏览器实时预览" aria-pressed={panel?.browserOpen ?? false} disabled={!chat?.ready} onClick={() => chat && openDevelopmentPanel(chat, "browser")}><Globe aria-hidden="true"/></Button>
             <Button variant="ghost" className="icon-button" aria-label="开发信息栏" title="开发信息栏" aria-pressed={panel?.infoOpen ?? false} disabled={!chat?.ready} onClick={() => chat && openDevelopmentPanel(chat, "info")}><PanelRight aria-hidden="true"/></Button>
           </>}
-          <Button variant="ghost" className="icon-button" ref={moreRef} aria-label="更多操作" title="更多操作" aria-haspopup="menu" aria-expanded={moreOpen} onClick={() => setMoreOpen(open => !open)}><MoreVertical aria-hidden="true" /></Button>
+          {!collaboration && <Button variant="ghost" className="icon-button" ref={moreRef} aria-label="更多操作" title="更多操作" aria-haspopup="menu" aria-expanded={moreOpen} onClick={() => setMoreOpen(open => !open)}><MoreVertical aria-hidden="true" /></Button>}
         </div>
-        <PopoverMenu open={moreOpen} anchor={moreRef.current} onClose={() => setMoreOpen(false)} label="更多操作">
+        <PopoverMenu open={moreOpen && !collaboration} anchor={moreRef.current} onClose={() => setMoreOpen(false)} label="更多操作">
           {canOpenTask && <button type="button" role="menuitem" className="menu-item" onClick={() => { setMoreOpen(false); onOpenTask(); }}>
             <ArrowUpRight aria-hidden="true" />打开任务
           </button>}
@@ -173,15 +182,15 @@ export function WorkbenchLayout({ view, apiKey = "", identity, identityLoading, 
           </button>
         </PopoverMenu>
       </header>
-      <div className={`workbench-content${inspectorOpen && view !== "chat" && !narrow ? " inspector-open" : ""}`}>
-        <main className={`workbench-page${view === "chat" ? " is-chat" : ""}`} id="main-content" tabIndex={-1}>{children}</main>
-        {inspectorOpen && view !== "chat" && !narrow && <div className="inspector-desktop">{inspector}</div>}
+      <div className={`workbench-content${inspectorOpen && !collaboration && view !== "chat" && !narrow ? " inspector-open" : ""}`}>
+        <main className={`workbench-page${view === "chat" || collaboration ? " is-chat" : ""}`} id="main-content" tabIndex={-1}>{children}</main>
+        {inspectorOpen && !collaboration && view !== "chat" && !narrow && <div className="inspector-desktop">{inspector}</div>}
       </div>
     </div>
     <Dialog open={navOpen && mobile} onOpenChange={setNavOpen}><DialogContent className="mobile-drawer-content" aria-label="主导航与对话" aria-describedby={undefined}><DialogHeader className="drawer-heading"><DialogTitle>导航与会话</DialogTitle></DialogHeader><AppSidebar {...sidebarProps} footerExtra={actions} onNavigate={onNavigate} onOpenSearch={openSearch} onConnect={onConnect}
       theme={theme} onThemeSelect={onThemeSelect} readingSize={readingSize} onReadingSizeSelect={onReadingSizeSelect}
       onCreate={() => openCreate()} className="drawer-sidebar" /></DialogContent></Dialog>
-    <Dialog open={searchOpen} onOpenChange={setSearchOpen}><DialogContent className="session-search-dialog" aria-label="查找对话" aria-describedby={undefined}>
+    <Dialog open={searchOpen && !collaboration} onOpenChange={setSearchOpen}><DialogContent className="session-search-dialog" aria-label="查找对话" aria-describedby={undefined}>
       <DialogHeader><DialogTitle>查找对话</DialogTitle></DialogHeader>
       <Input aria-label="搜索当前列表" placeholder="按名称查找当前列表…" value={query} onChange={event => { setQuery(event.target.value); setSearchIndex(0); }} onKeyDown={event => {
         if (event.nativeEvent.isComposing) return;
@@ -192,7 +201,7 @@ export function WorkbenchLayout({ view, apiKey = "", identity, identityLoading, 
       <div className="session-search-results search-results">{results.map((item, index) => <Button key={item.id} variant="ghost" className={`search-result-btn${index === searchIndex ? " is-highlighted" : ""}`} onMouseEnter={() => setSearchIndex(index)} onClick={() => selectSearch(item.id)}><span className="search-result-main"><strong>{item.title}</strong><small className="session-search-group">{searchGroups[item.id] ?? workspaceNames[chat?.workspace ?? ""] ?? "当前工作区"}</small></span>{item.status === "closed" && <span>已关闭</span>}</Button>)}{!results.length && <p>{chat?.ready ? "当前列表中没有匹配的对话" : "正在读取对话列表"}</p>}</div>
       <p className="session-search-scope">仅查找当前工作区已加载的对话</p>
     </DialogContent></Dialog>
-    <Dialog open={inspectorOpen && view !== "chat" && narrow} onOpenChange={setInspectorOpen}><DialogContent className="mobile-inspector-content" aria-label="对象详情" aria-describedby={undefined}><DialogHeader className="drawer-heading"><DialogTitle>对象详情</DialogTitle></DialogHeader>{inspector}</DialogContent></Dialog>
+    <Dialog open={inspectorOpen && !collaboration && view !== "chat" && narrow} onOpenChange={setInspectorOpen}><DialogContent className="mobile-inspector-content" aria-label="对象详情" aria-describedby={undefined}><DialogHeader className="drawer-heading"><DialogTitle>对象详情</DialogTitle></DialogHeader>{inspector}</DialogContent></Dialog>
   </div>;
 }
 

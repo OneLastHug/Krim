@@ -1,7 +1,7 @@
 """Persistent project containers consuming I's shared repository and authority."""
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -15,6 +15,7 @@ from krim_agent.development.ports import (
     EnvironmentRepository,
     ProcessRecord,
     ProcessRepository,
+    RuntimeStatus,
     command_digest,
 )
 
@@ -36,6 +37,9 @@ class DevelopmentBackend:
         self.mount_check = mount_check
         self.processes = processes
         self.downloads = downloads
+        self.on_stopped: (
+            Callable[[ProcessRecord, RuntimeStatus], Awaitable[None]] | None
+        ) = None
 
     async def _network_check(self, spec: RuntimeSpec) -> None:
         await docker.check_network(self.runner, spec)
@@ -343,6 +347,9 @@ class DevelopmentBackend:
             code = code if stopped["State"]["Status"] == "exited" and type(code) is int else None
             state = "exited" if was_exited and code is not None else "cancelled"
             await self._finish_process(row, state, code, spec.execution_id)
+            if self.on_stopped is not None and spec.execution_id is not None:
+                saved = await self.processes.get(row.handle.process_id)
+                await self.on_stopped(saved, RuntimeStatus(spec.execution_id, "exited", code))
             await docker.checked(self.runner, ("rm", "--force", str(spec.execution_id)))
         if incomplete:
             raise EnvironmentError("execution_cleanup_unknown")

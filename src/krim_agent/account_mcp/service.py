@@ -811,6 +811,7 @@ class AccountMCPService:
                 ToolExecutor(
                     registry, policy, base.pre, base.post,
                     middleware=base.middleware, wrap=base.wrap,
+                    effect_scope=base.effect_scope,
                 ),
                 tuple(connections),
             )

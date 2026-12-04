@@ -12,6 +12,7 @@ PROJECT_CAPABILITIES = {
     "search": "read",
     "write": "write",
     "edit": "write",
+    "remove": "write",
     "preview_register": "write",
     "preview_status": "read",
     "preview_stop": "write",

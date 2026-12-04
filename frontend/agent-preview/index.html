@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="bright">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Krim Agent · 协作样板</title>
+  <link rel="stylesheet" href="./style.css">
+  <link rel="stylesheet" href="./panels.css">
+  <link rel="stylesheet" href="./responsive.css">
+</head>
+<body>
+  <div class="workbench-shell" id="app-shell">
+    <div class="desktop-sidebar" id="sidebar">
+      <aside class="app-sidebar" aria-label="Krim Agent 工作区侧栏">
+        <div class="sidebar-code-navigation">
+          <div class="sidebar-mode-tabs" aria-label="工作模式">
+            <button type="button" data-surface="agent" aria-current="page">Krim Agent</button>
+            <button type="button" data-surface="code"><span data-icon="code-xml"></span>Code</button>
+          </div>
+          <button class="sidebar-code-action" id="new-conversation"><span data-icon="square-pen"></span><span id="new-label">新建会话</span><kbd>Ctrl⇧N</kbd></button>
+          <button class="sidebar-code-action" id="search-open"><span data-icon="search"></span>搜索会话<kbd>Ctrl K</kbd></button>
+          <button class="sidebar-code-action" id="roles-open"><span data-icon="settings-2"></span>自定义</button>
+          <button class="sidebar-code-action" id="more-nav" aria-expanded="false"><span data-icon="ellipsis"></span>更多</button>
+          <nav id="extra-nav" class="extra-nav" hidden aria-label="更多导航">
+            <button class="sidebar-code-action" data-action="roles">角色与能力</button>
+            <button class="sidebar-code-action" data-action="channels">消息渠道</button>
+          </nav>
+        </div>
+        <div class="sidebar-list" id="conversation-list"></div>
+        <div class="sidebar-account">
+          <button class="account-button" id="account-open" aria-label="账号菜单"><span class="account-avatar">本</span><span class="account-identity-line"><strong>本地账号</strong><span>·</span><span>当前接入</span></span><span data-icon="chevron-down"></span></button>
+          <button class="icon-button small" id="theme-toggle" aria-label="切换深浅主题" title="切换深浅主题"><span data-icon="sun-moon"></span></button>
+        </div>
+      </aside>
+    </div>
+    <div class="nav-backdrop" id="nav-backdrop" hidden></div>
+    <div class="workbench-main">
+      <header class="chat-toolbar" aria-label="会话标题栏">
+        <button class="icon-button" id="sidebar-toggle" aria-label="收起侧栏" title="收起侧栏" aria-expanded="true"><span data-icon="panel-left"></span></button>
+        <span class="actions-divider"></span>
+        <div class="toolbar-title"><h1 id="conversation-title">工作区协作</h1><button id="project-open" class="toolbar-project-pill"><span data-icon="folder"></span><span id="project-title">共享工作区</span></button></div>
+        <div class="toolbar-actions">
+          <button class="icon-button" id="members-open" aria-label="会话成员" title="会话成员"><span data-icon="users"></span></button>
+          <button class="icon-button" id="execution-toggle" aria-label="打开执行详情" title="执行详情" aria-pressed="false"><span data-icon="panel-right"></span></button>
+          <button class="icon-button" id="thread-menu-open" aria-label="更多会话操作" title="更多会话操作"><span data-icon="ellipsis-vertical"></span></button>
+        </div>
+      </header>
+      <div class="conversation-layout" id="conversation-layout">
+        <main class="conversation-main" id="main-content" tabindex="-1">
+          <div id="thread-notice" class="thread-notice" hidden></div>
+          <div id="channel-notice" class="channel-notice" hidden></div>
+          <div class="message-scroll" id="message-scroll"><div class="message-column" id="messages" aria-live="polite" aria-relevant="additions"></div></div>
+          <div class="composer-region">
+            <div id="member-activity" class="member-activity" aria-live="polite"></div>
+            <div class="composer-anchor">
+              <div class="mention-menu" id="mention-menu" role="listbox" aria-label="选择提及的成员" hidden></div>
+              <form class="chat-composer" id="composer">
+                <label for="chat-prompt" class="sr-only">消息</label>
+                <button class="composer-add" type="button" aria-label="添加（规划中）" title="添加（规划中）" disabled><span data-icon="plus"></span></button>
+                <textarea id="chat-prompt" placeholder="输入消息，@ 提及成员…" rows="1" autocomplete="off"></textarea>
+                <div class="chat-compose-actions"><button class="chat-send" id="send-button" type="submit" aria-label="发送消息" title="发送消息" disabled><span data-icon="corner-down-left"></span></button></div>
+              </form>
+            </div>
+            <div class="composer-footnote"><span id="audience-label">未提及成员时，仅记录消息</span><span>Enter 发送 · Shift Enter 换行</span></div>
+          </div>
+        </main>
+        <aside class="execution-panel" id="execution-panel" aria-label="成员执行详情" hidden></aside>
+      </div>
+    </div>
+  </div>
+  <button class="review-launch" id="review-open" title="交互样板，仅使用本地数据"><span data-icon="sliders-horizontal"></span>样板状态</button>
+  <div id="portal-root"></div>
+  <div class="toast" id="toast" role="status" hidden></div>
+  <script src="./icons.js"></script>
+  <script src="./fixture-data.js"></script>
+  <script src="./environment-data.js"></script>
+  <script src="./app.js"></script>
+  <script src="./dialogs.js"></script>
+  <script src="./capabilities.js"></script>
+  <script src="./role-config.js"></script>
+</body>
+</html>

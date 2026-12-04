@@ -39,6 +39,10 @@ from krim_agent.contracts import (
     encoded,
     fingerprint,
 )
+from krim_agent.execution_environments.contracts import (
+    EnvironmentDecision,
+    runtime_target_fingerprint,
+)
 from krim_agent.extensions import ExtensionService, extension_messages, load_turn_extensions
 from krim_agent.runtime.contracts import RunSnapshot, settled
 from krim_agent.security import PrincipalContext
@@ -68,6 +72,8 @@ CHILD_CONTEXT_SCHEMA_VERSION = 5
 CHILD_REQUEST_PREFIX = "ac-child."
 
 if TYPE_CHECKING:
+    from krim_agent.execution_environments.resolver import ExecutionEnvironmentResolver
+
     from .sqlite import SQLiteStore
 
 
@@ -399,6 +405,9 @@ async def list_sessions(
     return await read(store, operation)
 
 
+LEGACY_DEFAULT_TARGET = "target-http"
+
+
 async def create_session(
     store: SQLiteStore,
     workspace: str,
@@ -407,16 +416,41 @@ async def create_session(
     target: dict[str, JsonValue],
     policy: ContextPolicy,
     settings: Settings,
-    *, principal: PrincipalContext | None = None,
+    *, principal: PrincipalContext | None = None, use_default_project: bool = True,
+    environment: EnvironmentDecision | None = None,
+    environment_resolver: ExecutionEnvironmentResolver | None = None,
 ) -> SessionView:
     require(store)
-    # Keep old create-key replays valid when no new project field was supplied.
+    if type(use_default_project) is not bool:
+        raise ServiceError("invalid_input", 422)
+    # Preserve the existing create-key hash for the default host behavior.
     document = body.model_dump(mode="json")
     if body.project_id is None:
         document.pop("project_id", None)
+    if not use_default_project:
+        document["use_default_project"] = False
     digest = fingerprint(document)
+    # The host resolves the execution environment before this transaction and
+    # passes the decision; the request itself only decides when it pinned a
+    # target explicitly. A direct storage caller (migration, historical fixture,
+    # crash worker) has no host to resolve one and keeps the historical default
+    # target, exactly like use_default_project keeps the historical project
+    # behavior. Every product entry point goes through SessionService, which
+    # always supplies one of the two.
+    target_key = (
+        environment.target_key if environment is not None
+        else body.target_key if body.target_key is not None
+        else LEGACY_DEFAULT_TARGET
+    )
+
+    async def exact_project(conn: AsyncConnection, session_id: str) -> bool:
+        bound = await conn.scalar(select(sandbox_session_bindings.c.project_id).where(
+            sandbox_session_bindings.c.session_id == session_id,
+        ))
+        return bool(bound == body.project_id)
 
     async def operation(conn: AsyncConnection) -> SessionView:
+        decision = environment
         old = (
             (
                 await conn.execute(
@@ -437,6 +471,9 @@ async def create_session(
                 lifecycle = await session_lifecycle_row(conn, old["id"])
                 if lifecycle is not None and lifecycle["deleted_at"] is not None:
                     raise ServiceError("session_in_trash", 409)
+            if not use_default_project and store.schema_version >= 19:
+                if not await exact_project(conn, old["id"]):
+                    raise ServiceError("permission_denied", 403)
             if principal is not None and store.schema_version >= 19:
                 from krim_agent.project_access.policy import resolve_project_access
 
@@ -460,6 +497,35 @@ async def create_session(
         )
         if settings.session_max_open is not None and (count or 0) >= settings.session_max_open:
             raise ServiceError("capacity", 429)
+        if decision is not None and principal is not None and store.schema_version >= 19:
+            from .project_sessions import effective_project
+
+            current = await effective_project(
+                conn, principal.principal_id, workspace, body.project_id,
+                use_default_project=use_default_project,
+            )
+            if decision.identity.get("pending_default") is True:
+                if environment_resolver is None:
+                    raise ServiceError("environment_not_configured", 503)
+                decision = await environment_resolver.decide_in_transaction(
+                    conn, principal=principal, project_id=current, requested=decision.requested,
+                    defer_project_readiness=True,
+                )
+                if decision.target_key != target_key:
+                    raise ServiceError("environment_binding_changed", 409)
+            if current != decision.project_id:
+                # The environment was resolved for another effective project;
+                # creating with a mismatched binding would give this session an
+                # environment it was not authorized for.
+                raise ServiceError("revision_conflict", 409)
+        if decision is not None:
+            if environment_resolver is None or principal is None:
+                raise ServiceError("environment_not_configured", 503)
+            await environment_resolver.validate_decision(
+                conn, principal, decision,
+                defer_project_readiness=(body.project_id is None and use_default_project
+                                         and body.environment in {None, "auto"}),
+            )
         session_id = str(uuid.uuid4())
         row = dict(
             id=session_id,
@@ -468,7 +534,7 @@ async def create_session(
             create_key=body.request_key,
             request_hash=digest,
             title=body.title,
-            target_key=body.target_key,
+            target_key=target_key,
             target=target,
             context_policy=policy.model_dump(mode="json"),
             revision=0,
@@ -488,11 +554,33 @@ async def create_session(
                     raise ServiceError("permission_denied", 403)
                 mode = await bind_new_session(
                     conn, principal, workspace, session_id, body.project_id,
+                    use_default_project=use_default_project,
                 )
             elif body.project_id is not None:
                 raise ServiceError("permission_denied", 403)
             await initialize(conn, session_id, mode)
-        if body.target_key == "target-workspace":
+        if decision is not None:
+            from krim_agent.project_access.policy import resolve_project_access
+
+            from .execution_environment_models import session_execution_environments
+
+            access_revision = None
+            if decision.project_id is not None and principal is not None:
+                access = await resolve_project_access(conn, principal, decision.project_id)
+                access_revision = access.revision
+            frozen_environment = {
+                "schema_version": "execution-environment/1",
+                "decision": decision.model_dump(mode="json"),
+                "model_selection_source": ("explicit" if body.model_selection is not None
+                                           else "inherited"),
+                "target_fingerprint": runtime_target_fingerprint(target),
+                "project_access_revision": access_revision,
+            }
+            await conn.execute(insert(session_execution_environments).values(
+                session_id=session_id, snapshot=frozen_environment,
+                fingerprint=fingerprint(frozen_environment), created_at=time.time(),
+            ))
+        if target_key == "target-workspace":
             work_sql.require(store)
             await work_sql.initialize(conn, row, target)
         return await lifecycle_view(
@@ -505,7 +593,10 @@ async def create_session(
         found = await by_key(store, workspace, owner, body.request_key)
 
         async def check(conn: AsyncConnection) -> bool:
-            return bool((await session_row(conn, found.id))["request_hash"] == digest)
+            if (await session_row(conn, found.id))["request_hash"] != digest:
+                return False
+            return (use_default_project or store.schema_version < 19
+                    or await exact_project(conn, found.id))
 
         return found if await read(store, check) else None
 
@@ -716,6 +807,160 @@ async def _admit_boundary_target_upgrade(
     ).values(target=upgrade_target))
 
 
+async def submit_in_transaction(
+    store: SQLiteStore,
+    conn: AsyncConnection,
+    session_id: str,
+    body: TurnRequest | WorkspaceTurnRequest,
+    settings: Settings,
+    *,
+    access: ExecutionAccess | None = None,
+    actor: PrincipalContext | None = None,
+    extension_service: ExtensionService | None = None,
+    account_mcp_service: AccountMCPService | None = None,
+    upgrade_target: dict[str, JsonValue] | None = None,
+) -> TurnView:
+    """Borrow a host admission transaction; never starts a run or commits it.
+
+    The caller authenticates and rechecks its own admission scope. This executes
+    the same turn CAS, limits, target, extension and MCP freeze as submit(), so a
+    collaboration delivery can bind the new turn atomically without copying SQL.
+    It must run inside SQLiteStore.work_write, not with an arbitrary connection.
+    """
+    require(store)
+    if isinstance(body, WorkspaceTurnRequest):
+        # frozen字段仍可包含可变JSON；首个await前验证并脱离调用者的完整嵌套对象。
+        body = WorkspaceTurnRequest.model_validate_json(body.model_dump_json())
+    elif isinstance(body, TurnRequest) and body.completion is not None:
+        body = TurnRequest.model_validate_json(body.model_dump_json())
+    digest = fingerprint(body.model_dump(mode="json"))
+
+    session = await session_row(conn, session_id)
+    if actor is not None and extension_service is not None:
+        extension_service.actor(actor)
+    if session["target_key"] == "target-workspace":
+        if access is None or not isinstance(body, WorkspaceTurnRequest):
+            raise ServiceError("workspace_contract_required")
+        await work_sql.row(conn, session_id, access, write=True)
+    elif isinstance(body, TurnRequest) and body.completion is not None:
+        if session["target_key"] != "target-http" or session["target"].get("sandbox") is None:
+            raise ServiceError("workspace_contract_required")
+    old = (
+        (
+            await conn.execute(
+                select(turns).where(
+                    turns.c.session_id == session_id,
+                    turns.c.request_key == body.request_key,
+                )
+            )
+        )
+        .mappings()
+        .first()
+    )
+    if old is not None:
+        if old["request_hash"] != digest:
+            raise ServiceError("key_conflict")
+        if actor is not None and extension_service is not None:
+            extension_service.actor(actor)
+        return turn_view(old)
+    if session["target_key"] == "target-workspace":
+        work_sql.require(store)
+        if not isinstance(body, WorkspaceTurnRequest) or access is None:
+            raise ServiceError("workspace_contract_required")
+        await work_sql.row(conn, session_id, access, write=True)
+    elif isinstance(body, WorkspaceTurnRequest):
+        raise ServiceError("workspace_contract_required")
+    if session["status"] != "open" or await closing(conn, session_id):
+        raise ServiceError("session_closed")
+    if actor is not None and account_mcp_service is not None:
+        account_mcp_service.actor(actor)
+    if session["revision"] != body.expected_revision:
+        raise ServiceError("revision_conflict")
+    # 幂等重放在上方early-return，永远不会到达升级；目标升级与新turn
+    # 插入同一事务，任何后续校验失败都会整体回滚。冻结行与现行描述符
+    # 一致时不跑栅栏不写库；差异合法性按事务内实时冻结行判定。
+    if upgrade_target is not None:
+        frozen = session["target"]
+        if not (isinstance(frozen, dict) and encoded(frozen) == encoded(upgrade_target)):
+            if implementation_only_upgrade(frozen, upgrade_target):
+                await _admit_boundary_target_upgrade(store, conn, session, upgrade_target)
+    # Aggregate scheduling facts without loading all historical transcripts.
+    count, ordinal, queued_count = (
+        await conn.execute(
+            select(
+                func.count(turns.c.id),
+                func.max(turns.c.ordinal),
+                func.count(turns.c.id).filter(turns.c.status == "queued"),
+            ).where(turns.c.session_id == session_id)
+        )
+    ).one()
+    if settings.session_max_turns is not None and count >= settings.session_max_turns:
+        raise ServiceError("input_limit", 422)
+    if settings.session_max_history_bytes is not None:
+        from sqlalchemy import LargeBinary
+        from sqlalchemy import cast as sql_cast
+
+        history_bytes = await conn.scalar(
+            select(
+                func.sum(func.length(sql_cast(turns.c.text, LargeBinary))),
+            ).where(turns.c.session_id == session_id)
+        )
+        if (history_bytes or 0) + len(body.text.encode()) > settings.session_max_history_bytes:
+            raise ServiceError("input_limit", 422)
+    if settings.session_max_queued is not None and queued_count >= settings.session_max_queued:
+        raise ServiceError("capacity", 429)
+    row = dict(
+        id=str(uuid.uuid4()),
+        session_id=session_id,
+        workspace_id=session["workspace_id"],
+        owner_id=session["owner_id"],
+        request_key=body.request_key,
+        request_hash=digest,
+        text=body.text,
+        status="queued",
+        ordinal=(ordinal or 0) + 1,
+        accepted_revision=body.expected_revision,
+        run_id=None,
+        context_snapshot=None,
+        context_fingerprint=None,
+        transcript=None,
+        projection_version=builder.VERSION,
+        code=None,
+        created_at=time.time(),
+        started_at=None,
+        finished_at=None,
+    )
+    if isinstance(body, TurnRequest) and body.completion is not None:
+        if session["target_key"] != "target-http" or session["target"].get("sandbox") is None:
+            raise ServiceError("workspace_contract_required")
+    await conn.execute(insert(turns).values(**row))
+    if isinstance(body, TurnRequest) and body.completion is not None:
+        completion = body.completion.model_dump(mode="json")
+        await conn.execute(
+            insert(sandbox_turn_contracts).values(
+                turn_id=row["id"],
+                completion=completion,
+                fingerprint=fingerprint(completion),
+                created_at=time.time(),
+            )
+        )
+    if actor is not None and extension_service is not None:
+        await extension_service.freeze(
+            conn, session, row["id"], row["text"], actor, turn_admitted=True
+        )
+    if actor is not None and account_mcp_service is not None:
+        await account_mcp_service.freeze(conn, session, row["id"], actor)
+    if session["target_key"] == "target-workspace":
+        assert isinstance(body, WorkspaceTurnRequest) and access is not None
+        await work_sql.enqueue(conn, row, body, access)
+    await conn.execute(
+        update(sessions)
+        .where(sessions.c.id == session_id)
+        .values(revision=session["revision"] + 1)
+    )
+    return turn_view(row)
+
+
 async def submit(
     store: SQLiteStore,
     session_id: str,
@@ -737,130 +982,11 @@ async def submit(
     digest = fingerprint(body.model_dump(mode="json"))
 
     async def operation(conn: AsyncConnection) -> TurnView:
-        session = await session_row(conn, session_id)
-        if actor is not None and extension_service is not None:
-            extension_service.actor(actor)
-        if session["target_key"] == "target-workspace":
-            if access is None or not isinstance(body, WorkspaceTurnRequest):
-                raise ServiceError("workspace_contract_required")
-            await work_sql.row(conn, session_id, access, write=True)
-        elif isinstance(body, TurnRequest) and body.completion is not None:
-            if session["target_key"] != "target-http" or session["target"].get("sandbox") is None:
-                raise ServiceError("workspace_contract_required")
-        old = (
-            (
-                await conn.execute(
-                    select(turns).where(
-                        turns.c.session_id == session_id,
-                        turns.c.request_key == body.request_key,
-                    )
-                )
-            )
-            .mappings()
-            .first()
+        return await submit_in_transaction(
+            store, conn, session_id, body, settings, access=access, actor=actor,
+            extension_service=extension_service, account_mcp_service=account_mcp_service,
+            upgrade_target=upgrade_target,
         )
-        if old is not None:
-            if old["request_hash"] != digest:
-                raise ServiceError("key_conflict")
-            if actor is not None and extension_service is not None:
-                extension_service.actor(actor)
-            return turn_view(old)
-        if session["target_key"] == "target-workspace":
-            work_sql.require(store)
-            if not isinstance(body, WorkspaceTurnRequest) or access is None:
-                raise ServiceError("workspace_contract_required")
-            await work_sql.row(conn, session_id, access, write=True)
-        elif isinstance(body, WorkspaceTurnRequest):
-            raise ServiceError("workspace_contract_required")
-        if session["status"] != "open" or await closing(conn, session_id):
-            raise ServiceError("session_closed")
-        if actor is not None and account_mcp_service is not None:
-            account_mcp_service.actor(actor)
-        if session["revision"] != body.expected_revision:
-            raise ServiceError("revision_conflict")
-        # 幂等重放在上方early-return，永远不会到达升级；目标升级与新turn
-        # 插入同一事务，任何后续校验失败都会整体回滚。冻结行与现行描述符
-        # 一致时不跑栅栏不写库；差异合法性按事务内实时冻结行判定。
-        if upgrade_target is not None:
-            frozen = session["target"]
-            if not (isinstance(frozen, dict) and encoded(frozen) == encoded(upgrade_target)):
-                if implementation_only_upgrade(frozen, upgrade_target):
-                    await _admit_boundary_target_upgrade(store, conn, session, upgrade_target)
-        # Aggregate scheduling facts without loading all historical transcripts.
-        count, ordinal, queued_count = (
-            await conn.execute(
-                select(
-                    func.count(turns.c.id),
-                    func.max(turns.c.ordinal),
-                    func.count(turns.c.id).filter(turns.c.status == "queued"),
-                ).where(turns.c.session_id == session_id)
-            )
-        ).one()
-        if settings.session_max_turns is not None and count >= settings.session_max_turns:
-            raise ServiceError("input_limit", 422)
-        if settings.session_max_history_bytes is not None:
-            from sqlalchemy import LargeBinary
-            from sqlalchemy import cast as sql_cast
-
-            history_bytes = await conn.scalar(
-                select(
-                    func.sum(func.length(sql_cast(turns.c.text, LargeBinary))),
-                ).where(turns.c.session_id == session_id)
-            )
-            if (history_bytes or 0) + len(body.text.encode()) > settings.session_max_history_bytes:
-                raise ServiceError("input_limit", 422)
-        if settings.session_max_queued is not None and queued_count >= settings.session_max_queued:
-            raise ServiceError("capacity", 429)
-        row = dict(
-            id=str(uuid.uuid4()),
-            session_id=session_id,
-            workspace_id=session["workspace_id"],
-            owner_id=session["owner_id"],
-            request_key=body.request_key,
-            request_hash=digest,
-            text=body.text,
-            status="queued",
-            ordinal=(ordinal or 0) + 1,
-            accepted_revision=body.expected_revision,
-            run_id=None,
-            context_snapshot=None,
-            context_fingerprint=None,
-            transcript=None,
-            projection_version=builder.VERSION,
-            code=None,
-            created_at=time.time(),
-            started_at=None,
-            finished_at=None,
-        )
-        if isinstance(body, TurnRequest) and body.completion is not None:
-            if session["target_key"] != "target-http" or session["target"].get("sandbox") is None:
-                raise ServiceError("workspace_contract_required")
-        await conn.execute(insert(turns).values(**row))
-        if isinstance(body, TurnRequest) and body.completion is not None:
-            completion = body.completion.model_dump(mode="json")
-            await conn.execute(
-                insert(sandbox_turn_contracts).values(
-                    turn_id=row["id"],
-                    completion=completion,
-                    fingerprint=fingerprint(completion),
-                    created_at=time.time(),
-                )
-            )
-        if actor is not None and extension_service is not None:
-            await extension_service.freeze(
-                conn, session, row["id"], row["text"], actor, turn_admitted=True
-            )
-        if actor is not None and account_mcp_service is not None:
-            await account_mcp_service.freeze(conn, session, row["id"], actor)
-        if session["target_key"] == "target-workspace":
-            assert isinstance(body, WorkspaceTurnRequest) and access is not None
-            await work_sql.enqueue(conn, row, body, access)
-        await conn.execute(
-            update(sessions)
-            .where(sessions.c.id == session_id)
-            .values(revision=session["revision"] + 1)
-        )
-        return turn_view(row)
 
     async def confirm() -> TurnView | None:
         found = await turn_by_key(store, session_id, body.request_key)
@@ -922,6 +1048,13 @@ async def begin_run(
             raise ServiceError("capacity", 429)
         if fingerprint(session["target"]) != fingerprint(target):
             raise ServiceError("target_binding_changed")
+        if store.turn_environment_check is not None:
+            await store.turn_environment_check(conn, session["id"])
+        system_prompt = settings.system_prompt
+        if store.turn_role_prompt is not None:
+            role_prompt = await store.turn_role_prompt(conn, turn_id)
+            if role_prompt is not None:
+                system_prompt += "\n\n" + role_prompt
         ordinary_compaction = session["target_key"] not in {
             "target-development",
             "target-workspace",
@@ -1066,7 +1199,7 @@ async def begin_run(
             tools = cast(list[dict[str, JsonValue]], target["tools"])
             builder.check_budget(
                 [
-                    Message(role="system", content=settings.system_prompt),
+                    Message(role="system", content=system_prompt),
                     *extension_messages(extension_snapshot),
                     Message(role="user", content=turn["text"]),
                 ],
@@ -1084,7 +1217,7 @@ async def begin_run(
                 authorization_generation=account["authorization_generation"],
                 sources=frozen_sources,
                 current=Message(role="user", content=turn["text"]),
-                system_prompt=settings.system_prompt,
+                system_prompt=system_prompt,
                 extensions=extension_snapshot,
                 policy=policy,
                 compaction=CompactionPolicy(),
@@ -1158,7 +1291,7 @@ async def begin_run(
                     raise ServiceError("permission_denied", 403)
             builder.check_budget(
                 [
-                    Message(role="system", content=settings.system_prompt),
+                    Message(role="system", content=system_prompt),
                     *extension_messages(extension_snapshot),
                     Message(role="user", content=turn["text"]),
                 ],
@@ -1175,7 +1308,7 @@ async def begin_run(
                 target_key=session["target_key"],
                 sources=ordinary_sources,
                 current=Message(role="user", content=turn["text"]),
-                system_prompt=settings.system_prompt,
+                system_prompt=system_prompt,
                 extensions=extension_snapshot,
                 policy=policy,
                 compaction=CompactionPolicy(),
@@ -1263,7 +1396,7 @@ async def begin_run(
         extension_snapshot = cast(dict[str, JsonValue], ext)
         account_mcp = await load_turn_mcp(conn, turn["id"]) if store.schema_version >= 12 else None
         context = builder.prepare(
-            settings.system_prompt,
+            system_prompt,
             history,
             sources,
             turn["text"],
@@ -1350,6 +1483,7 @@ async def source(
     | DevelopmentSessionContext
     | OrdinarySessionContext
     | WorkspaceSessionContext
+    | ChildRunContext
     | None
 ):
     from .sqlite import SCHEMA_VERSION

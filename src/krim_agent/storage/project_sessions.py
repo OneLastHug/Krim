@@ -81,11 +81,38 @@ async def default_project(conn: AsyncConnection, owner: str, workspace: str) -> 
     return project_id
 
 
+async def effective_project(
+    conn: AsyncConnection, owner: str, workspace: str, requested: str | None,
+    *, use_default_project: bool = True, materialize_default: bool = True,
+) -> str | None:
+    """The one definition of "which project does this session actually belong to".
+
+    Callers that must resolve an execution environment before creating the
+    session use this so the environment and the binding cannot disagree; the
+    create transaction re-runs it and rejects a stale answer.
+    """
+    if requested is not None:
+        return str(requested)
+    if not use_default_project:
+        return None
+    if not materialize_default:
+        project = await conn.scalar(select(project_defaults.c.project_id).where(
+            project_defaults.c.principal_id == owner,
+            project_defaults.c.workspace_id == workspace,
+        ))
+        return str(project) if project is not None else None
+    return await default_project(conn, owner, workspace)
+
+
 async def bind_new_session(
     conn: AsyncConnection, principal: PrincipalContext, workspace: str,
     session_id: str, requested_project: str | None,
+    *, use_default_project: bool = True,
 ) -> Literal["manual", "auto", "bypass"]:
-    project_id = requested_project or await default_project(conn, principal.principal_id, workspace)
+    project_id = await effective_project(
+        conn, principal.principal_id, workspace, requested_project,
+        use_default_project=use_default_project,
+    )
     if project_id is None:
         return "manual"
     access = await resolve_project_access(conn, principal, project_id)

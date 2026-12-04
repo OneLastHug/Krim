@@ -82,6 +82,11 @@ class TerminalBackend:
         self.worker = worker
         self.authorize = authorize
         self.secrets = secrets
+        self.before_launch: Callable[[ProcessRecord], Awaitable[None]] | None = None
+        self.before_stdin: Callable[[ProcessRecord], Awaitable[None]] | None = None
+        self.on_stopped: (
+            Callable[[ProcessRecord, RuntimeStatus], Awaitable[None]] | None
+        ) = None
         self._launch_lock = asyncio.Lock()
         self._locks: dict[str, asyncio.Lock] = {}
         self._input_locks: dict[str, asyncio.Lock] = {}
@@ -191,6 +196,10 @@ class TerminalBackend:
                 record = current
         raise ServiceError("revision_conflict")
 
+    async def _notify_stopped(self, record: ProcessRecord, status: RuntimeStatus) -> None:
+        if self.on_stopped is not None:
+            await self.on_stopped(record, status)
+
     async def _refresh(self, record: ProcessRecord) -> ProcessRecord:
         if record.handle.state in TERMINAL:
             return record
@@ -209,6 +218,7 @@ class TerminalBackend:
                 return await self._save_state(record, "unknown", None)
             await self._close_attachment(record)
             record = await self._save_state(record, "cancelled", status.exit_code)
+            await self._notify_stopped(record, status)
             if self.secrets is not None:
                 await self.secrets.finished(record)
             return record
@@ -217,7 +227,9 @@ class TerminalBackend:
         if status.state == "exited":
             if status.exit_code is None:
                 return await self._save_state(record, "unknown", None)
-            return await self._save_state(record, "exited", status.exit_code)
+            record = await self._save_state(record, "exited", status.exit_code)
+            await self._notify_stopped(record, status)
+            return record
         if status.state == "running":
             return await self._save_state(record, "running", None)
         # Includes created: admission happened, but launch outcome is not
@@ -282,6 +294,8 @@ class TerminalBackend:
                     raise ValueError("only fresh accepted reservations may launch")
                 execution: RuntimeExecution | None = None
                 try:
+                    if self.before_launch is not None:
+                        await self.before_launch(record)
                     async with self.executions.prepare(request, record.handle.process_id) as target:
                         # Validate all immutable fields before saving or spawning.
                         if (target.environment.model_dump(exclude={"state"})
@@ -319,9 +333,12 @@ class TerminalBackend:
                     state = "running"
                     if status.state == "exited":
                         state = "exited" if status.exit_code is not None else "unknown"
-                    return await self._save_state(
+                    record = await self._save_state(
                         record, state, status.exit_code if state == "exited" else None,
-                    ), True
+                    )
+                    if state == "exited":
+                        await self._notify_stopped(record, status)
+                    return record, True
                 except Exception as error:
                     # The immutable admission is never undone. Best-effort
                     # cleanup can prove cancellation; otherwise retain unknown.
@@ -348,6 +365,8 @@ class TerminalBackend:
                     record = await self._save_state(
                         record, "failed" if stopped else "unknown", exit_code,
                     )
+                    if stopped and record.execution_id == status.execution_id:
+                        await self._notify_stopped(record, status)
                     if stopped and self.secrets is not None:
                         await self.secrets.finished(record)
                     if isinstance(error, ValueError) or (
@@ -391,6 +410,8 @@ class TerminalBackend:
             current_record = await self._refresh(current_record)
             if current_record.handle.state != "running":
                 raise ValueError("process is not running")
+            if self.before_stdin is not None:
+                await self.before_stdin(current_record)
             reply = await self.worker.invoke(self.worker.control(
                 current_record.request, current_record.handle, "stdin",
                 data=data, close=close,
@@ -425,6 +446,7 @@ class TerminalBackend:
                 await self._close_attachment(current)
                 state = "cancelled" if cancelled else "failed"
                 current = await self._save_state(current, state, status.exit_code)
+                await self._notify_stopped(current, status)
                 if self.secrets is not None:
                     await self.secrets.finished(current)
                 return current
@@ -487,6 +509,8 @@ class TerminalBackend:
                     record = await self._refresh(record)
                     if record.handle.state != "running":
                         raise ValueError("process is not running")
+                    if self.before_stdin is not None:
+                        await self.before_stdin(record)
                     reply = await self.worker.invoke(self.worker.control(
                         record.request, record.handle, "stdin", data=current, close=final,
                     ))
@@ -518,6 +542,7 @@ class TerminalBackend:
                 return (await self._save_state(record, "unknown", None)).handle
             await self._close_attachment(record)
             record = await self._save_state(record, "cancelled", status.exit_code)
+            await self._notify_stopped(record, status)
             if self.secrets is not None:
                 await self.secrets.finished(record)
             return record.handle

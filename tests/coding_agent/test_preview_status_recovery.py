@@ -20,13 +20,14 @@ from krim_agent.tools.registry import ToolRegistry
 from tests.coding_agent.sdk_fixtures import Scripted, done, model, setup
 
 
-def service(code, *, cross_project=False, missing=False):
+def service(code, *, cross_project=False, cross_session=False, missing=False):
     checks = []
     environment = SimpleNamespace(
         owner_id="owner", project_id="project", environment_id="env", generation=1,
     )
     scope = SimpleNamespace(
         actor=SimpleNamespace(principal_id="owner"), environment=environment,
+        ownership=SimpleNamespace(session_id="session"),
         check=lambda: checks.append(True),
     )
     visible = SimpleNamespace(**vars(environment))
@@ -36,7 +37,12 @@ def service(code, *, cross_project=False, missing=False):
     async def get(preview_id):
         if missing:
             raise ServiceError(code)
-        return SimpleNamespace(handle=SimpleNamespace(environment=visible))
+        return SimpleNamespace(
+            handle=SimpleNamespace(environment=visible),
+            process=SimpleNamespace(ownership=SimpleNamespace(
+                session_id="other-session" if cross_session else "session",
+            )),
+        )
 
     async def inspect(*args, **kwargs):
         raise ServiceError(code)
@@ -128,4 +134,13 @@ async def test_cross_project_preview_and_stop_failures_keep_original_fences():
     with pytest.raises(ServiceError, match="workspace_busy"):
         await DevelopmentService.execute(
             selected, None, PreviewInput(preview_id="preview-old"), None)
+    assert checks == []
+
+
+@pytest.mark.parametrize("input_type", [PreviewInput, PreviewStatusInput])
+async def test_same_project_preview_requires_the_original_session(input_type):
+    selected, checks = service("workspace_busy", cross_session=True)
+    with pytest.raises(ServiceError, match="permission_denied"):
+        await DevelopmentService.execute(
+            selected, None, input_type(preview_id="preview-old"), None)
     assert checks == []

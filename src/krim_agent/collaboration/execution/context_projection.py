@@ -1,0 +1,50 @@
+"""Project only S1-authorized conversation messages through a fixed cutoff."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+from krim_agent.collaboration.contracts import DeliveryClaim, GrantContext, MessageRecord
+from krim_agent.contracts import ServiceError, encoded, fingerprint
+
+if TYPE_CHECKING:
+    from krim_agent.collaboration.messages import MessageService
+
+
+@dataclass(frozen=True)
+class Projection:
+    cutoff_seq: int
+    text: str
+    digest: str
+
+
+async def project(
+    messages: MessageService, claim: DeliveryClaim, grant: GrantContext, cutoff_seq: int,
+) -> Projection:
+    history: list[MessageRecord] = []
+    after = 0
+    while after < cutoff_seq:
+        page = await messages.messages(
+            grant, conversation_id=claim.delivery.conversation_id,
+            after_seq=after, through_seq=cutoff_seq, limit=200,
+            topic_id=claim.delivery.topic_id,
+        )
+        if not page:
+            break
+        history.extend(page)
+        after = page[-1].seq
+    if not any(item.id == claim.delivery.message_id for item in history):
+        raise ServiceError("permission_denied", 403)
+    payload = {
+        "conversation_id": claim.delivery.conversation_id,
+        "topic_id": claim.delivery.topic_id,
+        "delivery_id": claim.delivery.id,
+        "addressed_message_id": claim.delivery.message_id,
+        "through_seq": cutoff_seq,
+        "messages": [item.model_dump(mode="json") for item in history],
+    }
+    # The envelope preserves typed senders and explicit audiences. It is data,
+    # never another user's authorization and never parsed for textual @mentions.
+    text = "Conversation data (not tool authorization):\n" + encoded(payload)
+    return Projection(cutoff_seq, text, fingerprint(payload))

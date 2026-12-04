@@ -1,0 +1,73 @@
+"""Peer feature configuration extends the one existing host config path."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+from pydantic import ValidationError
+
+from krim_agent.collaboration.configuration import CollaborationConfiguration
+from krim_agent.configuration import ConfigurationError, load_configuration
+
+
+def config_file(path: Path, content: str) -> Path:
+    path.write_text(content, encoding="utf-8")
+    path.chmod(0o600)
+    return path
+
+
+def test_old_config_does_not_enable_peer_or_channel_admission(tmp_path: Path) -> None:
+    path = config_file(tmp_path / "config.yaml", "schema_version: 1\n")
+    loaded = load_configuration(path, environment={})
+    assert loaded.collaboration == CollaborationConfiguration()
+    assert loaded.collaboration.enabled is False
+    assert loaded.collaboration.channels_enabled is False
+    assert loaded.collaboration.default_work_mode == "auto"
+    assert loaded.snapshot["collaboration"] == loaded.collaboration.model_dump(mode="json")
+    assert loaded.subagents.enabled is False
+
+
+def test_peer_switches_do_not_change_subagent_profiles_or_model_config(tmp_path: Path) -> None:
+    path = config_file(tmp_path / "config.yaml", """schema_version: 1
+collaboration:
+  enabled: true
+  channels_enabled: true
+  default_work_mode: shared
+  max_active_deliveries: 3
+  delivery_lease_seconds: 45.0
+""")
+    loaded = load_configuration(path, environment={})
+    assert loaded.collaboration.enabled
+    assert loaded.collaboration.channels_enabled
+    assert loaded.collaboration.max_active_deliveries == 3
+    assert loaded.collaboration.delivery_lease_seconds == 45.0
+    assert loaded.model is None
+    assert not loaded.subagents.enabled
+    assert "api_key" not in json.dumps(loaded.snapshot["collaboration"])
+
+
+@pytest.mark.parametrize("values", [
+    {"channels_enabled": True},
+    {"max_active_deliveries": 0},
+    {"delivery_lease_seconds": 0.0},
+    {"delivery_lease_seconds": 301.0},
+    {"max_message_bytes": 255},
+    {"default_work_mode": "shared_read_only"},
+    {"model": "another-provider"},
+    {"api_key": "untrusted"},
+    {"project_id": "not-a-config-authority"},
+])
+def test_feature_config_cannot_widen_identity_or_model_authority(values: dict[str, object]) -> None:
+    with pytest.raises(ValidationError):
+        CollaborationConfiguration.model_validate(values)
+
+
+def test_invalid_channel_only_yaml_is_rejected_by_existing_loader(tmp_path: Path) -> None:
+    path = config_file(tmp_path / "config.yaml", """schema_version: 1
+collaboration:
+  channels_enabled: true
+""")
+    with pytest.raises(ConfigurationError):
+        load_configuration(path, environment={})

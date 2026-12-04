@@ -11,6 +11,8 @@ from krim_agent.context.counter import DEFAULT_COUNTER, TOKEN_WINDOW_VERSION, To
 from krim_agent.context.serialization import byte_size, encoded, fingerprint
 from krim_agent.contracts import Message, RunEvent, ServiceError
 from krim_agent.source_fingerprints import source_digest
+from krim_agent.tools.outcomes import VERSION as OUTCOME_VERSION
+from krim_agent.tools.outcomes import problem_result
 
 from .types import ContextPolicy, ContextSnapshot, HistorySource
 
@@ -67,6 +69,22 @@ def _event_index(events: tuple[RunEvent, ...], run_id: str | None = None) -> _Ev
         data = event.data
         if event.kind == "summary_text" or data.get("purpose") == "summary":
             continue
+        host_operation = data.get("host_operation")
+        if host_operation is not None:
+            if host_operation not in {"workspace_prepare", "workspace_action"}:
+                raise _facts_corrupt()
+            if event.kind in {"tool_start", "tool_end", "tool_intent"}:
+                call_id = data.get("call_id")
+                if (not isinstance(call_id, str) or data.get("provider_call_id") is not None
+                        or not call_id.startswith(
+                            "bootstrap-" if host_operation == "workspace_prepare" else "op-wsfile-"
+                        )):
+                    raise _facts_corrupt()
+                if host_operation == "workspace_prepare" and data.get("name") not in {
+                    None, "shell", "process_status", "read_output",
+                }:
+                    raise _facts_corrupt()
+                continue
         if event.kind == "text":
             step = _step_index(event)
             value = data.get("text")
@@ -215,7 +233,9 @@ def transcript(snapshot: RunSnapshot) -> list[Message]:
                 )
                 continue
             data = end.data
-            if data.get("result_available") is True:
+            if data.get("outcome_version") == OUTCOME_VERSION and data.get("status") != "ok":
+                content = encoded(problem_result(data))
+            elif data.get("result_available") is True:
                 if "value" not in data:
                     raise _facts_corrupt()
                 content = encoded(data["value"])
@@ -251,7 +271,41 @@ def transcript(snapshot: RunSnapshot) -> list[Message]:
             )
         )
     elif not index.steps:
-        raise _facts_corrupt()
+        host_results = [event.data for event in snapshot.events
+                        if event.kind == "workspace_action_result"]
+        if not host_results or any(item != host_results[0] for item in host_results):
+            raise _facts_corrupt()
+        evidence = host_results[0]
+        action_id = evidence.get("action_id")
+        ownership = evidence.get("ownership")
+        outcome = evidence.get("outcome")
+        removed = evidence.get("removed_files")
+        if (not isinstance(action_id, str) or not action_id
+                or snapshot.request.text != "workspace action " + action_id
+                or evidence.get("format") != "peer-workspace-action-result/1"
+                or evidence.get("operation_id") != "op-wsaction-" + action_id
+                or evidence.get("call_id") != "wsaction-" + action_id
+                or not isinstance(ownership, dict)
+                or ownership.get("run_id") != snapshot.run.id
+                or evidence.get("state") not in {"completed", "failed"}
+                or evidence.get("kind") not in {"integrate", "discard"}
+                or evidence.get("result_fingerprint") != fingerprint({
+                    key: value for key, value in evidence.items() if key != "result_fingerprint"
+                })):
+            raise _facts_corrupt()
+        if evidence["kind"] == "integrate":
+            if (not isinstance(outcome, dict)
+                    or outcome.get("patch_fingerprint") != evidence.get("patch_fingerprint")
+                    or evidence["state"] == "completed" and outcome.get("state") != "integrated"):
+                raise _facts_corrupt()
+        elif type(removed) is not int or removed < 0:
+            raise _facts_corrupt()
+        result.append(Message(role="user", content=encoded({
+            "host_operation": "workspace_action", "action_id": action_id,
+            "kind": evidence["kind"], "state": evidence["state"],
+            "patch_fingerprint": evidence.get("patch_fingerprint"),
+            "outcome": outcome, "removed_files": removed,
+        })))
     validate_groups(result)
     return result
 

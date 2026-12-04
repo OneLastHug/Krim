@@ -53,6 +53,12 @@ def test_sdist_whitelist_matches_wheel_sources_and_preserves_notices() -> None:
         "frontend/THIRD-PARTY-NOTICES.txt",
     ]
     assert contract["sdist_exclude"] == [
+        "src/krim_agent/providers/fake.py",
+        "src/krim_agent/providers/eval_script.py",
+        "src/krim_agent/tools/builtins.py",
+        "src/krim_agent/tools/workspace.py",
+        "src/krim_agent/workspace/operations.py",
+        "src/krim_agent/workspace/targets.py",
         "**/.cache/**",
         "**/.vite/**",
         "**/node_modules/**",

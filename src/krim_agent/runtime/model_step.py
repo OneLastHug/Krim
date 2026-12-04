@@ -12,7 +12,7 @@ from pydantic import JsonValue, ValidationError
 
 from krim_agent.context.counter import UsageCalibratedCounter, counter_for_model
 from krim_agent.context.manifest import ItemMetadata, build_context_manifest
-from krim_agent.contracts import Message, RunEvent, ServiceError
+from krim_agent.contracts import Message, RunEvent, ServiceError, fingerprint
 from krim_agent.providers.types import (
     ModelProgress,
     ModelProvider,
@@ -73,11 +73,13 @@ class ModelStep:
                  model_timeout: float | None = None,
                  request_slot: Callable[[int], AbstractAsyncContextManager[None]] | None = None,
                  stream_check: Callable[[], None] | None = None,
+                 authorize_request: Callable[[], Awaitable[None]] | None = None,
                  ) -> None:
         self.provider, self.emit, self.check = provider, emit, check
         self.stream_check = stream_check if stream_check is not None else check
         self.model_timeout = model_timeout
         self.request_slot = request_slot
+        self.authorize_request = authorize_request
         self.max_steps, self.max_output = max_steps, max_output
         self.deadline, self.workspace = deadline, workspace
         self.execution_budget = execution_budget
@@ -142,6 +144,9 @@ class ModelStep:
                    input_budget_bytes: int | None = None,
                    compaction_changes: Sequence[dict[str, JsonValue]] = ()) -> StepResult:
         self.check()
+        if self.authorize_request is not None:
+            await self.authorize_request()
+            self.check()
         budget = request_budget or self.request_budget(
             max_group, remaining_tools, purpose=purpose
         )
@@ -192,8 +197,16 @@ class ModelStep:
         async with _attributed_model_timeout(
             end, model_deadline=model_deadline, run_deadline=run_deadline,
         ), (self.request_slot(index) if self.request_slot is not None else nullcontext()):
+            # Authority may change while waiting for the shared model permit.
+            if self.authorize_request is not None:
+                await self.authorize_request()
+                self.check()
             await self.emit("model_start", {"span_id": span, "step_index": index,
-                "context_manifest": context_manifest, **extra})
+                "context_manifest": context_manifest,
+                "tool_snapshot": {"fingerprint": fingerprint(request_tools),
+                                  "tools": [{"name": tool.get("name"),
+                                             "fingerprint": fingerprint(tool)}
+                                            for tool in request_tools]}, **extra})
             self.check()
             stream_with_diagnostics = getattr(self.provider, "stream_with_diagnostics", None)
             stream_with_budget = getattr(self.provider, "stream_with_budget", None)
@@ -204,6 +217,7 @@ class ModelStep:
             else:
                 stream = self.provider.stream(request_messages, request_tools)
             try:
+                item: ModelText | ModelToolInput | ModelProgress
                 async for delta in stream:
                     # Pure text/progress cannot dispatch tools. Keep their
                     # identity fences cheap; usage/calls and step boundaries

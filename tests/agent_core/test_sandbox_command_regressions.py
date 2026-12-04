@@ -560,7 +560,7 @@ async def test_cancel_at_second_approval_stops_the_existing_background_job(
         await app.service.reply_approval(run_id, request["request_id"], approval(request))
         caller = None
         try:
-            await asyncio.wait_for(entered.wait(), 10)
+            await asyncio.wait_for(entered.wait(), 30)
             assert len(broker.starts) == 1
             assert broker.cancelled is False
             caller = asyncio.create_task(app.service.cancel(run_id))

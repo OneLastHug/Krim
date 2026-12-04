@@ -97,14 +97,14 @@ async def _approve(call: object, seconds: float | None) -> bool:
     return True
 
 
-def _scope() -> SessionToolScope:
+def _scope(*, project_id: str | None = "explicit-fixture-project") -> SessionToolScope:
     return SessionToolScope(
         actor=LOCAL,
         workspace_id="local",
         session_id="session-iso",
         turn_id="turn-iso",
         run_id=RUN_ID,
-        project_id=None,
+        project_id=project_id,
         check=lambda: None,
     )
 
@@ -161,6 +161,7 @@ async def _composed_run(
     monkeypatch: pytest.MonkeyPatch,
     *,
     permit: bool,
+    project_id: str | None = "explicit-fixture-project",
 ) -> Composed:
     app = await open_application(
         tmp_path / "iso-compose.sqlite",
@@ -169,7 +170,7 @@ async def _composed_run(
     )
     try:
         host = app.service.session_tool_host
-        scope = _scope()
+        scope = _scope(project_id=project_id)
         # SessionToolHost._producer 围栏的最小运行面：RunService 在生产中
         # 提供同样的属性；resolve mock 保留 _CALL/CURRENT 身份断言。
         runtime = SimpleNamespace(closed=False, tasks={RUN_ID: None}, _cancelled=set())
@@ -304,6 +305,25 @@ async def test_guard_denial_stays_deny_for_derived_calls(
         # 会话权威未被咨询：deny 由 guard 的许可检查直接给出。
         assert composed.decisions == []
         assert composed.permits == [composed.original_write]
+    finally:
+        await composed.app.close()
+
+
+async def test_projectless_scope_hides_and_refuses_derived_project_write(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    composed = await _composed_run(tmp_path, monkeypatch, permit=True, project_id=None)
+    try:
+        assert not {"write", "shell"} & {
+            item["name"] for item in composed.run_tools.schemas()
+        }
+        with pytest.raises(ServiceError) as rejected:
+            await composed.admit_write()
+        assert rejected.value.code == "permission_denied"
+        assert composed.resolves
+        assert composed.permits == []
+        assert composed.decisions == []
     finally:
         await composed.app.close()
 

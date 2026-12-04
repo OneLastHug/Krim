@@ -63,6 +63,15 @@ ERROR_CODES = frozenset(
         "workspace_contract_required",
         "workspace_unavailable",
         "workspace_busy",
+        # Execution-environment resolution: never a silent switch to another
+        # environment, always the concrete reason the requested one is unusable.
+        "environment_unavailable",
+        "environment_not_configured",
+        "environment_project_required",
+        "environment_project_not_ready",
+        "environment_not_prepared",
+        "environment_not_ready",
+        "environment_binding_changed",
         "artifact_conflict",
         "wrap_reentry",
         "middleware_error",
@@ -93,6 +102,7 @@ ERROR_CODES = frozenset(
         "invalid_output",
         "unknown_tool",
         "permission_denied",
+        "project_readonly",
         "approval_denied",
         "approval_expired",
         "approval_conflict",
@@ -306,6 +316,21 @@ class RunEvent(StrictModel):
 
 
 class ToolObservation(StrictModel):
+    # Added only by the host's fixed workspace-step emitter. Keep model-facing
+    # observation payloads unchanged; raw run events retain this provenance.
+    host_operation: Literal["workspace_prepare", "workspace_action"] | None = Field(
+        default=None, exclude=True,
+    )
+    outcome_version: Literal["tool-outcome/1"] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
+    failure_origin: Literal[
+        "admission", "denial", "tool", "timeout", "cancelled", "authority",
+        "resource", "middleware", "output", "observation", "persistence",
+    ] | None = Field(default=None, exclude_if=lambda value: value is None)
+    failure_disposition: Literal["model_continue", "host_fatal"] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
     call_id: str
     provider_call_id: str | None = None
     arguments: dict[str, JsonValue] | None = None
@@ -318,6 +343,15 @@ class ToolObservation(StrictModel):
     value: JsonValue = None
     code: str | None = None
     decision: Literal["allow", "deny", "ask"] = "deny"
+
+    @model_validator(mode="after")
+    def coherent_failure_origin(self) -> ToolObservation:
+        fields = (self.outcome_version, self.failure_origin, self.failure_disposition)
+        if any(value is not None for value in fields) and any(value is None for value in fields):
+            raise ValueError("incomplete host outcome classification")
+        if self.outcome_version is not None and self.status == "ok":
+            raise ValueError("successful results have no failure classification")
+        return self
 
 
 class RunFacts(StrictModel):

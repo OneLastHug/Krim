@@ -5,13 +5,14 @@ from types import SimpleNamespace
 import pytest
 
 from krim_agent.contracts import ServiceError
+from krim_agent.storage.sqlite import SCHEMA_VERSION
 from krim_agent.subagents.configuration import SubagentsConfiguration
 from krim_agent.subagents.service import SubagentService
 
 
 class Store:
     healthy = True
-    schema_version = 20
+    schema_version = SCHEMA_VERSION
 
     def __init__(self):
         self.events = []

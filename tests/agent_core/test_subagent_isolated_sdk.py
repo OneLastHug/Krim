@@ -158,9 +158,11 @@ async def test_projection_wrapper_relocates_only_isolated_children() -> None:
     assert seen_invocation is not invocation
     assert seen_invocation.call_id == "call-1"
     assert parse_json(seen_invocation.arguments_json)["path"] == f"{DIRECTORY}/src/x.py"
-    assert seen_data["arguments"]["path"] == f"{DIRECTORY}/src/x.py"
+    assert seen_data["arguments"]["path"] == "src/x.py"
+    assert seen_data["display_arguments"]["path"] == f"{DIRECTORY}/src/x.py"
     assert seen_data["workspace"] == {"mode": "isolated_write", "directory": DIRECTORY}
-    assert result is seen_data
+    assert result["arguments"] == data["arguments"]
+    assert result["display_arguments"] == seen_data["display_arguments"]
 
     # A non-child run keeps the original call and payload untouched.
     plain_loop = _loop(_StubStore(None), subagents, projection)

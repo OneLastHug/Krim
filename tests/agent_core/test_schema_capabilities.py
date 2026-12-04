@@ -47,7 +47,7 @@ async def test_linked_session_source_works_after_current_schema_upgrade(tmp_path
         tmp_path / "source.sqlite", provider=FakeProvider(),
         registry=builtin_registry(), policy=demo_policy,
     ) as app:
-        assert app.store.schema_version == SCHEMA_VERSION == 22
+        assert app.store.schema_version == SCHEMA_VERSION
         session = await app.sessions.create(LOCAL, "local", SessionCreate(request_key="source"))
         turn = await app.sessions.submit(
             LOCAL,

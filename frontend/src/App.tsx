@@ -28,6 +28,12 @@ import { chatReason } from "./lib/copy";
 import type { SessionState } from "./hooks/use-session";
 import type { ObsPage } from "./observability/obs-route";
 import { readObsState, writeObsState } from "./observability/obs-route";
+import { Folder, Globe, SquarePlus } from "lucide-react";
+import { Rooms, RoomSearch } from "./features/collaboration/Rooms";
+import { readSurface, selectedRoom } from "./features/collaboration/contracts";
+import { useRooms } from "./features/collaboration/use-collaboration";
+import CollaborationThread from "./features/collaboration/Thread";
+import CollaborationConfiguration from "./features/collaboration/Configuration";
 
 const ObservabilityModule = lazy(() => import("./observability").then(module => ({ default: module.ObservabilityModule })));
 
@@ -48,6 +54,10 @@ export function App() {
   const [keyPrepared, setKeyPrepared] = useState(false);
   const chatFence = useRef(0);
   const [mode, setMode] = useState<WorkbenchView>(() => readWorkbenchView(new URL(location.href)));
+  const [surface, setSurface] = useState(() => readSurface(new URL(location.href)));
+  const agentActive = surface === "agent";
+  const [agentRefresh, setAgentRefresh] = useState(0);
+  const [agentDialog, setAgentDialog] = useState<"create" | "invite" | "roles" | "project" | "channels" | "search" | null>(null);
   const [obsPage, setObsPage] = useState<ObsPage>(() => readObsState(new URL(location.href)).page);
   const [sourceRun, setSourceRun] = useState(() => new URL(location.href).searchParams.get("source_run") ?? "");
   const [selectedChatId, setSelectedChatId] = useState("");
@@ -78,7 +88,7 @@ export function App() {
   const { theme, selectTheme } = useDisplayTheme();
   const { readingSize, selectReadingSize } = useReadingSize();
   const isLegacyRouteAvailable = !!identity?.legacy && !identityLoading;
-  const run = useRun(key, mode === "run", isLegacyRouteAvailable ? JSON.stringify([identity!.principal_id, identity!.generation]) : null, defaultFormalTarget(identity?.target_keys));
+  const run = useRun(key, !agentActive && mode === "run", isLegacyRouteAvailable ? JSON.stringify([identity!.principal_id, identity!.generation]) : null, defaultFormalTarget(identity?.target_keys));
 
   useEffect(() => {
     const url = new URL(location.href);
@@ -110,7 +120,7 @@ export function App() {
 
   // 非对话页面仍读取同一个只读身份接口；会话账本仍只由 useSession 管理。
   useEffect(() => {
-    if (mode === "chat" || loggedOut) return;
+    if ((!agentActive && mode === "chat") || loggedOut) return;
     let current = true;
     const controller = new AbortController();
     setIdentityLoading(true);
@@ -130,7 +140,7 @@ export function App() {
       }
     });
     return () => { current = false; controller.abort(); };
-  }, [key, mode, chatMount, loggedOut]);
+  }, [key, mode, chatMount, loggedOut, agentActive]);
 
   const acceptChatIdentity = useCallback((value: Actor | null, error: string, sourceKey: string) => {
     if (sourceKey !== liveKey.current) return;
@@ -149,6 +159,7 @@ export function App() {
     run.invalidate();
     setSelectedChatId(""); setSelectedProductTaskId(""); setSourceRun("");
     const url = new URL(location.href);
+    url.searchParams.delete("agent_room"); url.searchParams.delete("agent_workspace"); setAgentDialog(null);
     url.searchParams.delete("source_run"); url.searchParams.delete("product_candidate_id");
     for (const field of ["obs", "obs_status", "obs_session", "obs_turn", "obs_req", "obs_base", "obs_run", "obs_item", "obs_mode"]) url.searchParams.delete(field);
     if (!preserveAccount) {
@@ -176,6 +187,7 @@ export function App() {
     setSelectedChatId(""); setSelectedProductTaskId(""); setSourceRun("");
     setAccountTab("profile"); setChatMount(revision => revision + 1);
     const url = new URL(location.href);
+    url.searchParams.delete("agent_room"); url.searchParams.delete("agent_workspace"); setAgentDialog(null);
     for (const field of ["workspace", "session", "turn", "run_id", "eval_id", "legacy_eval", "product_eval_id", "product_candidate_id", "source_run", "obs", "obs_status", "obs_session", "obs_turn", "obs_req", "obs_base", "obs_run", "obs_item", "obs_mode"]) url.searchParams.delete(field);
     url.hash = ""; window.history.replaceState(null, "", url);
   }
@@ -186,6 +198,8 @@ export function App() {
       chatFence.current++;
       const next = readWorkbenchView(new URL(location.href));
       setMode(next);
+      setSurface(readSurface(new URL(location.href)));
+      setAgentDialog(null);
       setObsPage(readObsState(new URL(location.href)).page);
       redrawRoute(value => value + 1);
       setSourceRun(new URL(location.href).searchParams.get("source_run") ?? ""); setSelectedProductTaskId("");
@@ -196,11 +210,13 @@ export function App() {
 
   function choose(view: WorkbenchView) {
     if (preparedKey.current) applyKey(preparedKey.current, true);
-    if (view === "chat" && mode === "trace" && readWorkbenchView(new URL(location.href)) === "trace") {
+    if (!agentActive && view === "chat" && mode === "trace" && readWorkbenchView(new URL(location.href)) === "trace") {
       const selection = readObsState(new URL(location.href));
       if (selection.session) { returnToTraceSession(selection.session); return; }
     }
     const url = new URL(location.href);
+    url.searchParams.delete("surface");
+    setSurface("code"); setAgentDialog(null);
     url.searchParams.set("view", view);
     if (productEnabled && (view === "eval" || view === "datasets")) {
       url.searchParams.delete("eval_id"); url.searchParams.delete("legacy_eval");
@@ -215,6 +231,7 @@ export function App() {
   }
 
   function chooseObservabilityPage(page: ObsPage) {
+    if (agentActive) return;
     if (!identity?.workspaces.some(value => value.workspace_id === productWorkspace)) return;
     const next = { ...readObsState(new URL(location.href)), page };
     const url = writeObsState(new URL(location.href), next);
@@ -257,6 +274,8 @@ export function App() {
       run: "", request: "", base: "", item: "", status: "",
     });
     url.searchParams.set("workspace", workspace);
+    url.searchParams.delete("surface");
+    setSurface("code"); setAgentDialog(null);
     window.history.pushState(null, "", url);
     setMode("trace");
     setObsPage(page);
@@ -323,6 +342,28 @@ export function App() {
   const productWorkspace = identity?.workspaces.find(value => value.workspace_id === currentUrl.searchParams.get("workspace"))?.workspace_id ?? identity?.workspaces[0]?.workspace_id ?? "local";
   const productMembership = identity?.workspaces.find(value => value.workspace_id === productWorkspace);
   const productCanWrite = !!productMembership && productMembership.role !== "viewer";
+  const agentWorkspace = identity?.workspaces.find(item => item.workspace_id === currentUrl.searchParams.get("agent_workspace"))?.workspace_id ?? productWorkspace;
+  const agentMember = identity?.workspaces.find(item => item.workspace_id === agentWorkspace);
+  const agentReady = agentActive && !loggedOut && !identityLoading && !keyPrepared && !!agentMember;
+  const agentCanWrite = agentReady && agentMember?.role !== "viewer";
+  const agentRoomId = agentReady ? selectedRoom(currentUrl, agentWorkspace) : "";
+  const { rooms: agentRooms, error: agentRoomsError } = useRooms(key, agentReady ? agentWorkspace : "", chatMount + agentRefresh);
+  const agentRoom = agentRooms?.find(room => room.id === agentRoomId);
+  function openAgent() {
+    if (agentActive) return;
+    if (preparedKey.current) applyKey(preparedKey.current, true);
+    const url = new URL(location.href);
+    url.searchParams.set("surface", "agent");
+    window.history.pushState(null, "", url);
+    chatFence.current++; setTaskOpen(false); setIdentityLoading(!loggedOut); setSurface("agent");
+  }
+  function navigateAgent(workspace: string, room = "") {
+    const url = new URL(location.href);
+    url.searchParams.set("agent_workspace", workspace);
+    if (room) url.searchParams.set("agent_room", room); else url.searchParams.delete("agent_room");
+    if (url.href !== location.href) window.history.pushState(null, "", url);
+    setAgentDialog(null); redrawRoute(value => value + 1);
+  }
   const legacyEvaluation = productEnabled !== true || currentUrl.searchParams.has("eval_id") || currentUrl.searchParams.get("legacy_eval") === "1";
   const objectId = mode === "chat" ? selectedChatId
     : mode === "run" ? isLegacyRouteAvailable ? run.id || currentUrl.hash.slice(1) || currentUrl.searchParams.get("run_id") || "" : ""
@@ -370,6 +411,16 @@ export function App() {
   return <ModelGatewaysProvider apiKey={key} identity={loggedOut ? null : identity}><div className={`app-shell${legacy === false ? " core-member" : ""}`} data-reading-size={readingSize}>
     <WorkbenchLayout
       apiKey={key}
+      onAgent={openAgent}
+      onCode={agentActive ? () => { const url = new URL(location.href); url.searchParams.delete("surface"); window.history.pushState(null, "", url); chatFence.current++; setAgentDialog(null); setSurface("code"); } : undefined}
+      collaboration={agentActive ? { canCreate: agentCanWrite, create: () => setAgentDialog("create"), search: () => { if (agentReady) setAgentDialog("search"); }, customize: () => { if (agentReady) setAgentDialog("roles"); }, content: close => agentReady ? <Rooms rooms={agentRooms} error={agentRoomsError} selected={agentRoomId} onSelect={id => { navigateAgent(agentWorkspace, id); close?.(); }}/> : null } : undefined}
+      collaborationTitle={agentRoom?.title}
+      collaborationActions={agentReady && <>
+        {identity && identity.workspaces.length > 1 && <select className="workbench-workspace-select" aria-label="协作工作区" value={agentWorkspace} onChange={event => navigateAgent(event.target.value)}>{identity.workspaces.map(item => <option key={item.workspace_id} value={item.workspace_id}>{workspaceNames[item.workspace_id] ?? item.workspace_id}</option>)}</select>}
+        <Button variant="ghost" className="icon-button" aria-label="新建协作会话" title="新建协作会话" disabled={!agentCanWrite} onClick={() => setAgentDialog("create")}><SquarePlus aria-hidden="true"/></Button>
+        {agentRoom?.project_id && <Button variant="ghost" className="icon-button" aria-label="项目执行环境" title="项目执行环境" onClick={() => setAgentDialog("project")}><Folder aria-hidden="true"/></Button>}
+        {agentRoom && <Button variant="ghost" className="icon-button" aria-label="查看渠道" title="查看渠道" onClick={() => setAgentDialog("channels")}><Globe aria-hidden="true"/></Button>}
+      </>}
       view={mode}
       identity={identity}
       identityLoading={identityLoading}
@@ -401,6 +452,16 @@ export function App() {
       </>}
       inspector={<WorkbenchInspector view={mode} objectId={objectId} identity={identity} accountName={accountName} gatewayName={gatewayName} workspaceNames={workspaceNames}/>}
     >
+      {agentActive ? <>
+        {!agentReady ? <UnavailablePage title={loggedOut ? "登录 Krim" : "协作"}>
+          {loggedOut ? <Button variant="outline" onClick={() => setKeyOpen(true)}>输入访问密钥</Button> : identityError || "正在读取协作工作区…"}
+        </UnavailablePage> : <>
+          {agentRoomId && agentRooms?.some(room => room.id === agentRoomId) ? <CollaborationThread key={JSON.stringify([chatMount, identity?.principal_id, identity?.generation, agentWorkspace, agentRoomId])} apiKey={key} workspace={agentWorkspace} roomId={agentRoomId} canWrite={agentCanWrite} canApprove={agentMember?.approve === true} refresh={agentRefresh} onInvite={() => setAgentDialog("invite")} onTrace={(sessionId, turnId) => openTrace(agentWorkspace, sessionId, turnId)}/>
+            : <UnavailablePage title="协作会话">{agentRoomsError || (agentRoomId && agentRooms ? "当前身份无法读取这条会话。" : "从侧栏选择群聊或私聊。")}</UnavailablePage>}
+          {agentDialog === "search" && <RoomSearch rooms={agentRooms} onSelect={id => navigateAgent(agentWorkspace, id)} onClose={() => setAgentDialog(null)}/>}
+          {agentDialog && agentDialog !== "search" && <CollaborationConfiguration key={JSON.stringify([chatMount, identity?.principal_id, identity?.generation, agentWorkspace, agentRoomId, agentDialog])} apiKey={key} workspace={agentWorkspace} roomId={agentRoomId} canWrite={agentCanWrite} mode={agentDialog} onClose={() => setAgentDialog(null)} onChanged={id => { setAgentRefresh(value => value + 1); if (id) navigateAgent(agentWorkspace, id); }}/>}
+        </>}
+      </> : <>
       <section className={`page-view${!loggedOut ? " chat-page-view" : ""}`} hidden={mode !== "chat"} aria-label="对话页面">
         {!loggedOut ? <ChatWorkbench key={chatMount} theme={theme} apiKey={key} active={mode === "chat"} fence={chatFence} onLegacy={setLegacy} onIdentity={acceptChatIdentity} onChatState={receiveChatNavigation} onTrace={openTrace} onSelection={setSelectedChatId} onConnect={() => setKeyOpen(true)}/>
           : <UnavailablePage title="登录 Krim">{identityError || "使用访问密钥登录你的账号。"}<br/><Button variant="outline" onClick={() => setKeyOpen(true)}>输入访问密钥</Button></UnavailablePage>}
@@ -446,6 +507,7 @@ export function App() {
         {accountIdentity.legacy && <section className="accounts-settings model-gateway-settings-wide"><ModelGatewaySettings/></section>}
         {accountIdentity.legacy && <AppearanceSettings theme={theme} onTheme={selectTheme} size={readingSize} onSize={selectReadingSize}/>}
       </section>
+      </>}
     </WorkbenchLayout>
     <RunAccess apiKey={key} onKey={applyKey} onOpen={id => { choose("run"); run.select(id); }} keyOpen={keyOpen} setKeyOpen={setKeyOpen} taskOpen={taskOpen} setTaskOpen={setTaskOpen} isLegacy={isLegacyRouteAvailable}/>
   </div></ModelGatewaysProvider>;

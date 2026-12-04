@@ -56,7 +56,21 @@ EXPECTED_SDIST_INCLUDE = [
     "frontend/vitest.config.ts",
     "frontend/THIRD-PARTY-NOTICES.txt",
 ]
+RETIRED_RUNTIME_SOURCES = frozenset({
+    "src/krim_agent/providers/fake.py",
+    "src/krim_agent/providers/eval_script.py",
+    "src/krim_agent/tools/builtins.py",
+    "src/krim_agent/tools/workspace.py",
+    "src/krim_agent/workspace/operations.py",
+    "src/krim_agent/workspace/targets.py",
+})
 EXPECTED_SDIST_EXCLUDE = [
+    "src/krim_agent/providers/fake.py",
+    "src/krim_agent/providers/eval_script.py",
+    "src/krim_agent/tools/builtins.py",
+    "src/krim_agent/tools/workspace.py",
+    "src/krim_agent/workspace/operations.py",
+    "src/krim_agent/workspace/targets.py",
     "**/.cache/**",
     "**/.vite/**",
     "**/node_modules/**",
@@ -289,6 +303,8 @@ def distribution_contract(root: Path = ROOT) -> dict[str, Any]:
             if not candidate.is_file():
                 continue
             relative = candidate.relative_to(root).as_posix()
+            if relative in RETIRED_RUNTIME_SOURCES:
+                continue
             path_parts = PurePosixPath(relative).parts
             if "__pycache__" in path_parts or candidate.suffix in {".pyc", ".pyo", ".pyd"}:
                 continue

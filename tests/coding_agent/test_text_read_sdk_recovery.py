@@ -228,7 +228,7 @@ async def test_artifact_conflict_is_not_swallowed():
     assert len(raw.calls) == 2
 
 
-async def test_permission_and_artifact_errors_terminate_fail_on_tool_error_run():
+async def test_path_and_artifact_errors_return_to_model_without_overriding_the_failure():
     scenarios = (
         ({"path": ".env", "offset": 0, "limit": 4096}, None, "permission_denied"),
         (
@@ -245,12 +245,14 @@ async def test_permission_and_artifact_errors_terminate_fail_on_tool_error_run()
             page_call("read_text_page", "failing-call", arguments),
             done(),
         ])
-        with pytest.raises(BaseExceptionGroup) as caught:
-            await adapter.run(model(provider), [ai.user_message("读取项目文件")])
-        codes = [
-            error.code for error in group_errors(caught.value) if isinstance(error, ServiceError)
-        ]
-        assert codes == [code]
-        # 终止于首个错误观测，第二轮模型调用不会发生。
-        assert len(provider._seen) == 1
+        result = await adapter.run(model(provider), [ai.user_message("读取项目文件")])
+        assert result.status == "completed"
+        assert len(provider._seen) == 2
+        failure = next(part for message in provider._seen[1] for part in message.tool_results
+                       if part.tool_call_id == "failing-call")
+        assert failure.is_error
+        assert failure.result["code"] == code
+        assert failure.result["failure_disposition"] == "model_continue"
+        assert failure.result["replay_forbidden"] is True
         assert harness.operations.trace == []
+        assert len(raw.calls) == (0 if code == "permission_denied" else 2)

@@ -137,6 +137,11 @@ class ContainerExecutions:
         code = stopped["State"].get("ExitCode")
         code = code if stopped["State"]["Status"] == "exited" and type(code) is int else None
         await self.environments._finish_process(row, "cancelled", code, spec.execution_id)
+        if self.environments.on_stopped is not None:
+            saved = await self.processes.get(row.handle.process_id)
+            await self.environments.on_stopped(
+                saved, RuntimeStatus(spec.execution_id, "exited", code),
+            )
         await docker.checked(self.runner, ("rm", "--force", spec.execution_id))
 
     async def _bound(self, execution: RuntimeExecution, *, cleanup: bool = False) -> RuntimeSpec:

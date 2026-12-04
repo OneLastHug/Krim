@@ -21,11 +21,19 @@ from krim_agent.sessions.types import (
 )
 from krim_agent.storage import session_sidebar as sidebar
 from krim_agent.storage import sessions as session_sql
+from krim_agent.storage.channel_models import CHANNEL_TABLE_NAMES
+from krim_agent.storage.collaboration_execution_models import EXECUTION_TABLE_NAMES
+from krim_agent.storage.collaboration_models import COLLABORATION_TABLE_NAMES
+from krim_agent.storage.collaboration_resource_host_models import RESOURCE_HOST_TABLE_NAMES
+from krim_agent.storage.collaboration_resource_models import COLLABORATION_RESOURCE_TABLE_NAMES
+from krim_agent.storage.execution_environment_models import (
+    EXECUTION_ENVIRONMENT_TABLE_NAMES,
+)
 from krim_agent.storage.model_gateway_models import MODEL_GATEWAY_TABLE_NAMES
 from krim_agent.storage.models import turns
 from krim_agent.storage.sandbox_models import sandbox_projects
 from krim_agent.storage.sidebar_models import session_sidebars
-from krim_agent.storage.sqlite import SQLiteStore
+from krim_agent.storage.sqlite import SCHEMA_VERSION, SQLiteStore
 
 
 async def project(service, actor, title):
@@ -233,6 +241,12 @@ async def test_schema20_mixed_groups_migrate_without_touching_session_facts(tmp_
             )
         )
     with sqlite3.connect(database) as conn:
+        for name in sorted(
+            COLLABORATION_TABLE_NAMES | COLLABORATION_RESOURCE_TABLE_NAMES | CHANNEL_TABLE_NAMES
+            | RESOURCE_HOST_TABLE_NAMES | EXECUTION_TABLE_NAMES
+            | EXECUTION_ENVIRONMENT_TABLE_NAMES
+        ):
+            conn.execute(f'DROP TABLE "{name}"')
         # schema22 增量先删除，使表集与 user_version=20 的历史形态一致。
         for name in sorted(MODEL_GATEWAY_TABLE_NAMES):
             conn.execute(f'DROP TABLE "{name}"')
@@ -253,7 +267,7 @@ async def test_schema20_mixed_groups_migrate_without_touching_session_facts(tmp_
     finally:
         await reader.close()
     with sqlite3.connect(database) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 22
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
         for name, facts in before.items():
             assert conn.execute(f"SELECT * FROM {name}").fetchall() == facts
         assert json.loads(conn.execute("SELECT sessions FROM session_sidebars").fetchone()[0])
@@ -335,6 +349,12 @@ async def test_corrupt_preferences_do_not_block_upgrade_or_project_binding(tmp_p
         )
         assert (await read_binding(service, actor, item.id))["project_id"] == p2
     with sqlite3.connect(database) as conn:
+        for name in sorted(
+            COLLABORATION_TABLE_NAMES | COLLABORATION_RESOURCE_TABLE_NAMES | CHANNEL_TABLE_NAMES
+            | RESOURCE_HOST_TABLE_NAMES | EXECUTION_TABLE_NAMES
+            | EXECUTION_ENVIRONMENT_TABLE_NAMES
+        ):
+            conn.execute(f'DROP TABLE "{name}"')
         # schema22 增量先删除，使表集与 user_version=20 的历史形态一致。
         for name in sorted(MODEL_GATEWAY_TABLE_NAMES):
             conn.execute(f'DROP TABLE "{name}"')

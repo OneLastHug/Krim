@@ -67,6 +67,15 @@ SESSION_CAPABILITIES: dict[str, str] = {
     "team_reassign_task": "session_read",
     "workspace_diff": "session_read",
     "workspace_integrate": "session_write",
+    "collab_create_agent": "session_state",
+    "collab_create_conversation": "session_state",
+    "collab_invite": "session_state",
+    "collab_read": "session_read",
+    "collab_send": "session_state",
+    "collab_status": "session_read",
+    "collab_stop": "session_state",
+    "collab_workspace_status": "session_read",
+    "collab_workspace_recover": "session_state",
 }
 SESSION_RISKS = {
     "session_read": "read",
