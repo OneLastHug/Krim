@@ -197,7 +197,17 @@ async def test_control_endpoints_use_domain_contract(tmp_path: Path) -> None:
             f"{base}/{agent_id}/interrupt", json={"activation_id": activation_id},
         )
         assert reply.status_code == 200, reply.text
-        assert reply.json() == {"agent_id": agent_id, "interrupted": True}
+        body = reply.json()
+        assert body["agent_id"] == agent_id
+        assert body["interrupted"] is True
+        assert body["activation_id"] == activation_id
+        assert body["task_id"] == spawned["task_id"]
+        assert body["stopped_run_ids"] == []  # 种子任务尚未启动Run。
+        assert body["cleanup"] == [{
+            "activation_id": activation_id,
+            "released": False,
+            "cleanup_code": "subagent_not_recoverable",
+        }]
 
         # 旧/错activation句柄不得影响新activation。
         stale = await client.post(f"{base}/{agent_id}/close", json={"activation_id": "stale"})
