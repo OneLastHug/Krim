@@ -71,7 +71,11 @@ def clone(value: Any) -> Any:
 
 
 def execution_conditions(value: Any) -> dict[str, Any]:
-    if isinstance(value, dict) and value.get("schema_version") in {"native-cli/1", "krim-run/1"}:
+    if isinstance(value, dict) and value.get("schema_version") in {
+        "native-cli/1",
+        "krim-run/1",
+        "krim-workbench/2",
+    }:
         return _extended_conditions(value)
     if (
         not isinstance(value, dict)
@@ -101,7 +105,7 @@ def relative_file(value: str) -> str:
 
 class CaseSpec(StrictModel):
     case_id: Identity
-    instruction: str = Field(min_length=1, max_length=4096)
+    instruction: str = Field(min_length=1, max_length=16384)
     files: dict[str, str]
     reference: dict[str, JsonValue] = Field(default_factory=dict)
     verifier: Literal[
@@ -109,20 +113,29 @@ class CaseSpec(StrictModel):
         "repository-repair/1",
         "krim-script/1",
         "agent-bench/1",
+        "workbench/2",
+        "inspect-ai/1",
     ] = "reconciliation/1"
 
     @model_validator(mode="after")
     def bounded(self) -> Self:
-        if len(self.files) > 16:
+        workbench = self.verifier in {"workbench/2", "inspect-ai/1"}
+        max_instruction = 16384 if workbench else 4096
+        max_files = 64 if workbench else 16
+        max_file_bytes = 262144 if workbench else 65536
+        max_case_bytes = DATASET_BYTES if workbench else 262144
+        if len(self.instruction) > max_instruction:
+            raise ValueError("指令长度超限")
+        if len(self.files) > max_files:
             raise ValueError("初态文件数无效")
         for path, text in self.files.items():
             relative_file(path)
             if (
                 path.split("/")[0] in {"outputs", ".eval", "INSTRUCTIONS.md"}
-                or len(text.encode()) > 65536
+                or len(text.encode()) > max_file_bytes
             ):
                 raise ValueError("初态与输出冲突或超限")
-        check_json(self.model_dump(mode="json"), max_bytes=262144)
+        check_json(self.model_dump(mode="json"), max_bytes=max_case_bytes)
         return self
 
 
@@ -154,11 +167,14 @@ class DatasetSpec(StrictModel):
 
 
 class Budget(StrictModel):
-    repetitions: int = Field(default=1, ge=1, le=3)
-    concurrency: Literal[1, 2] = 1
-    item_timeout_seconds: int = Field(default=20, ge=1, le=180)
-    scorer_timeout_seconds: int = Field(default=1, ge=1, le=30)
-    batch_timeout_seconds: int = Field(default=120, ge=1, le=240)
+    repetitions: int = Field(default=1, ge=1, le=5)
+    concurrency: Literal[1, 2, 4, 8] = 1
+    item_timeout_seconds: int = Field(default=20, ge=1, le=1800)
+    scorer_timeout_seconds: int = Field(default=1, ge=1, le=300)
+    batch_timeout_seconds: int = Field(default=120, ge=1, le=7200)
+    max_estimated_cost_usd: float | None = Field(
+        default=None, gt=0.0, exclude_if=lambda value: value is None
+    )
 
 
 class MetricSpec(StrictModel):
@@ -171,14 +187,38 @@ class MetricSpec(StrictModel):
 
 
 class SessionExecutionContext(StrictModel):
-    """可信产品入口冻结的主体、工作区与正式Session目标。"""
+    """可信产品入口冻结的主体、工作区与正式Session目标（兼容 v1 与 workbench v2）。"""
 
-    schema_version: Literal["session-execution/1"] = "session-execution/1"
+    schema_version: Literal["session-execution/1", "session-execution/2"] = "session-execution/1"
     principal_id: str = Field(min_length=1, max_length=128)
     principal_generation: int = Field(ge=1)
     workspace_id: str = Field(min_length=1, max_length=128)
-    target_key: Literal["target-http"]
+    target_key: Literal["target-http", "target-development"]
     binding_fingerprint: Digest
+    environment: Literal["sandbox", "development"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    project_id: str | None = Field(
+        default=None, min_length=1, max_length=128, exclude_if=lambda value: value is None
+    )
+    model_selection: dict[str, JsonValue] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+    @model_validator(mode="after")
+    def version_compatible(self) -> Self:
+        if self.schema_version == "session-execution/1":
+            if self.target_key != "target-http":
+                raise ValueError("v1 session execution only supports target-http")
+            if (
+                self.environment is not None
+                or self.project_id is not None
+                or self.model_selection is not None
+            ):
+                raise ValueError("v1 session execution does not accept v2 fields")
+        elif self.target_key == "target-development" and self.environment == "sandbox":
+            raise ValueError("target-development cannot use sandbox environment")
+        return self
 
 
 class TaskSpec(StrictModel):
@@ -312,6 +352,16 @@ def _extended_conditions(value: dict[str, Any]) -> dict[str, Any]:
             "binding_fingerprint",
             "public_runtime_conditions",
             "budget",
+        }
+        if schema == "krim-run/1"
+        else {
+            "schema_version",
+            "run_target_key",
+            "binding_descriptor",
+            "binding_fingerprint",
+            "public_runtime_conditions",
+            "budget",
+            "capabilities",
         }
     )
     if set(value) != expected:

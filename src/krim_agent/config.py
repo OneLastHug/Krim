@@ -48,6 +48,7 @@ class Settings(BaseModel):
     gateway_display_name: str | None = Field(default=None, min_length=1, max_length=64)
     product_eval_enabled: bool = False
     product_eval_database: Path | None = None
+    workbench_eval_enabled: bool = False
     evaluation_automation_enabled: bool = False
     session_max_queued: int | None = Field(default=None, ge=1)
     session_max_open: int | None = Field(default=None, ge=1)
@@ -86,6 +87,7 @@ SESSION_FIELDS = frozenset(
         "gateway_display_name",
         "product_eval_enabled",
         "product_eval_database",
+        "workbench_eval_enabled",
         "evaluation_automation_enabled",
         "session_max_queued",
         "session_max_open",

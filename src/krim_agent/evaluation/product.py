@@ -137,24 +137,48 @@ class EvaluationProduct:
         principal: PrincipalContext,
         workspace_id: str,
         target_key: str,
+        requested_context: SessionExecutionContext | None = None,
     ) -> SessionExecutionContext | None:
         descriptor = self._target_descriptor(target_key)
-        if descriptor.get("kind") != "krim-run":
+        kind = descriptor.get("kind")
+        if kind not in {"krim-run", "krim-workbench"}:
             return None
         if self.sessions is None:
             raise ServiceError("workspace_unavailable", 503)
         conditions = descriptor.get("execution_conditions")
         run_target = conditions.get("run_target_key") if isinstance(conditions, dict) else None
-        if run_target != "target-http":
-            raise ServiceError("workspace_unavailable", 409)
         actor = self.sessions._live_principal(principal)
         actor.member(workspace_id, write=True)
+        if kind == "krim-run":
+            if run_target != "target-http":
+                raise ServiceError("workspace_unavailable", 409)
+            return SessionExecutionContext(
+                schema_version="session-execution/1",
+                principal_id=actor.principal_id,
+                principal_generation=actor.generation,
+                workspace_id=workspace_id,
+                target_key="target-http",
+                binding_fingerprint=neutral_fingerprint(descriptor),
+            )
+        if run_target not in {"target-http", "target-development"}:
+            raise ServiceError("workspace_unavailable", 409)
+        environment = requested_context.environment if requested_context is not None else None
+        project_id = requested_context.project_id if requested_context is not None else None
+        model_selection = (
+            dict(requested_context.model_selection)
+            if requested_context is not None and requested_context.model_selection is not None
+            else None
+        )
         return SessionExecutionContext(
+            schema_version="session-execution/2",
             principal_id=actor.principal_id,
             principal_generation=actor.generation,
             workspace_id=workspace_id,
-            target_key="target-http",
+            target_key=run_target,
             binding_fingerprint=neutral_fingerprint(descriptor),
+            environment=environment,
+            project_id=project_id,
+            model_selection=model_selection,
         )
 
     async def _validate_session_dataset(
@@ -165,6 +189,11 @@ class EvaluationProduct:
         dataset = await self.evaluation.repository.dataset(
             dataset_ref.name, dataset_ref.version
         )
+        if context.schema_version == "session-execution/2":
+            for item in dataset.cases:
+                if item.verifier == "krim-script/1":
+                    raise ServiceError("target_retired", 410)
+            return
         for item in dataset.cases:
             if item.verifier in {"krim-script/1", "agent-bench/1"}:
                 raise ServiceError("target_retired", 410)
@@ -177,7 +206,10 @@ class EvaluationProduct:
         schema = conditions.get("schema_version") if isinstance(conditions, dict) else None
         if schema == "native-cli/1":
             return "native"
-        if schema == "krim-run/1" or descriptor.get("kind") == "krim-run":
+        if schema in {"krim-run/1", "krim-workbench/2"} or descriptor.get("kind") in {
+            "krim-run",
+            "krim-workbench",
+        }:
             return "krim"
         return "reference"
 
@@ -551,7 +583,9 @@ class EvaluationProduct:
                 dataset = await self._dataset_ref(workspace_id, original.dataset)
                 self._target(original.target_key)
                 context = (
-                    self._session_execution_context(principal, workspace_id, original.target_key)
+                    self._session_execution_context(
+                        principal, workspace_id, original.target_key, original.execution_context
+                    )
                     if original.mode == "execute"
                     else None
                 )
@@ -569,7 +603,10 @@ class EvaluationProduct:
                 dataset = await self._dataset_ref(workspace_id, original_task.dataset)
                 self._target(original_task.target_key)
                 context = self._session_execution_context(
-                    principal, workspace_id, original_task.target_key
+                    principal,
+                    workspace_id,
+                    original_task.target_key,
+                    original_task.execution_context,
                 )
                 await self._validate_session_dataset(dataset, context)
                 frozen_task = original_task.model_copy(

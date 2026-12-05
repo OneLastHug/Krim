@@ -547,6 +547,8 @@ class SubagentService:
             "profile_snapshot": profile.model_dump(mode="json"),
             "depth_limit": min(depth_limit, depth + profile.max_depth),
             "request_fingerprint": intent,
+            "parent_call_id": invocation.call_id,
+            "parent_span_id": invocation.span_id,
         }
         async with self._lock(caller.tree["tree_id"]), self._residency_gate:
             caller.scope.check()
@@ -1013,6 +1015,8 @@ class SubagentService:
                 send_key=request.send_key or (invocation.run_id + ":" + invocation.call_id),
             ),
             parent_run_id=invocation.run_id,
+            parent_call_id=invocation.call_id,
+            parent_span_id=invocation.span_id,
             host_intent=fingerprint(request.model_dump(mode="json")),
         )
 
@@ -1190,6 +1194,8 @@ class SubagentService:
         request: SendAgentMessage,
         *,
         parent_run_id: str | None,
+        parent_call_id: str | None = None,
+        parent_span_id: str | None = None,
         actor: Any | None = None,
         host_intent: str | None = None,
         host_guard: Callable[..., Awaitable[None]] | None = None,
@@ -1274,6 +1280,10 @@ class SubagentService:
             "request_fingerprint": intent,
             "parent_run_id": parent_run_id,
         }
+        if parent_call_id is not None:
+            body["parent_call_id"] = parent_call_id
+        if parent_span_id is not None:
+            body["parent_span_id"] = parent_span_id
         if actor is not None:
             body.update(sender_kind="user", principal_id=actor.principal_id,
                         generation=actor.generation)

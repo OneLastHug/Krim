@@ -25,6 +25,7 @@ from krim_agent.contracts import ServiceError, fingerprint
 from krim_agent.development.configuration import DevelopmentConfiguration
 from krim_agent.development.service import DevelopmentService
 from krim_agent.evaluation.adapters.krim import NeutralKrimAdapter
+from krim_agent.evaluation.adapters.krim_workbench import KrimWorkbenchAdapter
 from krim_agent.evaluation.app import EvalApplication, open_eval
 from krim_agent.evaluation.automation import EvaluationAutomation
 from krim_agent.evaluation.ports import AdapterLease
@@ -37,6 +38,8 @@ from krim_agent.interaction import InteractionService
 from krim_agent.media.artifacts import SQLiteMediaArtifacts
 from krim_agent.media.ffmpeg import FFmpegImageTransform
 from krim_agent.media.service import ImageCapabilities
+from krim_agent.observation_diagnostics import PricingTable
+from krim_agent.otel_exporter import LangfuseOtlpExporter, OtlpLifecycleObserver
 from krim_agent.planning.service import PlanningService
 from krim_agent.providers.openai_compatible import OpenAICompatibleConfig, OpenAICompatibleProvider
 from krim_agent.providers.types import ModelProvider
@@ -109,6 +112,8 @@ class Application:
     channels: ChannelService | None = None
     collaboration_resources: CollaborationResourceHost | None = None
     environments: ExecutionEnvironmentResolver | None = None
+    pricing_table: PricingTable | None = None
+    otlp_exporter: LangfuseOtlpExporter | None = None
 
     async def __aenter__(self) -> Application:
         return self
@@ -196,8 +201,12 @@ class Application:
                                     if self.sandbox is not None:
                                         await self.sandbox.close()
                         finally:
-                            if self.identities is not None:
-                                await self.identities.close()
+                            try:
+                                if self.otlp_exporter is not None:
+                                    await self.otlp_exporter.close()
+                            finally:
+                                if self.identities is not None:
+                                    await self.identities.close()
                     finally:
                         await self.store.close()
 
@@ -998,16 +1007,66 @@ async def open_application(
             )
             application.collaboration.attach_channels()
             application.collaboration.attach_execution()
+        if configuration is not None:
+            application.pricing_table = configuration.observability.pricing
+            if (
+                configuration.observability.langfuse is not None
+                and configuration.observability.langfuse.enabled
+            ):
+                application.otlp_exporter = LangfuseOtlpExporter(
+                    configuration.observability.langfuse
+                )
+                application.otlp_exporter.start()
+                attach_lifecycle(
+                    service,
+                    OtlpLifecycleObserver(
+                        store,
+                        application.otlp_exporter,
+                        pricing_table=application.pricing_table,
+                    ),
+                )
         goals.queue = application.sessions
         if evaluation_path is not None:
             assert application.sessions is not None
-            adapters = ({
-                "krim-session": AdapterLease(
-                    NeutralKrimAdapter(store, service, application.sessions,
-                                       key="target-http", neutral_key="krim-session"),
-                    owned=True,
-                )
-            } if "target-http" in bindings else {})
+            adapters: dict[str, AdapterLease] = (
+                {
+                    "krim-session": AdapterLease(
+                        NeutralKrimAdapter(
+                            store,
+                            service,
+                            application.sessions,
+                            key="target-http",
+                            neutral_key="krim-session",
+                        ),
+                        owned=True,
+                    )
+                }
+                if "target-http" in bindings
+                else {}
+            )
+            if config.workbench_eval_enabled:
+                if "target-http" in bindings or "target-http" in gateway_templates:
+                    adapters["krim-workbench-http"] = AdapterLease(
+                        KrimWorkbenchAdapter(
+                            store,
+                            service,
+                            application.sessions,
+                            key="target-http",
+                            neutral_key="krim-workbench-http",
+                        ),
+                        owned=True,
+                    )
+                if "target-development" in bindings or "target-development" in gateway_templates:
+                    adapters["krim-workbench-dev"] = AdapterLease(
+                        KrimWorkbenchAdapter(
+                            store,
+                            service,
+                            application.sessions,
+                            key="target-development",
+                            neutral_key="krim-workbench-dev",
+                        ),
+                        owned=True,
+                    )
             neutral = await open_eval(evaluation_path, adapters=adapters)
             application.product_evaluations = neutral
             assert application.sessions is not None
