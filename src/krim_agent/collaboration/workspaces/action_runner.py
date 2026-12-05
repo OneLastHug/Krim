@@ -43,6 +43,7 @@ from krim_agent.subagents.workspace import (
     WorkspaceIsolation,
     WorkspacePatch,
     WorkspacePort,
+    baseline_fingerprint,
     workspace_directory,
 )
 from krim_agent.tools.core import Invocation
@@ -71,19 +72,14 @@ def _outcome_with_tuple_lists(value: object) -> object:
     if not isinstance(value, dict):
         raise ServiceError("facts_corrupt")
     result = dict(value)
-    for key in ("applied", "skipped", "pending"):
+    for key in ("applied", "skipped", "pending", "conflicts"):
         if isinstance(result.get(key), list):
             result[key] = tuple(result[key])
     return result
 
 
 def _baseline_fingerprint(baseline: WorkspaceBaseline) -> str:
-    return fingerprint({
-        "mode": baseline.mode, "project_id": baseline.project_id,
-        "input_version": baseline.input_version,
-        "manifest": [entry.model_dump(mode="json") for entry in baseline.manifest],
-        "head": baseline.head, "truncated": baseline.truncated,
-    })
+    return baseline_fingerprint(baseline)
 
 
 def _patch_fingerprint(patch: WorkspacePatch) -> str:
@@ -218,6 +214,15 @@ class PeerWorkspaceActionRunner:
         if existing is None:
             replay = self._replay_approval(resume, identity, ownership)
             if replay is False:
+                if resume is None or resume.replies.get(identity.call_id) is not False:
+                    raise ServiceError("facts_corrupt")
+                check()
+                await self.host.authorize(action_context)
+                # A verified negative reply proves no action was admitted.
+                # Settle the original action so its waiting consumer can read
+                # the refusal; never manufacture an operation or write receipt.
+                await self._finish(action_context, "failed")
+                check()
                 raise ServiceError("approval_denied")
             if replay is None:
                 await self._park_for_approval(
@@ -329,7 +334,10 @@ class PeerWorkspaceActionRunner:
                 or resume.identity != identity.model_dump(mode="json")
                 or resume.ownership != ownership.model_dump(mode="json")):
             raise ServiceError("facts_corrupt")
-        return resume.replies.get(identity.call_id) is True
+        reply = resume.replies.get(identity.call_id)
+        if type(reply) is not bool:
+            raise ServiceError("facts_corrupt")
+        return reply
 
     async def _park_for_approval(
         self,
@@ -404,7 +412,7 @@ class PeerWorkspaceActionRunner:
                 fresh = await isolation.collect(action.assignment, action.baseline)
                 if fresh.fingerprint != action.patch_fingerprint:
                     raise ServiceError("artifact_conflict")
-                removed = await isolation.discard(action.assignment)
+                removed = await isolation.discard(action.assignment, action.baseline)
                 if port.after_effect_error is not None:
                     # Confirmed removals are preserved as a failed partial.
                     failure = port.after_effect_error

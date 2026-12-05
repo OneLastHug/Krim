@@ -9,8 +9,8 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal
@@ -76,9 +76,12 @@ _CONTROL = frozenset({
     "process_status", "read_output", "stop_process", "preview_status", "preview_stop",
     "preview_register", "browser_close", "sandbox_task_status", "sandbox_task_log",
     "sandbox_task_wait", "sandbox_task_cancel", "sandbox_project", "workspace_integrate",
+    # These subagent tools read/request persisted patches, not project files.
+    # Any resulting fixed action acquires its own ordinary project lease.
+    "workspace_diff",
 })
 _READS = frozenset({
-    "read", "list", "find", "search", "workspace_read", "workspace_search", "workspace_diff",
+    "read", "list", "find", "search", "workspace_read", "workspace_search",
     "sandbox_read", "sandbox_list", "sandbox_find", "sandbox_search", "sandbox_preview_replace",
 })
 
@@ -97,6 +100,20 @@ class _Effect:
 
 
 _EFFECT: ContextVar[_Effect | None] = ContextVar("krim-private-resource-effect", default=None)
+
+
+@contextmanager
+def producer_effect_context() -> Iterator[None]:
+    """A new registered Run never borrows its spawning tool's effect context.
+
+    Existing leases remain in the coordinator and still conflict normally. Only
+    the task-local nesting marker is reset, at RunService's producer boundary.
+    """
+    token = _EFFECT.set(None)
+    try:
+        yield
+    finally:
+        _EFFECT.reset(token)
 
 
 def _lease(row: Any) -> ResourceLease:

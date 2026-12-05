@@ -42,6 +42,7 @@ from krim_agent.storage.collaboration_resource_models import COLLABORATION_RESOU
 from krim_agent.storage.execution_environment_models import (
     EXECUTION_ENVIRONMENT_TABLE_NAMES,
 )
+from krim_agent.storage.interaction_models import CHILD_INTERACTION_TABLE_NAMES
 from krim_agent.storage.models import runs, sessions
 from krim_agent.storage.sqlite import SCHEMA_VERSION, SQLiteStore
 from krim_agent.subagents import (
@@ -62,6 +63,7 @@ NEW_TABLE_NAMES = (
     | RESOURCE_HOST_TABLE_NAMES
     | EXECUTION_TABLE_NAMES
     | EXECUTION_ENVIRONMENT_TABLE_NAMES
+    | CHILD_INTERACTION_TABLE_NAMES
     | frozenset({
         "collab_peer_workspace_selections",
         "collab_peer_workspace_preparations",

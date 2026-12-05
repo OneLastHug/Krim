@@ -26,6 +26,7 @@ from krim_agent.collaboration.contracts import (
 from krim_agent.collaboration.conversations import ConversationCreate, ConversationService
 from krim_agent.collaboration.deliveries import DeliveryService
 from krim_agent.collaboration.messages import MessageEdit, MessageService
+from krim_agent.collaboration.work_modes import WorkModeService, selection_request_payload
 from krim_agent.contracts import ServiceError, StrictModel
 from krim_agent.security import PrincipalContext
 
@@ -84,6 +85,10 @@ class PeerWorkspaceSelectionBody(StrictModel):
     stable_input: bool = False
     access: Literal["read", "write"] = "write"
     reason: str = Field(min_length=1, max_length=2048)
+    baseline_source: Literal["git_head", "working_tree"] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
+    source_message_id: Key | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class PeerWorkspaceCollectBody(StrictModel):
@@ -409,9 +414,29 @@ def mount_collaboration(
         )
 
         grant = await grant_for(request, workspace_id, conversation_id, "control")
-        return await execution_service(request).set_workspace_selection(
-            grant, conversation_id, agent_id,
-            PeerWorkspaceSelectionRequest.model_validate(body.model_dump()),
+        execution = execution_service(request)
+        source_message = None
+        if body.baseline_source == "working_tree":
+            if body.source_message_id is None:
+                raise ServiceError("permission_denied", 403)
+            source_message = await WorkModeService(execution).selection_message(
+                grant, body.source_message_id,
+            )
+        payload = selection_request_payload(
+            body.model_dump(mode="json"), source_message=source_message,
+        )
+        if any(key not in PeerWorkspaceSelectionRequest.model_fields for key in payload):
+            raise ServiceError("workspace_contract_required")
+        selection = PeerWorkspaceSelectionRequest.model_validate(payload)
+        if body.baseline_source == "working_tree":
+            # The final source-message check must share the selection write
+            # transaction. A preliminary read is not authority across this await.
+            atomic_select = getattr(execution, "set_workspace_selection_from_message", None)
+            if atomic_select is None:
+                raise ServiceError("workspace_contract_required")
+            return await atomic_select(grant, conversation_id, agent_id, selection)
+        return await execution.set_workspace_selection(
+            grant, conversation_id, agent_id, selection,
         )
 
     @router.post("/conversations/{conversation_id}/executions/{delivery_id}/workspace/collect")

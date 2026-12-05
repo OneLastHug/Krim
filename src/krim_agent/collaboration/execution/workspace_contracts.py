@@ -20,6 +20,8 @@ from krim_agent.subagents.workspace import (
     workspace_directory,
 )
 
+from .source_views import ChildWorkspaceFacts
+
 PreparationPhase = Literal["pending", "ready", "failed", "unknown", "retired"]
 
 
@@ -31,6 +33,13 @@ class PeerWorkspaceSelectionRequest(StrictModel):
     stable_input: bool = False
     access: Literal["read", "write"] = "write"
     reason: str = Field(min_length=1, max_length=2048)
+    baseline_source: Literal["git_head", "working_tree"] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
+    source_message_id: Key | None = Field(default=None, exclude_if=lambda value: value is None)
+    selection_source: Literal["user", "stored", "agent", "default"] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
 
     @property
     def effective_mode(self) -> Literal["shared", "isolated"]:
@@ -118,6 +127,23 @@ class PeerWorkspaceArtifact(StrictModel):
     recovery_kind: Literal["remaining", "review_current"] | None = Field(
         default=None, exclude_if=lambda value: value is None,
     )
+    child_workspace: ChildWorkspaceFacts | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
+    child_task_id: Key | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @model_validator(mode="after")
+    def coherent_child_artifact(self) -> PeerWorkspaceArtifact:
+        if (self.child_workspace is None) != (self.child_task_id is None):
+            raise ValueError("child artifact requires its exact workspace and task")
+        if self.child_workspace is not None and (
+            self.child_workspace.assignment.mode != "isolated_write"
+            or self.recovery_kind is not None or self.recovery_baseline is not None
+            or self.preparation_id != self.child_workspace.source_view.preparation_id
+            or self.segment_id != self.child_workspace.source_view.segment_id
+        ):
+            raise ValueError("child artifact source does not match its parent preparation")
+        return self
 
 
 class PeerWorkspaceActionRequest(StrictModel):

@@ -22,6 +22,7 @@ from krim_agent.subagents.workspace import (
     IntegrationOutcome,
     WorkspaceBaseline,
     WorkspacePatch,
+    baseline_fingerprint,
 )
 
 
@@ -51,7 +52,15 @@ def verified_remainder(
     applied, remaining = _verify_outcome_sets(outcome, original_patch)
     original_map = _manifest_map(original_baseline)
     current_map = _manifest_map(current_baseline)
-    if current_baseline.head != original_baseline.head:
+    versioned = getattr(original_baseline, "baseline_source", None) is not None
+    if not versioned and current_baseline.head != original_baseline.head:
+        raise ServiceError("input_revision_conflict")
+    if versioned and (
+        getattr(current_baseline, "baseline_source", None)
+        != getattr(original_baseline, "baseline_source", None)
+        or getattr(current_baseline, "source_view_id", None)
+        != getattr(original_baseline, "source_view_id", None)
+    ):
         raise ServiceError("input_revision_conflict")
     expected = dict(original_map)
     for change in original_patch.changes:
@@ -65,9 +74,14 @@ def verified_remainder(
             expected[change.path] = FileEntry(
                 path=change.path, sha256=change.result_sha256, size=change.size,
             )
-    if current_map != expected:
-        # Anything beyond the confirmed applications (skipped, pending,
-        # untouched paths, extra or missing files) keeps its original value.
+    if versioned:
+        checked_paths = {change.path for change in original_patch.changes}
+        changed = any(current_map.get(path) != expected.get(path) for path in checked_paths)
+    else:
+        changed = current_map != expected
+    if changed:
+        # Same-path edits need review_current. Unrelated changes do not prevent
+        # a versioned remainder from retaining its per-path preconditions.
         raise ServiceError("input_revision_conflict")
     changes: list[FileChange] = []
     for change in original_patch.changes:
@@ -173,12 +187,7 @@ def _verify_outcome_sets(
 
 
 def _manifest_map(baseline: WorkspaceBaseline) -> dict[str, FileEntry]:
-    expected = fingerprint({
-        "mode": baseline.mode, "project_id": baseline.project_id,
-        "input_version": baseline.input_version,
-        "manifest": [entry.model_dump(mode="json") for entry in baseline.manifest],
-        "head": baseline.head, "truncated": baseline.truncated,
-    })
+    expected = baseline_fingerprint(baseline)
     if expected != baseline.fingerprint:
         raise ServiceError("artifact_conflict")
     paths = [entry.path for entry in baseline.manifest]

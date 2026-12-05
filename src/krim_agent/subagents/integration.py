@@ -48,7 +48,11 @@ def _event_ids(invocation: Invocation, task_id: str) -> tuple[str, str]:
 
 def _patch_from_event(payload: dict[str, Any]) -> WorkspacePatch:
     nested = payload.get("patch")
-    data = nested if isinstance(nested, dict) else payload
+    if isinstance(nested, dict):
+        # Versioned SDK events retain the complete patch, including content.
+        # Legacy process summaries are still decoded below for recollection.
+        return WorkspacePatch.model_validate_json(encoded(nested))
+    data = payload
     # process 事件键 patch_fingerprint；WorkspacePatch.model_dump 键 fingerprint。
     fingerprint_value = data.get("patch_fingerprint") or data.get("fingerprint")
     for field in ("baseline_fingerprint", "source_project_id", "directory"):
@@ -213,6 +217,9 @@ async def root_merge(
         "task_id": target_task_id,
         "child_run_id": str(task["run_id"]),
     }
+    conflicts = getattr(outcome, "conflicts", ())
+    if conflicts:
+        result_data["conflicts"] = list(conflicts)
     await store.append(run_id, "workspace_integrated", result_data, event_id=result_id)
     return receipt(result_data, replayed=False)
 

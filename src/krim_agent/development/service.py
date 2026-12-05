@@ -1075,15 +1075,19 @@ class DevelopmentService:
 
     async def bootstrap_approval_projection(
         self, invocation: Invocation, request: dict[str, JsonValue], intent: Any,
+        *, child_workspace: Any = None,
     ) -> dict[str, JsonValue]:
         """Project the fixed peer bootstrap before an SDK checkpoint exists."""
         from krim_agent.contracts import fingerprint
         from krim_agent.subagents.isolated_bootstrap import bootstrap_command
-        from krim_agent.subagents.workspace import WorkspaceLimits
+        from krim_agent.subagents.providers.process import workspace_prepare_options
 
         values = {
             "command": bootstrap_command(
-                intent.assignment.directory, WorkspaceLimits().copy_bounds(),
+                intent.assignment.directory,
+                workspace_prepare_options(
+                    intent.assignment, intent.baseline, child_workspace=child_workspace,
+                ),
             ),
             "wait_seconds": 20,
         }
@@ -1133,6 +1137,18 @@ class DevelopmentService:
                 "arguments_digest": command.authorization.arguments_digest,
             },
         }
+
+    async def child_bootstrap_approval_projection(
+        self, invocation: Invocation, request: dict[str, JsonValue], facts: Any,
+    ) -> dict[str, JsonValue]:
+        from types import SimpleNamespace
+
+        return await self.bootstrap_approval_projection(
+            invocation, request, SimpleNamespace(
+                assignment=facts.assignment, baseline=facts.baseline,
+                phase="pending", run_id=invocation.run_id,
+            ), child_workspace=facts,
+        )
 
     async def approval_projection(
         self, invocation: Invocation, request: dict[str, JsonValue]

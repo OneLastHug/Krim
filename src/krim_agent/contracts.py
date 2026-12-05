@@ -63,6 +63,7 @@ ERROR_CODES = frozenset(
         "workspace_contract_required",
         "workspace_unavailable",
         "workspace_busy",
+        "workspace_conflict",
         # Execution-environment resolution: never a silent switch to another
         # environment, always the concrete reason the requested one is unusable.
         "environment_unavailable",

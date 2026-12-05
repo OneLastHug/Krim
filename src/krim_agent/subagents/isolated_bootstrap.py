@@ -35,8 +35,11 @@ from krim_agent.agent_sdk.host import CURRENT_OPERATION
 from krim_agent.contracts import ServiceError, ToolObservation, encoded, fingerprint, parse_json
 from krim_agent.development.contracts import OperationIdentity, OperationReceipt
 from krim_agent.runtime.sdk_execution import Parked
-from krim_agent.subagents.providers.process import PREPARE_WORKSPACE_SCRIPT
-from krim_agent.subagents.workspace import WorkspaceAssignment, WorkspaceLimits
+from krim_agent.subagents.providers.process import (
+    workspace_prepare_options,
+    workspace_prepare_script,
+)
+from krim_agent.subagents.workspace import WorkspaceAssignment, WorkspaceBaseline, WorkspaceLimits
 from krim_agent.tools.core import Invocation
 
 POLL_CAP_SECONDS = 120.0
@@ -101,7 +104,7 @@ def bootstrap_command(directory: str, limits: dict[str, Any]) -> str:
         raise ServiceError("invalid_input", 422)
     return " ".join((
         "exec /usr/bin/python3 -I -c",
-        shlex.quote(PREPARE_WORKSPACE_SCRIPT),
+        shlex.quote(workspace_prepare_script(limits)),
         shlex.quote(directory),
         shlex.quote(encoded(limits)),
     ))
@@ -263,6 +266,8 @@ async def prepare_isolated_workspace(
     task_id: str,
     check: Any = lambda: None,
     limits: WorkspaceLimits | None = None,
+    baseline: WorkspaceBaseline | None = None,
+    child_workspace: Any = None,
 ) -> None:
     """Materialize ``assignment.directory`` once, before any model sampling.
 
@@ -287,9 +292,14 @@ async def prepare_isolated_workspace(
             raise ServiceError("workspace_unavailable", 503) from None
         if probe.scoped_executor is None or probe.capability != "read":
             raise ServiceError("workspace_unavailable", 503)
-    bounds: dict[str, Any] = (limits or WorkspaceLimits()).copy_bounds()
+    bounds = workspace_prepare_options(
+        assignment, baseline, limits, child_workspace=child_workspace,
+    )
     prior = await _prior_prepared(store, run_id, assignment, ownership, environment)
-    if prior is not None:
+    if prior is not None and getattr(assignment, "baseline_source", None) is None:
+        # Legacy directory migration needs prior evidence in its command.
+        # Versioned markers already bind the exact frozen snapshot; including
+        # an optional prior receipt would change the approved command digest.
         bounds["prior_prepared"] = prior
     invocation = Invocation(
         run_id=run_id,

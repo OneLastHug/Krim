@@ -51,5 +51,5 @@ def runtime_target_fingerprint(target: dict[str, JsonValue]) -> str:
     """
     return fingerprint({key: target.get(key) for key in (
         "key", "version", "tools", "policy", "pre", "post", "agent_loop",
-        "execution_kernel", "development", "sandbox",
+        "execution_kernel", "development", "sandbox", "host_boundary",
     )})

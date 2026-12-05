@@ -41,6 +41,7 @@ from . import work as work_sql
 from .account_models import ACCOUNT_TABLE_NAMES, ACCOUNT_TABLES
 from .channel_models import CHANNEL_TABLE_NAMES, CHANNEL_TABLES
 from .collaboration_execution_models import (
+    CONTINUATION_TABLE_NAMES,
     EXECUTION_TABLE_NAMES,
     EXECUTION_TABLES,
     migrate_collaboration_execution,
@@ -68,7 +69,11 @@ from .extension_models import (
     migrate_memory_scopes,
 )
 from .goal_models import GOAL_TABLE_NAMES, GOAL_TABLES
-from .interaction_models import INTERACTION_TABLE_NAMES, INTERACTION_TABLES
+from .interaction_models import (
+    CHILD_INTERACTION_TABLE_NAMES,
+    INTERACTION_TABLE_NAMES,
+    INTERACTION_TABLES,
+)
 from .mcp_models import MCP_TABLE_NAMES, MCP_TABLES
 from .model_gateway_models import MODEL_GATEWAY_TABLE_NAMES, MODEL_GATEWAY_TABLES
 from .models import (
@@ -111,7 +116,8 @@ APPLICATION_ID = 0x4B4C4331
 # 25: peer execution threads, authority segments, deliveries and publication proofs.
 # 26: 项目级默认执行环境偏好（脚本沙箱/开发工作区）；只存偏好，不创建环境。
 # 27: peer 副本选择、准备回执、不可变产物与显式处置动作。
-SCHEMA_VERSION = 27
+# 28: child Run 独立规划模式；原会话问题与回执表保持不变。
+SCHEMA_VERSION = 28
 GENERAL_TABLE_NAMES = (
     PLANNING_TABLE_NAMES | INTERACTION_TABLE_NAMES | CONTEXT_TABLE_NAMES | GOAL_TABLE_NAMES
 )
@@ -361,7 +367,8 @@ class SQLiteStore:
                     await conn.exec_driver_sql(f"PRAGMA user_version={SCHEMA_VERSION}")
                 else:
                     current_tables = set(metadata.tables) | set(TABLES)
-                    schema27 = current_tables
+                    schema28 = current_tables
+                    schema27 = schema28 - CHILD_INTERACTION_TABLE_NAMES - CONTINUATION_TABLE_NAMES
                     schema26 = schema27 - PEER_WORKSPACE_TABLE_NAMES
                     schema25 = schema26 - EXECUTION_ENVIRONMENT_TABLE_NAMES
                     schema24 = schema25 - EXECUTION_TABLE_NAMES
@@ -435,6 +442,7 @@ class SQLiteStore:
                         25: schema25,
                         26: schema26,
                         27: schema27,
+                        28: schema28,
                     }.get(version, set())
                     if (
                         application != APPLICATION_ID
@@ -810,6 +818,20 @@ class SQLiteStore:
                 .where(runs.c.id == run_id, runs.c.status.not_in(TERMINAL))
                 .values(stop_requested=True)
             )
+            # Commit the waiting-input fence with the stop request. A late
+            # answer must not leave a stopped child pending or resume its Run.
+            if self.schema_version >= 18:
+                from . import interaction as interaction_sql
+                from .interaction_models import interaction_requests
+
+                pending = (await conn.execute(select(interaction_requests).where(
+                    interaction_requests.c.run_id == run_id,
+                    interaction_requests.c.status == "pending",
+                ))).mappings().all()
+                for item in pending:
+                    await interaction_sql.settle(
+                        conn, dict(item), "cancelled", {"reason": "run_stopped"},
+                    )
 
         await settled(self._write(operation))
 
@@ -1402,6 +1424,85 @@ class SQLiteStore:
                 from . import observation_outbox as hot_sql
 
                 row = await self._row(conn, run_id)
+                if (self.schema_version >= 28 and row["status"] == "running"
+                        and not row["stop_requested"]):
+                    from krim_agent.collaboration.contracts import GrantContext
+                    from krim_agent.collaboration.execution.workspace_consumer import (
+                        ConsumerRecord,
+                        verify_consumer_wait_evidence,
+                    )
+
+                    from .collaboration_execution_models import (
+                        execution_continuations,
+                        execution_deliveries,
+                        execution_segments,
+                    )
+                    from .collaboration_models import collab_deliveries
+                    from .peer_workspace_models import peer_workspace_actions
+
+                    continuation = (await conn.execute(select(execution_continuations).where(
+                        execution_continuations.c.consumer_run_id == run_id,
+                        execution_continuations.c.consumer_state == "waiting",
+                    ))).mappings().one_or_none()
+                    if continuation is not None:
+                        try:
+                            record = ConsumerRecord.model_validate(continuation["consumer_record"])
+                            wait = record.current_wait
+                            if (wait is None or wait.get("resolved")
+                                    or record.source_fingerprint != record.source.identity):
+                                raise ServiceError("facts_corrupt")
+                            mapping = (await conn.execute(select(
+                                turns.c.id, execution_deliveries.c.claim,
+                                execution_segments.c.grant,
+                            ).join(
+                                execution_segments,
+                                execution_segments.c.session_id == turns.c.session_id,
+                            ).join(execution_deliveries,
+                                   execution_deliveries.c.delivery_id
+                                   == continuation["delivery_id"]).join(
+                                collab_deliveries,
+                                collab_deliveries.c.id == execution_deliveries.c.delivery_id,
+                            ).where(
+                                turns.c.id == continuation["consumer_turn_id"],
+                                turns.c.run_id == run_id, turns.c.status == "running",
+                                turns.c.session_id == continuation["consumer_session_id"],
+                                execution_segments.c.id == continuation["consumer_segment_id"],
+                                execution_segments.c.workspace.is_(None),
+                                execution_deliveries.c.status == "active",
+                                collab_deliveries.c.status == "running",
+                                execution_deliveries.c.delivery_id == record.source.delivery_id,
+                            ))).mappings().one_or_none()
+                            if (mapping is None or mapping["grant"]
+                                    != mapping["claim"]["delivery"]["grant"]
+                                    or continuation["state"] in {"blocked", "cancelled"}
+                                    or await conn.scalar(select(run_events.c.seq).where(
+                                        run_events.c.run_id == run_id,
+                                        run_events.c.kind.in_(("terminal",
+                                                              "workspace_action_wait_resolved")),
+                                    ).limit(1)) is not None):
+                                raise ServiceError("facts_corrupt")
+                            await verify_consumer_wait_evidence(
+                                conn, run_id, record.source.preparation_id, wait,
+                            )
+                            action = (await conn.execute(select(peer_workspace_actions).where(
+                                peer_workspace_actions.c.id == wait["action_id"],
+                                peer_workspace_actions.c.preparation_id
+                                == record.source.preparation_id,
+                            ))).mappings().one_or_none()
+                            if (action is None
+                                    or action["request_hash"] != wait["action_request_hash"]
+                                    or fingerprint(action["request"]) != action["request_hash"]
+                                    or GrantContext.model_validate(action["grant"]).context_key()
+                                    != record.source.grant_context_key):
+                                raise ServiceError("facts_corrupt")
+                        except (ServiceError, ValueError, TypeError, KeyError):
+                            pass  # Incomplete evidence follows the normal interrupted path.
+                        else:
+                            await conn.execute(update(runs).where(
+                                runs.c.id == run_id, runs.c.status == "running",
+                                runs.c.stop_requested == 0,
+                            ).values(status="awaiting"))
+                            continue
                 if row["status"] == "awaiting":
                     # 停靠是合法持久状态（ADR-0015）：仍有未过期待批请求的保持
                     # awaiting 等人答复；全部过期才惰性定稿 approval_expired。

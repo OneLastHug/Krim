@@ -97,6 +97,17 @@ class InteractionService:
             raise ServiceError("not_found", 404)
         if write and not allow_closed and row["status"] != "open":
             raise ServiceError("session_closed", 409)
+        if self.store.schema_version >= 19:
+            from krim_agent.project_access.policy import resolve_project_access
+            from krim_agent.storage.sandbox_models import sandbox_session_bindings
+
+            project_id = await conn.scalar(select(sandbox_session_bindings.c.project_id).where(
+                sandbox_session_bindings.c.session_id == session_id,
+            ))
+            if project_id is not None:
+                access = await resolve_project_access(conn, self.actor(actor), project_id)
+                access.require()
+        self.actor(actor)
         return row
 
     async def _read(
@@ -130,6 +141,8 @@ class InteractionService:
         body: dict[str, Any],
         operation: Callable[[AsyncConnection], Awaitable[dict[str, Any]]],
         check: Callable[[], None] = lambda: None,
+        *,
+        authorize: Callable[..., Awaitable[None]] | None = None,
     ) -> dict[str, Any]:
         if not request_key or len(request_key) > 128 or any(
             ord(char) < 33 or ord(char) > 126 for char in request_key
@@ -151,11 +164,13 @@ class InteractionService:
                     interaction_mutations.c.request_key == request_key,
                 ))
             ).mappings().first()
-            if row is None:
-                return None
-            if row["request_hash"] != digest:
+            if row is not None and row["request_hash"] != digest:
                 raise ServiceError("key_conflict", 409)
-            return dict(row["result"])
+            if authorize is not None:
+                await authorize(conn, replay=row is not None)
+                self.actor(actor)
+                check()
+            return None if row is None else dict(row["result"])
 
         async def write(conn: AsyncConnection) -> dict[str, Any]:
             previous = await known(conn)
@@ -165,6 +180,10 @@ class InteractionService:
             result = await operation(conn)
             self.actor(actor)
             check()
+            if authorize is not None:
+                await authorize(conn, replay=False)
+                self.actor(actor)
+                check()
             await conn.execute(insert(interaction_mutations).values(
                 session_id=session_id, request_key=request_key, request_hash=digest, result=result
             ))
@@ -179,48 +198,143 @@ class InteractionService:
         return result
 
     @staticmethod
-    async def _state(conn: AsyncConnection, session_id: str) -> dict[str, Any]:
-        current = await sql.mode(conn, session_id)
+    async def _child_scope(
+        conn: AsyncConnection, session_id: str, run_id: str, *, required: bool = False,
+    ) -> bool:
+        """Re-read the exact child instance before touching its interaction state."""
+        from krim_agent.storage.models import runs
+        from krim_agent.storage.subagent_models import (
+            subagent_activations,
+            subagent_child_runs,
+            subagent_members,
+            subagent_tasks,
+            subagent_trees,
+        )
+
+        child = (await conn.execute(select(subagent_child_runs).where(
+            subagent_child_runs.c.run_id == run_id,
+        ))).mappings().first()
+        if child is None:
+            if required:
+                raise ServiceError("not_found", 404)
+            return False
+        if child["owner_session_id"] != session_id:
+            raise ServiceError("not_found", 404)
+        valid = await conn.scalar(select(runs.c.id).select_from(
+            runs.join(subagent_tasks, subagent_tasks.c.run_id == runs.c.id)
+            .join(subagent_members, subagent_members.c.id == subagent_tasks.c.agent_id)
+            .join(subagent_activations, subagent_activations.c.id == child["activation_id"])
+            .join(subagent_trees, subagent_trees.c.id == subagent_members.c.tree_id)
+        ).where(
+            runs.c.id == run_id, runs.c.stop_requested.is_(False),
+            runs.c.status.in_(("running", "awaiting")),
+            subagent_tasks.c.id == child["task_id"],
+            subagent_tasks.c.tree_id == child["tree_id"],
+            subagent_tasks.c.status.in_(("running", "waiting_input", "awaiting_approval")),
+            subagent_members.c.id == child["agent_id"],
+            subagent_members.c.tree_id == child["tree_id"],
+            subagent_members.c.current_task_id == child["task_id"],
+            subagent_members.c.status == "active",
+            subagent_activations.c.agent_id == child["agent_id"],
+            subagent_activations.c.tree_id == child["tree_id"],
+            subagent_activations.c.status.in_(("starting", "resident")),
+            subagent_trees.c.id == child["tree_id"], subagent_trees.c.status == "open",
+            subagent_trees.c.session_id == session_id,
+        ))
+        if valid is None:
+            raise ServiceError("input_revision_conflict", 409)
+        latest_activation = await conn.scalar(select(subagent_activations.c.id).where(
+            subagent_activations.c.agent_id == child["agent_id"],
+        ).order_by(subagent_activations.c.instance.desc()).limit(1))
+        if latest_activation != child["activation_id"]:
+            raise ServiceError("input_revision_conflict", 409)
+        root_id = await conn.scalar(select(subagent_trees.c.root_run_id).where(
+            subagent_trees.c.id == child["tree_id"],
+        ))
+        if root_id is not None:
+            root_stopped = await conn.scalar(select(runs.c.stop_requested).where(
+                runs.c.id == root_id,
+            ))
+            if root_stopped is not False:
+                raise ServiceError("input_revision_conflict", 409)
+        return True
+
+    async def _state(
+        self, conn: AsyncConnection, session_id: str, *, run_id: str | None = None,
+    ) -> dict[str, Any]:
+        current = await sql.mode(conn, session_id, run_id=run_id)
         return {
             "mode": current["mode"], "revision": current["revision"],
-            "pending": await sql.pending(conn, session_id),
+            "pending": await sql.pending(
+                conn, session_id, run_id=run_id,
+                partition_children=self.store.schema_version >= 20,
+            ),
         }
 
     async def state(
-        self, actor: PrincipalContext, workspace_id: str, session_id: str
+        self, actor: PrincipalContext, workspace_id: str, session_id: str,
+        *, run_id: str | None = None,
     ) -> dict[str, Any]:
-        return await self._read(
-            actor, workspace_id, session_id, lambda conn: self._state(conn, session_id)
-        )
+        async def read(conn: AsyncConnection) -> dict[str, Any]:
+            if run_id is not None:
+                await self._child_scope(conn, session_id, run_id, required=True)
+            result = await self._state(conn, session_id, run_id=run_id)
+            if run_id is not None:
+                await self._child_scope(conn, session_id, run_id, required=True)
+            return result
+        return await self._read(actor, workspace_id, session_id, read)
+
+    async def _request_scope(
+        self, conn: AsyncConnection, item: dict[str, Any], expected_run_id: str | None,
+    ) -> None:
+        if self.store.schema_version < 20:
+            if expected_run_id is not None:
+                raise ServiceError("not_found", 404)
+            return
+        child_run = await sql.child_mode_key(conn, item["session_id"], item["run_id"])
+        if child_run is not None:
+            if expected_run_id != child_run:
+                raise ServiceError("not_found", 404)
+            await InteractionService._child_scope(
+                conn, item["session_id"], child_run, required=True,
+            )
+        elif expected_run_id is not None:
+            raise ServiceError("not_found", 404)
 
     async def read_request(
-        self, actor: PrincipalContext, workspace_id: str, session_id: str, request_id: str
+        self, actor: PrincipalContext, workspace_id: str, session_id: str, request_id: str,
+        *, expected_run_id: str | None = None,
     ) -> dict[str, Any]:
         async def read(conn: AsyncConnection) -> dict[str, Any]:
             item = await sql.request(conn, request_id, session_id)
             if item is None:
                 raise ServiceError("not_found", 404)
+            await self._request_scope(conn, item, expected_run_id)
             return item
         return await self._read(actor, workspace_id, session_id, read)
 
-    @staticmethod
-    async def _resume_fence(conn: AsyncConnection, item: dict[str, Any]) -> None:
+    async def _resume_fence(self, conn: AsyncConnection, item: dict[str, Any]) -> None:
         if item["kind"] != "plan_confirmation" or item["status"] != "answered":
             return
         confirmed = item["response"]["confirmed"]
-        current = await sql.mode(conn, item["session_id"])
+        current = await sql.mode(
+            conn, item["session_id"],
+            run_id=item["run_id"] if self.store.schema_version >= 20 else None,
+        )
         expected_mode = "execute" if confirmed else "plan"
         expected_revision = item["mode_revision"] + (1 if confirmed else 0)
         if current["mode"] != expected_mode or current["revision"] != expected_revision:
             raise ServiceError("input_revision_conflict", 409)
 
     async def resume(
-        self, actor: PrincipalContext, workspace_id: str, session_id: str, request_id: str
+        self, actor: PrincipalContext, workspace_id: str, session_id: str, request_id: str,
+        *, expected_run_id: str | None = None,
     ) -> dict[str, Any]:
         async def read(conn: AsyncConnection) -> dict[str, Any]:
             item = await sql.request(conn, request_id, session_id)
             if item is None:
                 raise ServiceError("not_found", 404)
+            await self._request_scope(conn, item, expected_run_id)
             return item
         async def checked(conn: AsyncConnection) -> dict[str, Any]:
             item = await read(conn)
@@ -238,12 +352,16 @@ class InteractionService:
         request_key: str,
         kind: str,
     ) -> dict[str, Any]:
+        async def authorize(conn: AsyncConnection, *, replay: bool = False) -> None:
+            await self._child_scope(conn, scope.session_id, scope.run_id)
+            scope.check()
+
         async def create(conn: AsyncConnection) -> dict[str, Any]:
-            current = await sql.mode(conn, scope.session_id)
+            current = await sql.mode(conn, scope.session_id, run_id=scope.run_id)
             if kind == "plan_confirmation" and current["mode"] != "plan":
                 raise ServiceError("input_revision_conflict", 409)
-            # A newer question replaces an old waiting request, never its answer.
-            for old in await sql.pending(conn, scope.session_id):
+            # Only replace a question in this producer's interaction partition.
+            for old in await sql.pending(conn, scope.session_id, run_id=scope.run_id):
                 await sql.settle(conn, old, "superseded", {"reason": "new_request"})
             now = time.time()
             result = {
@@ -260,14 +378,16 @@ class InteractionService:
         result = await self._mutate(
             scope.actor, scope.workspace_id, scope.session_id, request_key, kind,
             {"payload": payload, "turn_id": scope.turn_id, "run_id": scope.run_id}, create,
-            scope.check,
+            scope.check, authorize=authorize,
         )
         # Replay the current answer instead of the originally pending snapshot.
         async def read(conn: AsyncConnection) -> dict[str, Any]:
+            await authorize(conn)
             item = await sql.request(conn, result["id"], scope.session_id)
-            if item is None:
+            if item is None or item["run_id"] != scope.run_id:
                 raise ServiceError("facts_corrupt")
             await self._resume_fence(conn, item)
+            await authorize(conn)
             return item
         current = await self._read(
             scope.actor, scope.workspace_id, scope.session_id, read, write=True
@@ -283,17 +403,21 @@ class InteractionService:
     async def enter_plan_mode(
         self, scope: SessionToolScope, body: EnterPlanModeArgs, request_key: str
     ) -> dict[str, Any]:
+        async def authorize(conn: AsyncConnection, *, replay: bool = False) -> None:
+            await self._child_scope(conn, scope.session_id, scope.run_id)
+            scope.check()
+
         async def enter(conn: AsyncConnection) -> dict[str, Any]:
-            # Re-entering invalidates an outstanding execution proposal.
-            for old in await sql.pending(conn, scope.session_id):
+            # A child's revised proposal cannot invalidate another producer's.
+            for old in await sql.pending(conn, scope.session_id, run_id=scope.run_id):
                 if old["kind"] == "plan_confirmation":
                     await sql.settle(conn, old, "superseded", {"reason": "plan_revised"})
-            await sql.set_mode(conn, scope.session_id, "plan")
-            return await self._state(conn, scope.session_id)
+            await sql.set_mode(conn, scope.session_id, "plan", run_id=scope.run_id)
+            return await self._state(conn, scope.session_id, run_id=scope.run_id)
         return await self._mutate(
             scope.actor, scope.workspace_id, scope.session_id, request_key, "enter_plan_mode",
             {"payload": body.model_dump(mode="json"), "turn_id": scope.turn_id,
-             "run_id": scope.run_id}, enter, scope.check,
+             "run_id": scope.run_id}, enter, scope.check, authorize=authorize,
         )
 
     async def exit_plan_mode(
@@ -345,6 +469,10 @@ class InteractionService:
     async def _answer_fence(conn: AsyncConnection, item: dict[str, Any]) -> None:
         from krim_agent.storage.models import turns
 
+        if await sql.child_mode_key(conn, item["session_id"], item["run_id"]) is not None:
+            # A live child can outlast its owner's root Turn. Its task and
+            # activation fence is checked by _request_scope, not Turn ordering.
+            return
         original = await conn.scalar(select(turns.c.ordinal).where(
             turns.c.id == item["turn_id"], turns.c.session_id == item["session_id"],
         ))
@@ -358,8 +486,23 @@ class InteractionService:
 
     async def answer(
         self, actor: PrincipalContext, workspace_id: str, session_id: str,
-        request_id: str, body: AnswerRequest,
+        request_id: str, body: AnswerRequest, *, expected_run_id: str | None = None,
+        _guard: Callable[..., Awaitable[None]] | None = None,
     ) -> dict[str, Any]:
+        async def authorize(conn: AsyncConnection, *, replay: bool = False) -> None:
+            item = await sql.request(conn, request_id, session_id)
+            if item is None:
+                raise ServiceError("not_found", 404)
+            if _guard is not None:
+                await _guard(conn, replay=replay)
+                child_run = await sql.child_mode_key(conn, session_id, item["run_id"])
+                if child_run is None:
+                    raise ServiceError("not_found", 404)
+                if not replay:
+                    await self._request_scope(conn, item, child_run)
+            else:
+                await self._request_scope(conn, item, expected_run_id)
+
         async def answer(conn: AsyncConnection) -> dict[str, Any]:
             item = await sql.request(conn, request_id, session_id)
             if item is None:
@@ -369,23 +512,49 @@ class InteractionService:
             await self._answer_fence(conn, item)
             response = self._answers(item, body)
             if item["kind"] == "plan_confirmation":
-                current = await sql.mode(conn, session_id)
+                current = await sql.mode(conn, session_id, run_id=item["run_id"])
                 if current["mode"] != "plan" or current["revision"] != item["mode_revision"]:
                     raise ServiceError("input_revision_conflict", 409)
                 if body.confirmed:
-                    await sql.set_mode(conn, session_id, "execute")
+                    await sql.set_mode(conn, session_id, "execute", run_id=item["run_id"])
             return await sql.settle(conn, item, "answered", response)
         result = await self._mutate(
             actor, workspace_id, session_id, body.request_key, "answer",
             {"request_id": request_id, **body.model_dump(mode="json")}, answer,
+            authorize=authorize,
         )
         await self._notify_answer(result)
         return result
 
+    async def answer_scoped(
+        self, actor: PrincipalContext, workspace_id: str, session_id: str,
+        request_id: str, body: AnswerRequest, *, guard: Callable[..., Awaitable[None]],
+    ) -> dict[str, Any]:
+        """Host child API: run its exact scope guard in the receipt transaction."""
+        actor.member(workspace_id, approve=True)
+        return await self.answer(
+            actor, workspace_id, session_id, request_id, body, _guard=guard,
+        )
+
     async def cancel(
         self, actor: PrincipalContext, workspace_id: str, session_id: str,
-        request_id: str, body: CancelRequest,
+        request_id: str, body: CancelRequest, *, expected_run_id: str | None = None,
+        _guard: Callable[..., Awaitable[None]] | None = None,
     ) -> dict[str, Any]:
+        async def authorize(conn: AsyncConnection, *, replay: bool = False) -> None:
+            item = await sql.request(conn, request_id, session_id)
+            if item is None:
+                raise ServiceError("not_found", 404)
+            if _guard is not None:
+                await _guard(conn, replay=replay)
+                child_run = await sql.child_mode_key(conn, session_id, item["run_id"])
+                if child_run is None:
+                    raise ServiceError("not_found", 404)
+                if not replay:
+                    await self._request_scope(conn, item, child_run)
+            else:
+                await self._request_scope(conn, item, expected_run_id)
+
         async def cancel(conn: AsyncConnection) -> dict[str, Any]:
             item = await sql.request(conn, request_id, session_id)
             if item is None:
@@ -396,9 +565,19 @@ class InteractionService:
         result = await self._mutate(
             actor, workspace_id, session_id, body.request_key, "cancel",
             {"request_id": request_id, **body.model_dump(mode="json")}, cancel,
+            authorize=authorize,
         )
         await self._notify_answer(result)
         return result
+
+    async def cancel_scoped(
+        self, actor: PrincipalContext, workspace_id: str, session_id: str,
+        request_id: str, body: CancelRequest, *, guard: Callable[..., Awaitable[None]],
+    ) -> dict[str, Any]:
+        actor.member(workspace_id, approve=True)
+        return await self.cancel(
+            actor, workspace_id, session_id, request_id, body, _guard=guard,
+        )
 
     async def supersede(
         self, actor: PrincipalContext, workspace_id: str, session_id: str, request_key: str,
@@ -448,7 +627,18 @@ class InteractionService:
         trusted_readonly_names: Collection[str] | None = None,
     ) -> bool:
         scope.check()
-        current = await self.state(scope.actor, scope.workspace_id, scope.session_id)
+
+        async def read(conn: AsyncConnection) -> dict[str, Any]:
+            child = await self._child_scope(conn, scope.session_id, scope.run_id)
+            parent = await sql.mode(conn, scope.session_id)
+            current = await self._state(conn, scope.session_id, run_id=scope.run_id)
+            if child:
+                await self._child_scope(conn, scope.session_id, scope.run_id, required=True)
+            # A child may add its own read-only plan but cannot escape a
+            # read-only parent Session by confirming only its local proposal.
+            return {"mode": "plan" if parent["mode"] == "plan" else current["mode"]}
+
+        current = await self._read(scope.actor, scope.workspace_id, scope.session_id, read)
         scope.check()
         trusted = (
             self.trusted_readonly_names

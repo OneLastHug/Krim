@@ -13,7 +13,6 @@ from krim_agent.collaboration.contracts import (
 )
 from krim_agent.collaboration.workspaces.service import WorkspaceLocation
 from krim_agent.contracts import ServiceError, encoded
-from krim_agent.storage.collaboration_execution_models import execution_deliveries as executions
 from krim_agent.storage.collaboration_execution_models import execution_segments as segments
 from krim_agent.storage.models import turns
 from krim_agent.subagents.workspace import (
@@ -351,6 +350,12 @@ class WorkspaceMixin(ExecutionState):
         authority = await self._scope_authority(conn, scope)
         if authority is None:
             return False
+        child_host = getattr(self, "child_workspaces", None)
+        if child_host is not None and await child_host.preparation_tool_allowed_in_transaction(
+            conn, scope, invocation, spec,
+        ):
+            scope.check()
+            return True
         execution = await self._execution_for_run(conn, scope.run_id)
         segment, _, claim = await self._authority(conn, execution)
         record = await self._workspace_record(conn, segment, claim.delivery.grant)
@@ -378,7 +383,18 @@ class WorkspaceMixin(ExecutionState):
         authority = await self._scope_authority(conn, scope)
         if authority is None:
             return
+        child_host = getattr(self, "child_workspaces", None)
+        if child_host is not None:
+            child = await child_host.for_run_in_transaction(conn, scope)
+            if child is not None:
+                await child_host.require_prepared_in_transaction(conn, scope, child)
         execution = await self._execution_for_run(conn, scope.run_id)
+        planning_gate = getattr(self, "work_mode_planning_model_in_transaction", None)
+        if planning_gate is not None:
+            await planning_gate(conn, scope)
+        consumer_gate = getattr(self, "authorize_workspace_consumer_model_in_transaction", None)
+        if consumer_gate is not None:
+            await consumer_gate(conn, scope)
         segment, _, claim = await self._authority(conn, execution)
         record = await self._workspace_record(conn, segment, claim.delivery.grant)
         if record is not None and record.intent.phase != "ready":
@@ -444,6 +460,21 @@ class WorkspaceMixin(ExecutionState):
             conn, scope, invocation, spec,
         ):
             return
+        child_host = getattr(self, "child_workspaces", None)
+        if child_host is not None:
+            child = await child_host.for_run_in_transaction(conn, scope)
+            if child is not None:
+                if await child_host.preparation_tool_allowed_in_transaction(
+                    conn, scope, invocation, spec,
+                ):
+                    return
+                await child_host.require_prepared_in_transaction(conn, scope, child)
+                if (spec.capability in {"write", "command", "artifact"}
+                        and child.target_view.access != "write"):
+                    raise ServiceError("permission_denied", 403)
+                # Child writes touch only its own target copy. The parent's
+                # dirty/write revision advances only during explicit merge.
+                return
         if spec.risk == "read" or spec.capability in {"session_read", "session_state"}:
             return
         segment, _, claim = await self._authority(conn, execution)
@@ -463,9 +494,9 @@ class WorkspaceMixin(ExecutionState):
         self: Any, conn: AsyncConnection, grant: GrantContext, delivery_id: str,
         *, action: str, allow_retired: bool = False,
     ) -> tuple[PeerWorkspacePreparation, DeliveryClaim]:
-        execution = (await conn.execute(select(executions).where(
-            executions.c.delivery_id == delivery_id,
-        ))).mappings().first()
+        from . import phases
+
+        execution = await phases.current(conn, delivery_id)
         if execution is None:
             raise ServiceError("not_found", 404)
         claim = DeliveryClaim.model_validate(execution["claim"])
@@ -478,6 +509,15 @@ class WorkspaceMixin(ExecutionState):
         if (grant.owner_id != source.owner_id or grant.workspace_id != source.workspace_id
                 or grant.project_id != source.project_id or grant.requester.kind != "human"):
             raise ServiceError("permission_denied", 403)
+        consumer_resolver = getattr(self, "resolve_workspace_consumer_source_in_transaction", None)
+        if consumer_resolver is not None and execution.get("phase") == 2:
+            consumer = await consumer_resolver(
+                conn, execution, requested_delivery_id=delivery_id,
+                operation=action, allow_retired=allow_retired,
+            )
+            if consumer is None:
+                raise ServiceError("facts_corrupt")
+            return consumer.preparation, consumer.claim
         await self._workspace_lifecycle().check(
             conn, grant, claim.delivery.conversation_id, claim.delivery.target.agent_id, action,
         )
@@ -485,8 +525,8 @@ class WorkspaceMixin(ExecutionState):
         if (record is None or record.intent.grant_context_key != source.context_key()
                 or record.intent.agent_id != claim.delivery.target.agent_id):
             raise ServiceError("workspace_contract_required")
-        phases = {"ready", "retired"} if allow_retired else {"ready"}
-        if record.intent.phase not in phases:
+        allowed_phases = {"ready", "retired"} if allow_retired else {"ready"}
+        if record.intent.phase not in allowed_phases:
             raise ServiceError("workspace_contract_required")
         return cast(PeerWorkspacePreparation, record), claim
 
@@ -534,9 +574,17 @@ class WorkspaceMixin(ExecutionState):
         recovery_kind = None
 
         async def latest_partial(conn: AsyncConnection) -> Any:
-            row = (await conn.execute(select(actions.c.id).where(
+            from .lifecycle_models import peer_workspace_artifacts
+
+            row = (await conn.execute(select(actions.c.id).join(
+                peer_workspace_artifacts,
+                peer_workspace_artifacts.c.id == actions.c.artifact_id,
+            ).where(
                 actions.c.preparation_id == original.intent.preparation_id,
                 actions.c.kind == "integrate", actions.c.state.in_(("failed", "unknown")),
+                (peer_workspace_artifacts.c.patch["format"].as_string().is_(None)
+                 | (peer_workspace_artifacts.c.patch["format"].as_string()
+                    != "peer-child-artifact/1")),
             ).order_by(actions.c.created_at.desc()).limit(1))).scalar_one_or_none()
             if row is None:
                 return None
@@ -555,14 +603,13 @@ class WorkspaceMixin(ExecutionState):
         if (previous is not None and (previous.action.state == "unknown"
                 or previous.action.outcome is not None and previous.action.outcome.applied)):
             from krim_agent.collaboration.workspaces.remainder import verified_remainder
-            from krim_agent.subagents.workspace import capture_baseline
+            from krim_agent.subagents.workspace import capture_current_baseline
 
             old_baseline = previous.artifact.recovery_baseline or original.intent.baseline
             if grant.project_id is None:
                 raise ServiceError("workspace_contract_required")
-            current = await capture_baseline(
-                port, grant.project_id, mode="isolated_write",
-                input_version=old_baseline.input_version + 1,
+            current = await capture_current_baseline(
+                port, old_baseline, input_version=old_baseline.input_version + 1,
             )
             expected = None
             if previous.action.state == "failed" and previous.action.outcome is not None:
@@ -595,10 +642,19 @@ class WorkspaceMixin(ExecutionState):
             )
             if record.intent.identity != original.intent.identity:
                 raise ServiceError("revision_conflict")
-            row = (await conn.execute(select(executions).where(
-                executions.c.delivery_id == delivery_id,
-            ))).mappings().one()
-            run_id = await conn.scalar(select(turns.c.run_id).where(turns.c.id == row["turn_id"]))
+            from . import phases
+
+            row = await phases.current(conn, delivery_id)
+            if row is None:
+                raise ServiceError("facts_corrupt")
+            if row.get("phase") == 2:
+                consumer = await self.resolve_workspace_consumer_source_in_transaction(
+                    conn, row, requested_delivery_id=delivery_id, operation="collect",
+                )
+                if consumer is None:
+                    raise ServiceError("facts_corrupt")
+                row = consumer.phase
+            run_id = row["run_id"]
             if run_id is None:
                 raise ServiceError("workspace_busy")
             result = await self._workspace_lifecycle().save_artifact(
@@ -678,6 +734,12 @@ class WorkspaceMixin(ExecutionState):
             await self._workspace_snapshot(conn, context.preparation, context.source_grant)
         elif context.action.state == "accepted":
             raise ServiceError("workspace_unavailable")
+        child = getattr(context.artifact, "child_workspace", None)
+        if child is not None:
+            host = getattr(self, "child_workspaces", None)
+            if host is None:
+                raise ServiceError("workspace_contract_required")
+            await host.check_artifact_in_transaction(conn, context)
         await self._check_grant_chain(conn, context.requesting_grant)
         return cast(PeerWorkspaceActionContext, context)
 

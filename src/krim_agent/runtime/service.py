@@ -163,7 +163,7 @@ class RunBinding:
         result += tuple(map(id, (
             loop.context_service, loop.session_tool_host, loop.session_media,
             # 子代理域服务替换视为绑定变更：组合层必须在冻结bindings前注入。
-            loop.subagents,
+            loop.subagents, function(loop.host_boundary), function(loop.resume_host_facts),
         )))
         if loop.context_service is not None:
             result += (id(loop.context_service.snapshots),)
@@ -186,6 +186,7 @@ class RunBinding:
                        id(function(loop.peer_workspace_prepared)),
                        id(function(loop.peer_workspace_complete)),
                        id(function(loop.bootstrap_approval_projection)),
+                       id(function(loop.child_bootstrap_approval_projection)),
                        id(function(loop.peer_workspace_action)),
                        id(function(loop.action_approval_projection)),
                        id(function(loop.peer_workspace_recovery)),
@@ -339,6 +340,8 @@ class RunBinding:
                 "digest": source_digest(cast(str, sdk_execution_module.__file__)),
             },
         }
+        if loop.host_boundary is not None:
+            descriptor["host_boundary"] = implementation(loop.host_boundary)
         if isinstance(loop, DevelopmentSDKLoop):
             descriptor["development"] = loop.development_descriptor
             if settings.development_history_compaction:
@@ -483,6 +486,7 @@ class RunService:
         # 组合层在装配后注入，None保持仅宿主绑定的旧行为。
         self.model_gateway: Any | None = None
         self.interactions: Any | None = None
+        self.workspace_consumer_reconciler: Any | None = None
         self.session_tool_host: Any | None = None
         self.tool_runtime: Any | None = None
         self.run_tool_factory: Any | None = None
@@ -803,7 +807,10 @@ class RunService:
         producer = self.tasks.get(run.id)
         if producer is None or producer is not asyncio.current_task():
             raise ServiceError("self_wait")
-        with _producing(self, run.id, cast(asyncio.Task[None], producer)):
+        from .collaboration_resource_host import producer_effect_context
+
+        with (_producing(self, run.id, cast(asyncio.Task[None], producer)),
+              producer_effect_context()):
             status: RunStatus = "completed"
             code: str | None = None
             budget: ExecutionBudget | None = None
@@ -1282,9 +1289,29 @@ class RunService:
                     directory = await binding.loop._invocation_directory(invocation.run_id)
                     if directory is None:
                         raise ServiceError("target_binding_changed")
-                    from krim_agent.subagents.isolated_tools import isolated_registry
+                    subagents = binding.loop.subagents
+                    child = (await subagents.workspace_facts_for_run(
+                        invocation.run_id, prepared=True, for_approval=True,
+                    ) if subagents is not None else None)
+                    if child is not None:
+                        from krim_agent.subagents.child_tools import child_view_executor
 
-                    derived = isolated_registry(binding.loop.executor.registry, directory)
+                        async def recheck_child(
+                            subagents: Any = subagents, child: Any = child,
+                        ) -> None:
+                            current = await subagents.workspace_facts_for_run(
+                                invocation.run_id, prepared=True, for_approval=True,
+                            )
+                            if current != child:
+                                raise ServiceError("target_binding_changed")
+
+                        derived = child_view_executor(
+                            binding.loop.executor, child, recheck_child,
+                        ).registry
+                    else:
+                        from krim_agent.subagents.isolated_tools import isolated_registry
+
+                        derived = isolated_registry(binding.loop.executor.registry, directory)
                     live = derived.get(invocation.name)
                     if live.fingerprint != invocation.tool_hash:
                         raise ServiceError("target_binding_changed")
@@ -1550,6 +1577,12 @@ class RunService:
     def _all_waits_answered(self, snapshot: RunSnapshot) -> bool:
         if self._unanswered_requests(snapshot):
             return False
+        from krim_agent.collaboration.execution.workspace_consumer import pending_consumer_waits
+
+        if pending_consumer_waits([
+            {"kind": event.kind, "data": event.data} for event in snapshot.events
+        ]):
+            return False
         replies = {event.data.get("request_id") for event in snapshot.events
                    if event.kind == "user_input_reply"}
         return not any(event.kind == "user_input_request"
@@ -1558,7 +1591,7 @@ class RunService:
 
     async def reconcile_inputs(self) -> None:
         """The session dispatcher reconciles durable answers at its admission fence."""
-        if self.interactions is None or self.closed:
+        if self.closed:
             return
         async with self.input_gate, self._input_lock:
             await self._reconcile_inputs()
@@ -1597,6 +1630,28 @@ class RunService:
                     "request_id": row["id"], "status": row["status"],
                 }, event_id="user-input-reply:" + row["id"])
             run_ids.add(row["run_id"])
+        reconcile = self.workspace_consumer_reconciler
+        if reconcile is not None:
+            from krim_agent.storage.collaboration_execution_models import execution_continuations
+
+            async def resolve_actions(conn: Any) -> list[str]:
+                candidates = list((await conn.execute(select(runs.c.id).join(
+                    execution_continuations,
+                    execution_continuations.c.consumer_run_id == runs.c.id,
+                ).where(runs.c.status == "awaiting", runs.c.stop_requested == 0,
+                        execution_continuations.c.consumer_state.in_(("waiting", "admitted"))))
+                ).scalars())
+                resolved = []
+                for candidate in candidates:
+                    if await reconcile(conn, candidate) is not None:
+                        resolved.append(candidate)
+                return resolved
+
+            from krim_agent.storage.sqlite import SQLiteStore
+
+            run_ids.update(await cast(SQLiteStore, self.store).work_write(
+                resolve_actions, lambda: asyncio.sleep(0, result=[]),
+            ))
         for run_id in run_ids:
             snapshot = await self.store.snapshot(run_id)
             if self._all_waits_answered(snapshot):
@@ -1657,10 +1712,11 @@ class RunService:
         ]
 
     async def reply_approval(
-        self, run_id: str, request_id: str, reply: ApprovalReply
+        self, run_id: str, request_id: str, reply: ApprovalReply,
+        *, guard: Callable[..., Awaitable[None]] | None = None,
     ) -> dict[str, JsonValue]:
         # 保护整个提交与交付，而不只保护存储事务，避免持久决定遗留在原 future 之外。
-        result = await settled(self._reply_approval(run_id, request_id, reply))
+        result = await settled(self._reply_approval(run_id, request_id, reply, guard=guard))
         if reply.allow and reply.scope == "session" and result.get("replayed") is False:
             snapshot = await self.store.snapshot(run_id)
             session_id = getattr(snapshot.session_context, "session_id", None)
@@ -1671,7 +1727,8 @@ class RunService:
         return result
 
     async def _reply_approval(
-        self, run_id: str, request_id: str, reply: ApprovalReply
+        self, run_id: str, request_id: str, reply: ApprovalReply,
+        *, guard: Callable[..., Awaitable[None]] | None = None,
     ) -> dict[str, JsonValue]:
         async with self.input_gate, self._approval_lock:
             snapshot = await self.store.snapshot(run_id)
@@ -1703,6 +1760,10 @@ class RunService:
                 prior.setdefault("scope", "once")  # 旧账本无scope字段，按缺省once比对
                 if prior != body:
                     raise ServiceError("approval_conflict")
+                # Replays still require the current reader and original child
+                # scope, but never authorize a different activation's effects.
+                if guard is not None:
+                    await self.store.work_read(lambda conn: guard(conn, replay=True))
                 # 重放只确认原结果，不补写规则：用户清除后旧批复重放不得复活。
                 if snapshot.run.status == "awaiting" and self._all_waits_answered(snapshot):
                     # 幂等重放也能补触发恢复（首次答复后恢复启动失败的场景）
@@ -1749,6 +1810,11 @@ class RunService:
             async def commit(conn: Any) -> dict[str, JsonValue]:
                 # 批复事件与会话范围精确规则同一事务：规则随批复定稿，不存在
                 # "批复成了、规则没落"的中间态需要重放补偿。
+                if guard is not None:
+                    await guard(conn, replay=False)
+                    row = await store._row(conn, run_id)
+                    if row["status"] != "awaiting" or row["stop_requested"]:
+                        raise ServiceError("approval_unavailable")
                 await store._event(conn, run_id, "approval_reply", frozen, event_id)
                 if reply.scope == "session" and isinstance(session_id, str):
                     await record_allow_rule(
@@ -1771,9 +1837,11 @@ class RunService:
                 )
                 if found is None or found.kind != "approval_reply" or found.data != frozen:
                     return None
+                if guard is not None:
+                    await store.work_read(lambda conn: guard(conn, replay=True))
                 return {"request_id": request_id, "allow": reply.allow, "replayed": False}
 
-            if reply.scope == "session":
+            if reply.scope == "session" or guard is not None:
                 await store._eval_write(commit, confirm)
             else:
                 # Preserve the generic RunStore and its append/commit recovery

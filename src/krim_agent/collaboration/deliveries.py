@@ -338,6 +338,11 @@ class DeliveryService:
                 return
             row = await self._owned(conn, claim)
             if reply_message_id is not None:
+                from krim_agent.collaboration.execution import phases
+
+                current_phase = await phases.current(conn, claim.delivery.id)
+                expected_run = (current_phase["run_id"] if current_phase is not None else
+                                (row["launch"] or {}).get("run_id"))
                 reply = (
                     (
                         await conn.execute(
@@ -355,9 +360,8 @@ class DeliveryService:
                     or reply["body"]["topic_id"] != row["intent"]["topic_id"]
                     or reply["body"]["output_audience"] != row["intent"]["grant"]["output_audience"]
                     or (
-                        row["launch"] is not None
-                        and row["launch"].get("run_id") is not None
-                        and reply["body"]["origin"].get("source_run_id") != row["launch"]["run_id"]
+                        expected_run is not None
+                        and reply["body"]["origin"].get("source_run_id") != expected_run
                     )
                     or reply["body"]["sender"]
                     != {
@@ -630,17 +634,21 @@ class DeliveryService:
                 .all()
             )
             # Public status projection intentionally omits grant snapshots and worker ownership.
-            return tuple(
-                {
-                    "id": row["id"],
-                    "message_id": row["message_id"],
-                    "target": row["intent"]["target"],
-                    "status": row["status"],
-                    "launch": row["launch"],
-                    "code": row["code"],
-                    "reply_message_id": row["reply_message_id"],
-                }
-                for row in rows
-            )
+            from krim_agent.storage.collaboration_execution_models import execution_continuations
+
+            projected = []
+            for row in rows:
+                continuation = (await conn.execute(select(execution_continuations).where(
+                    execution_continuations.c.delivery_id == row["id"],
+                ))).mappings().one_or_none()
+                next_launch = continuation["next_launch"] if continuation else None
+                projected.append({
+                    "id": row["id"], "message_id": row["message_id"],
+                    "target": row["intent"]["target"], "status": row["status"],
+                    "launch": next_launch or row["launch"],
+                    **({"planning_launch": row["launch"]} if next_launch else {}),
+                    "code": row["code"], "reply_message_id": row["reply_message_id"],
+                })
+            return tuple(projected)
 
         return await self.store.work_read(read)

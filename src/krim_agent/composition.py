@@ -508,6 +508,9 @@ async def open_application(
                 workspace_recovery=peer_recovery,
                 workspace_facts=peer_facts,
             )
+            development_loop.child_bootstrap_approval_projection = (
+                development.child_bootstrap_approval_projection
+            )
             development_destinations = (gateway_templates
                                         if isinstance(selected, UnconfiguredProvider) else bindings)
             development_destinations["target-development"] = RunBinding.freeze(
@@ -569,6 +572,22 @@ async def open_application(
                 if application is not None and application.collaboration is not None else None,
                 session_tools.resolve,
             ),)
+        async def peer_host_boundary(run_id: str, boundary: Any, checkpoint: Any) -> Any:
+            collaboration = application.collaboration if application is not None else None
+            if collaboration is None or collaboration.execution is None:
+                return None
+            execution = collaboration.execution
+            stop = await execution.work_mode_input_boundary(run_id, boundary, checkpoint)
+            if stop is not None:
+                return stop
+            return await execution.workspace_consumer_boundary(run_id, boundary, checkpoint)
+
+        async def peer_resume_facts(run_id: str) -> Any:
+            collaboration = application.collaboration if application is not None else None
+            if collaboration is None or collaboration.execution is None:
+                return None
+            return await collaboration.execution.resolved_workspace_consumer_action_facts(run_id)
+
         assembled_loops: set[int] = set()
         if gateway_templates:
             # model:null模板随装配走线：会话工具组合与子代理准备按根family
@@ -585,6 +604,9 @@ async def open_application(
             binding.loop.context_service = context_service
             binding.loop.session_tool_host = session_tools
             binding.loop.session_media = media
+            if collaboration_configuration is not None and collaboration_configuration.enabled:
+                binding.loop.host_boundary = peer_host_boundary
+                binding.loop.resume_host_facts = peer_resume_facts
             # Plan mode is checked once on the complete per-run registry, after
             # account/host tools and trusted read-only configuration are known.
             binding.loop.executor = compose_executor(binding.loop.executor, shared_bundles)
@@ -756,10 +778,7 @@ async def open_application(
                         )
                         process_child = (child_binding is not None
                                          and isinstance(child_binding.loop, ProcessAgentLoop))
-                    excluded = frozenset({
-                        "ask_user", "enter_plan_mode", "exit_plan_mode", "plan_update",
-                        "goal_update", "compact_context",
-                    })
+                    excluded = frozenset({"plan_update", "goal_update", "compact_context"})
 
             def child_allows(spec: ToolSpec, readonly: frozenset[str]) -> bool:
                 if child_profile is None:
@@ -770,6 +789,8 @@ async def open_application(
                     return False
                 if child_profile.workspace != "shared_read_only":
                     return True
+                if spec.name in {"ask_user", "enter_plan_mode", "exit_plan_mode"}:
+                    return spec.source is None and spec.capability == "session_state"
                 return spec.name in readonly or (spec.risk == "read" and (
                     spec.source is None or spec.source.kind == "http"
                 ))
@@ -959,6 +980,8 @@ async def open_application(
             configuration_snapshot=(configuration.snapshot if configuration is not None else {}),
             environments=environments,
         )
+        if subagents is not None:
+            subagents.application = application
         from krim_agent.model_gateway.runtime import GatewayRuntime
         from krim_agent.model_gateway.service import ModelGatewayService
 

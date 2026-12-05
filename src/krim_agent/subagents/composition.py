@@ -207,10 +207,15 @@ def prepare(
                     settings,
                     sandbox=base.loop.sandbox,
                 )
+            if isinstance(worker, DevelopmentSDKLoop) and isinstance(base.loop, DevelopmentSDKLoop):
+                worker.child_bootstrap_approval_projection = (
+                    base.loop.child_bootstrap_approval_projection
+                )
             worker.subagents = service
             worker.context_service = base.loop.context_service
             worker.session_tool_host = session_tools
             worker.session_media = base.loop.session_media
+            worker.host_boundary = base.loop.host_boundary
             key = "subagent:" + family + ":" + name
             binding = RunBinding.freeze(key, worker, settings)
             prepared.delegates[key] = binding

@@ -8,6 +8,7 @@ from typing import Any, Literal, cast
 
 from pydantic import BaseModel, Field, JsonValue
 
+from krim_agent.collaboration import work_modes
 from krim_agent.collaboration.agents import AgentConfiguration
 from krim_agent.collaboration.contracts import (
     AudienceRequest,
@@ -19,9 +20,21 @@ from krim_agent.collaboration.contracts import (
     TextBlock,
 )
 from krim_agent.collaboration.conversations import ConversationCreate
+from krim_agent.collaboration.work_modes import (
+    WorkModeProposal,
+    WorkModeService,
+    WorkspaceActionStatus,
+    WorkspaceCollect,
+    WorkspaceOperation,
+)
 from krim_agent.contracts import ServiceError, StrictModel
 from krim_agent.tools.core import Decision, Invocation, ToolSpec
-from krim_agent.tools.session import SessionScopeResolver, SessionToolScope, ToolBundle
+from krim_agent.tools.session import (
+    SESSION_CAPABILITIES,
+    SessionScopeResolver,
+    SessionToolScope,
+    ToolBundle,
+)
 
 
 class CreateAgent(StrictModel):
@@ -88,7 +101,18 @@ COLLABORATION_CAPABILITIES = {
     "collab_stop": "session_state",
     "collab_workspace_status": "session_read",
     "collab_workspace_recover": "session_state",
+    "collab_propose_work_mode": "session_state",
+    "collab_work_mode_status": "session_read",
+    "collab_workspace_collect": "session_state",
+    "collab_workspace_integrate": "session_state",
+    "collab_workspace_discard": "session_state",
+    "collab_workspace_action": "session_read",
 }
+
+_WORKSPACE_CONSUMERS = frozenset({
+    "collab_propose_work_mode", "collab_work_mode_status", "collab_workspace_collect",
+    "collab_workspace_integrate", "collab_workspace_discard", "collab_workspace_action",
+})
 
 
 async def _unavailable(parameters: BaseModel) -> JsonValue:
@@ -97,7 +121,7 @@ async def _unavailable(parameters: BaseModel) -> JsonValue:
 
 def bundle(execution: Any, resolve: SessionScopeResolver) -> ToolBundle:
     """Execution may be an assembly-time zero-argument resolver to break cycles."""
-    declarations = (
+    declarations: tuple[tuple[str, type[BaseModel], str], ...] = (
         ("collab_create_agent", CreateAgent,
          "Create an independent peer role. A role name grants no project or tool authority."),
         ("collab_create_conversation", CreateConversation,
@@ -121,6 +145,33 @@ def bundle(execution: Any, resolve: SessionScopeResolver) -> ToolBundle:
          "Finish this peer's failed workspace preparation after inspection, keeping its files. "
          "Requires the current revision and host verification of quiet processes/resources. "
          "Never deletes files or repeats the rejected preparation."),
+        ("collab_propose_work_mode", WorkModeProposal,
+         "Propose shared or isolated during this peer's read-only planning turn. "
+         "Use the addressed source_message_id and current selection revision. The host "
+         "applies current-user preferences and permissions; working_tree requires this "
+         "message's explicit instruction. A transition starts a new frozen segment."),
+        ("collab_work_mode_status", WorkspaceStatus,
+         "Read this peer's selected mode, baseline source, preparation and artifact status."),
+        ("collab_workspace_collect", WorkspaceCollect,
+         "Collect a quiet, authorized copy into a read-only patch artifact. Active writers "
+         "or unknown operations block collection. Collection never integrates the patch."),
+        ("collab_workspace_integrate", WorkspaceOperation,
+         "Request explicit host integration of a collected artifact. The fixed control Run "
+         "handles approval and per-file CAS. Preserve conflicts and unknown outcomes; "
+         "never change the request key to retry an uncertain or rejected action."),
+        ("collab_workspace_discard", WorkspaceOperation,
+         "Request explicit host discard of the exact collected artifact. Approval and "
+         "quiet checks still apply. This does not grant permission to delete other work."),
+        ("collab_workspace_action", WorkspaceActionStatus,
+         "Read this peer's exact workspace action, including partial or conflicting paths "
+         "and unknown effects. This does not replay, retry or approve the action."),
+    )
+    # Extensions stay unavailable until C0 registers their exact scoped risk.
+    # A partially upgraded host must not infer a permissive fallback capability.
+    declarations = tuple(
+        declaration for declaration in declarations
+        if declaration[0] not in _WORKSPACE_CONSUMERS
+        or SESSION_CAPABILITIES.get(declaration[0]) == COLLABORATION_CAPABILITIES[declaration[0]]
     )
     methods = {name: parameters for name, parameters, _ in declarations}
 
@@ -156,6 +207,14 @@ def bundle(execution: Any, resolve: SessionScopeResolver) -> ToolBundle:
         if invocation.name not in methods:
             return "deny"
         value, scope, peer = await context(invocation)
+        if invocation.name in _WORKSPACE_CONSUMERS:
+            if not peer:
+                return "deny"
+            workspace = await WorkModeService(value).context(scope)
+            if invocation.name == "collab_propose_work_mode" and not workspace.planning:
+                return "deny"
+            scope.check()
+            return "allow"
         if invocation.name in {"collab_workspace_status", "collab_workspace_recover"}:
             if not peer:
                 return "deny"
@@ -181,6 +240,25 @@ def bundle(execution: Any, resolve: SessionScopeResolver) -> ToolBundle:
         if not isinstance(parsed, methods[invocation.name]):
             raise ServiceError("invalid_input", 422)
         collaboration = value.collaboration
+        if invocation.name in _WORKSPACE_CONSUMERS:
+            if not peer:
+                raise ServiceError("permission_denied", 403)
+            workspaces = WorkModeService(value)
+            if isinstance(parsed, WorkModeProposal):
+                result = await workspaces.propose(scope, parsed)
+            elif isinstance(parsed, WorkspaceCollect):
+                result = await workspaces.collect(scope, parsed)
+            elif isinstance(parsed, WorkspaceOperation):
+                result = await workspaces.operation(
+                    scope, parsed,
+                    "integrate" if invocation.name == "collab_workspace_integrate" else "discard",
+                )
+            elif isinstance(parsed, WorkspaceActionStatus):
+                result = await workspaces.action(scope, parsed)
+            else:
+                result = await workspaces.status(scope)
+            scope.check()
+            return cast(JsonValue, result)
         if isinstance(parsed, (WorkspaceStatus, WorkspaceRecover)):
             if not peer:
                 raise ServiceError("permission_denied", 403)
@@ -264,7 +342,9 @@ def bundle(execution: Any, resolve: SessionScopeResolver) -> ToolBundle:
         scope.check()
         return cast(JsonValue, result.model_dump(mode="json"))
 
-    digest = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    digest = hashlib.sha256(
+        Path(__file__).read_bytes() + Path(work_modes.__file__).read_bytes(),
+    ).hexdigest()
     specs = tuple(ToolSpec(
         name=name, parameters=parameters, executor=_unavailable,
         output_schema={"type": "object"}, version="collaboration/1",

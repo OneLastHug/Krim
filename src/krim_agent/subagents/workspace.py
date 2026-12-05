@@ -1,22 +1,15 @@
-"""Isolated write workspaces over the existing project sandbox (plan §9.2).
+"""Workspace snapshots and explicit patch integration over authorized file ports.
 
-Two modes: ``shared_read_only`` exposes the source project through side-effect
-free reads only; ``isolated_write`` allocates a controlled directory inside the
-same sandbox project. Both Git and non-Git sources use a sandbox copy plus a
-delivered patch artifact. The file surface deliberately blocks ``.git``, so a
-controlled in-sandbox ``git worktree`` fast path needs the approved command
-surface and is left to integration; worktrees and copies are therefore not
-treated as a security boundary — file permissions, command execution and
-network limits keep coming from the sandbox.
+Legacy snapshots retain working-tree capture and whole-tree integration gates.
+Versioned snapshots freeze git_head, explicit working_tree, or bounded non_git
+provenance. The host captures Git blobs through its source-view adapter and
+materializes them with a fixed worker command; file permissions, approvals,
+resource locks and generation checks remain the actual execution boundary.
 
-Baselines record the source working-tree manifest (which covers the user's
-uncommitted changes), the git HEAD when the surface can read it, and the
-delegation input version. Never only HEAD. Deliveries never touch the source
-project: a patch is produced against the baseline, and only the root's
-explicit integration applies it after re-checking that the baseline manifest
-is unchanged, with per-file CAS writes. Baseline drift, artifact drift and
-mid-application failures keep both sides — the patch artifact stays intact
-and the applied/skipped/pending sets are reported separately.
+Patch collection never changes its source. Versioned integration verifies the
+frozen artifact, checks affected paths and applies native per-file CAS. A
+conflict preserves both sides and reports paths; partial effects retain the
+applied/skipped/pending suffix consumed by remainder/review_current recovery.
 """
 
 from __future__ import annotations
@@ -27,7 +20,7 @@ import difflib
 import hashlib
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal, Protocol, cast
 
 from pydantic import Field
@@ -35,6 +28,7 @@ from pydantic import Field
 from krim_agent.contracts import ServiceError, StrictModel, fingerprint
 
 WorkspaceMode = Literal["shared_read_only", "isolated_write"]
+BaselineSource = Literal["git_head", "working_tree", "non_git", "parent_snapshot"]
 
 # 项目根下保留给宿主簿记的命名空间；基线与补丁清单一律跳过，避免把任务
 # 输入或他人工作区当作用户文件。敏感目录沿用沙箱面已有的过滤语义。
@@ -90,6 +84,13 @@ class WorkspaceBaseline(StrictModel):
     head: str | None = None
     truncated: bool = False
     fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
+    baseline_source: BaselineSource | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
+    source_view_id: str | None = Field(
+        default=None, min_length=1, max_length=128,
+        pattern=r"^[A-Za-z0-9_.:-]+$", exclude_if=lambda value: value is None,
+    )
 
 
 class WorkspaceAssignment(StrictModel):
@@ -106,6 +107,13 @@ class WorkspaceAssignment(StrictModel):
     directory: str | None = Field(default=None, max_length=512)
     baseline_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
     input_version: int = Field(ge=1)
+    baseline_source: BaselineSource | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
+    source_view_id: str | None = Field(
+        default=None, min_length=1, max_length=128,
+        pattern=r"^[A-Za-z0-9_.:-]+$", exclude_if=lambda value: value is None,
+    )
 
 
 class FileChange(StrictModel):
@@ -146,6 +154,7 @@ class IntegrationOutcome(StrictModel):
     applied: tuple[str, ...] = ()
     skipped: tuple[str, ...] = ()
     pending: tuple[str, ...] = ()
+    conflicts: tuple[str, ...] = Field(default=(), exclude_if=lambda value: not value)
     code: str | None = None
     post_fingerprint: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
@@ -274,15 +283,61 @@ def _manifest_fingerprint(
     entries: list[FileEntry],
     head: str | None,
     truncated: bool,
+    baseline_source: str | None = None,
+    source_view_id: str | None = None,
 ) -> str:
-    return fingerprint({
+    payload: dict[str, Any] = {
         "mode": mode,
         "project_id": project_id,
         "input_version": input_version,
         "manifest": [entry.model_dump(mode="json") for entry in entries],
         "head": head,
         "truncated": truncated,
-    })
+    }
+    if baseline_source is not None:
+        if baseline_source not in {"git_head", "working_tree", "non_git", "parent_snapshot"}:
+            raise ServiceError("input_revision_conflict")
+        payload.update({
+            "format": "workspace-baseline/2", "baseline_source": baseline_source,
+            "source_view_id": source_view_id,
+        })
+    elif source_view_id is not None:
+        raise ServiceError("input_revision_conflict")
+    return fingerprint(payload)
+
+
+def baseline_fingerprint(baseline: WorkspaceBaseline) -> str:
+    """One version-aware recipe; old frozen manifests retain their exact hash."""
+    return _manifest_fingerprint(
+        mode=baseline.mode, project_id=baseline.project_id,
+        input_version=baseline.input_version, entries=list(baseline.manifest),
+        head=baseline.head, truncated=baseline.truncated,
+        baseline_source=getattr(baseline, "baseline_source", None),
+        source_view_id=getattr(baseline, "source_view_id", None),
+    )
+
+
+def _versioned_baseline(baseline: WorkspaceBaseline) -> bool:
+    return getattr(baseline, "baseline_source", None) is not None
+
+
+def _snapshot_scan_limits(
+    baseline: WorkspaceBaseline, limits: WorkspaceLimits,
+) -> WorkspaceLimits:
+    if getattr(baseline, "baseline_source", None) not in {
+        "git_head", "working_tree", "parent_snapshot",
+    }:
+        return limits
+    # A verified Git baseline can be larger/deeper than the bounded-copy
+    # fallback. Reserve a bounded delta for new paths without silently hiding
+    # any of the frozen tracked files during collect/discard.
+    entries = len(baseline.manifest)
+    return replace(
+        limits, max_files=min(100000, max(limits.max_files, entries + limits.max_files)),
+        max_entries_per_directory=min(100000, max(limits.max_entries_per_directory,
+                                                 entries + limits.max_files)),
+        max_depth=max(limits.max_depth, 256),
+    )
 
 
 async def _walk(
@@ -316,9 +371,10 @@ async def _walk(
                     continue
                 name = str(entry.get("name", ""))
                 path = f"{child_prefix}{name}"
+                if name in SKIP_DIRECTORIES:
+                    # A linked worktree's .git is a file, not a directory.
+                    continue
                 if entry.get("type") == "directory":
-                    if name in SKIP_DIRECTORIES:
-                        continue
                     if path.count("/") >= limits.max_depth:
                         truncated = True
                     else:
@@ -347,28 +403,109 @@ async def capture_baseline(
     mode: WorkspaceMode,
     input_version: int,
     limits: WorkspaceLimits = DEFAULT_LIMITS,
+    baseline_source: Literal["git_head", "working_tree", "non_git"] | None = None,
+    source_view_id: str | None = None,
 ) -> WorkspaceBaseline:
     if type(input_version) is not int or input_version < 1:
         raise ValueError("input version must be a positive integer")
+    if baseline_source == "git_head" or baseline_source == "working_tree":
+        reader = getattr(port, "git_snapshot", None)
+        if reader is None:
+            raise ServiceError("workspace_contract_required")
+        raw = await reader(project_id, baseline_source=baseline_source)
+        return baseline_from_git_snapshot(
+            raw, mode=mode, project_id=project_id, input_version=input_version,
+            baseline_source=baseline_source, source_view_id=source_view_id,
+        )
+    if baseline_source is None and source_view_id is not None:
+        raise ServiceError("input_revision_conflict")
     manifest, truncated = await _walk(port, project_id, limits=limits)
     head = await port.git_head(project_id)
     entries = [manifest[path] for path in sorted(manifest)]
-    return WorkspaceBaseline(
-        mode=mode,
-        project_id=project_id,
-        input_version=input_version,
-        manifest=tuple(entries),
-        head=head,
-        truncated=truncated,
-        fingerprint=_manifest_fingerprint(
-            mode=mode,
-            project_id=project_id,
-            input_version=input_version,
-            entries=entries,
-            head=head,
-            truncated=truncated,
+    if baseline_source == "non_git" and head is not None:
+        raise ServiceError("input_revision_conflict")
+    payload: dict[str, Any] = {
+        "mode": mode, "project_id": project_id, "input_version": input_version,
+        "manifest": tuple(entries), "head": head, "truncated": truncated,
+        "fingerprint": _manifest_fingerprint(
+            mode=mode, project_id=project_id, input_version=input_version,
+            entries=entries, head=head, truncated=truncated,
+            baseline_source=baseline_source, source_view_id=source_view_id,
         ),
+    }
+    if baseline_source is not None:
+        payload.update({"baseline_source": baseline_source, "source_view_id": source_view_id})
+    return WorkspaceBaseline.model_validate(payload)
+
+
+async def capture_current_baseline(
+    port: WorkspacePort, baseline: WorkspaceBaseline, *, input_version: int,
+    limits: WorkspaceLimits = DEFAULT_LIMITS,
+) -> WorkspaceBaseline:
+    """Capture today's CAS values for a reviewed recovery artifact.
+
+    This does not prepare a new git_head/working_tree workspace or authorize
+    copying dirty files. The recovery artifact retains the original source
+    provenance while explicitly carrying a new manifest/input version.
+    """
+    if type(input_version) is not int or input_version < 1:
+        raise ServiceError("input_revision_conflict")
+    manifest, truncated = await _walk(
+        port, baseline.project_id, limits=_snapshot_scan_limits(baseline, limits),
     )
+    head = await port.git_head(baseline.project_id)
+    entries = [manifest[path] for path in sorted(manifest)]
+    source = getattr(baseline, "baseline_source", None)
+    view = getattr(baseline, "source_view_id", None)
+    payload: dict[str, Any] = {
+        "mode": baseline.mode, "project_id": baseline.project_id,
+        "input_version": input_version, "manifest": tuple(entries), "head": head,
+        "truncated": truncated, "fingerprint": _manifest_fingerprint(
+            mode=baseline.mode, project_id=baseline.project_id, input_version=input_version,
+            entries=entries, head=head, truncated=truncated, baseline_source=source,
+            source_view_id=view,
+        ),
+    }
+    if source is not None:
+        payload.update({"baseline_source": source, "source_view_id": view})
+    return WorkspaceBaseline.model_validate(payload)
+
+
+def baseline_from_git_snapshot(
+    raw: Any, *, mode: WorkspaceMode, project_id: str, input_version: int,
+    baseline_source: Literal["git_head", "working_tree"], source_view_id: str | None = None,
+) -> WorkspaceBaseline:
+    """Validate a fixed worker's snapshot, never a model-provided descriptor."""
+    if (not isinstance(raw, dict) or raw.get("truncated") is not False
+            or raw.get("baseline_source") != baseline_source
+            or not isinstance(raw.get("manifest"), list)
+            or len(raw["manifest"]) > 100000
+            or not isinstance(raw.get("head"), str)
+            or re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", raw["head"]) is None):
+        raise ServiceError("input_revision_conflict")
+    try:
+        entries = [FileEntry.model_validate(entry) for entry in raw["manifest"]]
+    except ValueError:
+        raise ServiceError("input_revision_conflict") from None
+    paths = [entry.path for entry in entries]
+    if paths != sorted(set(paths)):
+        raise ServiceError("input_revision_conflict")
+    for path in paths:
+        if (path.startswith("/") or "\\" in path or ":" in path
+                or any(ord(char) < 32 for char in path)
+                or any(part in {"", ".", ".."} or part in SKIP_DIRECTORIES
+                       for part in path.split("/"))):
+            raise ServiceError("input_revision_conflict")
+    return WorkspaceBaseline.model_validate({
+        "mode": mode, "project_id": project_id, "input_version": input_version,
+        "manifest": tuple(entries), "head": raw["head"], "truncated": False,
+        "baseline_source": baseline_source, "source_view_id": source_view_id,
+        "fingerprint": _manifest_fingerprint(
+            mode=mode, project_id=project_id, input_version=input_version, entries=entries,
+            head=raw["head"], truncated=False, baseline_source=baseline_source,
+            source_view_id=source_view_id,
+        ),
+    })
 
 
 def baseline_matches(current: WorkspaceBaseline, expected_fingerprint: str) -> bool:
@@ -439,6 +576,7 @@ async def collect_patch(
     *,
     limits: WorkspaceLimits = DEFAULT_LIMITS,
     now: float | None = None,
+    read_source_for_diff: bool = True,
 ) -> WorkspacePatch:
     """Produce the delivered patch artifact; the source project is untouched."""
     if assignment.mode != "isolated_write" or not assignment.directory:
@@ -448,7 +586,9 @@ async def collect_patch(
     directory: str = assignment.directory
     source = assignment.source_project_id
     workspace_project = assignment.workspace_project_id
-    isolated, truncated = await _walk(port, workspace_project, root=directory, limits=limits)
+    isolated, truncated = await _walk(
+        port, workspace_project, root=directory, limits=_snapshot_scan_limits(baseline, limits),
+    )
     base_map = {entry.path: entry for entry in baseline.manifest}
     prefix = f"{directory}/"
     changes: list[FileChange] = []
@@ -489,13 +629,24 @@ async def collect_patch(
                 except UnicodeDecodeError:
                     binary = True
         base_bytes: bytes | None = None
-        if base is not None:
-            base_bytes = await _read_bytes(
-                port, source, path, max_bytes=limits.max_patch_file_bytes, limits=limits
-            )
+        if base is not None and read_source_for_diff:
+            source_matches = True
+            if _versioned_baseline(baseline):
+                try:
+                    page = await port.read(source, path, offset=0, limit=1)
+                except ServiceError as error:
+                    if error.code != "not_found":
+                        raise
+                    source_matches = False
+                else:
+                    source_matches = page.get("sha256") == base.sha256
+            if source_matches:
+                base_bytes = await _read_bytes(
+                    port, source, path, max_bytes=limits.max_patch_file_bytes, limits=limits,
+                )
             if base_bytes is not None and hashlib.sha256(base_bytes).hexdigest() != base.sha256:
-                # The source already drifted from the baseline: no honest base
-                # text for a review diff, but the change itself is still real.
+                # Source drift never supplies a different text as the frozen
+                # original. Review remains explicitly incomplete in that case.
                 base_bytes = None
         diff = _unified_diff(path, base_bytes, b"" if kind == "removed" else raw, diff_budget)
         if diff is None and (kind != "added" or base_bytes is not None) and not binary:
@@ -548,6 +699,67 @@ def _patch_assignment(patch: WorkspacePatch) -> WorkspaceAssignment:
     )
 
 
+def _artifact_matches(
+    frozen: WorkspacePatch, fresh: WorkspacePatch, *, versioned: bool,
+) -> bool:
+    if not versioned:
+        return frozen.fingerprint == fresh.fingerprint
+    expected = fingerprint({
+        "baseline": frozen.baseline_fingerprint,
+        "changes": [change.model_dump(mode="json") for change in frozen.changes],
+        "truncated": frozen.truncated,
+    })
+    if frozen.truncated or fresh.truncated or expected != frozen.fingerprint:
+        return False
+    if (frozen.mode, frozen.source_project_id, frozen.workspace_project_id,
+            frozen.directory, frozen.input_version, frozen.baseline_fingerprint) != (
+            fresh.mode, fresh.source_project_id, fresh.workspace_project_id,
+            fresh.directory, fresh.input_version, fresh.baseline_fingerprint):
+        return False
+    # Review diff bytes can become unavailable when the source changes. The
+    # artifact is unchanged only if every delivered path/content/hash is equal.
+    def delivered(patch: WorkspacePatch) -> list[dict[str, Any]]:
+        return [change.model_dump(mode="json", exclude={"diff", "diff_truncated"})
+                for change in patch.changes]
+    return delivered(frozen) == delivered(fresh)
+
+
+async def _conflicting_paths(
+    port: WorkspacePort, patch: WorkspacePatch, *, limits: WorkspaceLimits,
+) -> tuple[str, ...]:
+    conflicts: list[str] = []
+    for change in patch.changes:
+        if change.kind != "removed" and change.content is None:
+            continue
+        try:
+            page = await port.read(patch.source_project_id, change.path, offset=0, limit=1)
+        except ServiceError as error:
+            if error.code != "not_found":
+                raise
+            actual = None
+        else:
+            actual = page.get("sha256")
+            if not isinstance(actual, str) or re.fullmatch(r"[0-9a-f]{64}", actual) is None:
+                raise ServiceError("facts_corrupt")
+        if actual != change.base_sha256:
+            conflicts.append(change.path)
+    return tuple(conflicts)
+
+
+def _conflict_outcome(
+    patch: WorkspacePatch, *, conflicts: tuple[str, ...],
+    applied: tuple[str, ...] = (), skipped: tuple[str, ...] = (),
+    pending: tuple[str, ...] | None = None,
+) -> IntegrationOutcome:
+    payload: dict[str, Any] = {
+        "state": "failed", "patch_fingerprint": patch.fingerprint,
+        "applied": applied, "skipped": skipped,
+        "pending": tuple(change.path for change in patch.changes) if pending is None else pending,
+        "code": "workspace_conflict", "conflicts": conflicts,
+    }
+    return IntegrationOutcome.model_validate(payload)
+
+
 async def integrate_patch(
     port: WorkspacePort,
     patch: WorkspacePatch,
@@ -556,39 +768,53 @@ async def integrate_patch(
     limits: WorkspaceLimits = DEFAULT_LIMITS,
     expected_baseline_fingerprint: str | None = None,
 ) -> IntegrationOutcome:
-    """Root-driven integration: re-check both sides, then apply with CAS.
+    """Verify the frozen artifact and apply native per-file CAS operations.
 
-    The source must still match the delivered baseline fingerprint and the
-    workspace must still match the delivered patch fingerprint. Any drift
-    keeps both sides untouched apart from the reported state. Text changes
-    are applied with the baseline hash as the per-file precondition; binary
-    changes are skipped and reported, never approximated.
+    Legacy snapshots retain whole-tree gating. Versioned snapshots check only
+    affected source paths, report concurrent conflicts and keep both sides.
+    Native mutation CAS closes the preflight race. Binary changes are reported
+    as skipped; confirmed partial effects retain their recovery suffix.
     """
     if expected_baseline_fingerprint is not None:
         if patch.baseline_fingerprint != expected_baseline_fingerprint:
             raise ServiceError("input_revision_conflict")
-    current = await capture_baseline(
-        port, patch.source_project_id, mode=patch.mode,
-        input_version=patch.input_version, limits=limits,
-    )
-    if current.fingerprint != patch.baseline_fingerprint:
-        return IntegrationOutcome(
-            state="baseline_changed",
-            patch_fingerprint=patch.fingerprint,
-            code="baseline_changed",
+    versioned = _versioned_baseline(baseline)
+    if (patch.baseline_fingerprint != baseline.fingerprint
+            or baseline_fingerprint(baseline) != baseline.fingerprint):
+        raise ServiceError("input_revision_conflict")
+    if not versioned:
+        # Frozen legacy operations retain the original whole-tree precondition.
+        current = await capture_baseline(
+            port, patch.source_project_id, mode=patch.mode,
+            input_version=patch.input_version, limits=limits,
         )
-    fresh = await collect_patch(port, _patch_assignment(patch), baseline, limits=limits)
-    if fresh.fingerprint != patch.fingerprint:
+        if current.fingerprint != patch.baseline_fingerprint:
+            return IntegrationOutcome(
+                state="baseline_changed",
+                patch_fingerprint=patch.fingerprint,
+                code="baseline_changed",
+            )
+    fresh = await collect_patch(
+        port, _patch_assignment(patch), baseline, limits=limits,
+        read_source_for_diff=not versioned,
+    )
+    if not _artifact_matches(patch, fresh, versioned=_versioned_baseline(baseline)):
         return IntegrationOutcome(
             state="artifact_changed",
             patch_fingerprint=patch.fingerprint,
             code="patch_artifact_changed",
         )
+    if versioned:
+        conflicts = await _conflicting_paths(port, patch, limits=limits)
+        if conflicts:
+            return _conflict_outcome(patch, conflicts=conflicts)
     applied: list[str] = []
     skipped: list[str] = []
     source = patch.source_project_id
     position = 0
-    for change in fresh.changes:
+    # Apply the frozen artifact. A newly rendered review diff is not authority
+    # to change the approved content or its fingerprint.
+    for change in patch.changes:
         position += 1
         if change.kind != "removed" and change.content is None:
             skipped.append(change.path)
@@ -598,10 +824,16 @@ async def integrate_patch(
                 assert change.base_sha256 is not None
                 await port.remove(source, change.path, expected_sha256=change.base_sha256)
             elif change.kind == "added":
-                existing = await _read_bytes(port, source, change.path, max_bytes=1, limits=limits)
-                if existing is not None:
-                    raise ServiceError("input_revision_conflict")
+                if not versioned:
+                    existing = await _read_bytes(
+                        port, source, change.path, max_bytes=1, limits=limits,
+                    )
+                    if existing is not None:
+                        raise ServiceError("input_revision_conflict")
                 assert change.content is not None
+                # Native write(expected_sha256=None) is create-only. In V2 it
+                # closes the race after the absence preflight without reading
+                # a newly-created, potentially large concurrent file.
                 await port.write(source, change.path, change.content)
             else:
                 assert change.base_sha256 is not None and change.content is not None
@@ -609,21 +841,28 @@ async def integrate_patch(
                     source, change.path, change.content, expected_sha256=change.base_sha256
                 )
         except ServiceError as error:
+            pending = tuple(item.path for item in patch.changes[position - 1:])
+            if versioned and error.code in {"artifact_conflict", "input_revision_conflict",
+                                            "source_changed", "not_found"}:
+                return _conflict_outcome(
+                    patch, conflicts=(change.path,), applied=tuple(applied),
+                    skipped=tuple(skipped), pending=pending,
+                )
             return IntegrationOutcome(
                 state="failed",
                 patch_fingerprint=patch.fingerprint,
                 applied=tuple(applied),
                 skipped=tuple(skipped),
-                # pending 含失败项本身：未完成的工作集合，补丁工件仍可整批保留
-                pending=tuple(item.path for item in fresh.changes[position - 1:]),
+                # pending includes the failed path and preserves the suffix
+                # contract used by remainder/review_current recovery.
+                pending=pending,
                 code=error.code,
             )
         applied.append(change.path)
     post: WorkspaceBaseline | None = None
     try:
-        post = await capture_baseline(
-            port, source, mode=patch.mode,
-            input_version=patch.input_version + 1, limits=limits,
+        post = await capture_current_baseline(
+            port, baseline, input_version=patch.input_version + 1, limits=limits,
         )
     except ServiceError:
         post = None
@@ -641,14 +880,18 @@ async def discard_workspace(
     assignment: WorkspaceAssignment,
     *,
     limits: WorkspaceLimits = DEFAULT_LIMITS,
+    baseline: WorkspaceBaseline | None = None,
 ) -> int:
     """Remove the delivered files of an isolated workspace; the directory
     shell stays because the sandbox file surface has no directory removal."""
     if assignment.mode != "isolated_write" or not assignment.directory:
         raise ValueError("only isolated write workspaces can be discarded")
-    isolated, _truncated = await _walk(
-        port, assignment.workspace_project_id, root=assignment.directory, limits=limits
+    scan_limits = _snapshot_scan_limits(baseline, limits) if baseline is not None else limits
+    isolated, truncated = await _walk(
+        port, assignment.workspace_project_id, root=assignment.directory, limits=scan_limits,
     )
+    if truncated:
+        raise ServiceError("artifact_limit")
     removed = 0
     for path in sorted(isolated, reverse=True):
         await port.remove(
@@ -682,12 +925,14 @@ class WorkspaceIsolation:
         source_project_id: str,
         agent_id: str,
         input_version: int,
+        baseline_source: Literal["git_head", "working_tree", "non_git"] | None = None,
+        source_view_id: str | None = None,
     ) -> tuple[WorkspaceAssignment, WorkspaceBaseline]:
         if mode == "isolated_write":
             workspace_directory(agent_id)  # validate before any sandbox call
         baseline = await capture_baseline(
             self._port, source_project_id, mode=mode, input_version=input_version,
-            limits=self._limits,
+            limits=self._limits, baseline_source=baseline_source, source_view_id=source_view_id,
         )
         directory = workspace_directory(agent_id) if mode == "isolated_write" else None
         assignment = WorkspaceAssignment(
@@ -699,6 +944,11 @@ class WorkspaceIsolation:
             baseline_fingerprint=baseline.fingerprint,
             input_version=input_version,
         )
+        if baseline_source is not None:
+            assignment = WorkspaceAssignment.model_validate({
+                **assignment.model_dump(mode="python"), "baseline_source": baseline_source,
+                "source_view_id": source_view_id,
+            })
         return assignment, baseline
 
     async def collect(
@@ -718,5 +968,9 @@ class WorkspaceIsolation:
             expected_baseline_fingerprint=expected_baseline_fingerprint,
         )
 
-    async def discard(self, assignment: WorkspaceAssignment) -> int:
-        return await discard_workspace(self._port, assignment, limits=self._limits)
+    async def discard(
+        self, assignment: WorkspaceAssignment, baseline: WorkspaceBaseline | None = None,
+    ) -> int:
+        return await discard_workspace(
+            self._port, assignment, limits=self._limits, baseline=baseline,
+        )

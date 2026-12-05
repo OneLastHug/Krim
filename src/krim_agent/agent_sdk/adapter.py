@@ -60,10 +60,28 @@ class ProbeStopped(RuntimeError):
 
 
 @dataclass(frozen=True)
+class HostBoundaryStop:
+    """Host evidence that this closed tool step ends the current normal Turn."""
+
+    continuation_id: str
+    revision: int
+    evidence_fingerprint: str
+
+
+@dataclass(frozen=True)
+class HostBoundaryPark:
+    """Host evidence that this closed step must await an exact external effect."""
+
+    wait_id: str
+    evidence_fingerprint: str
+
+
+@dataclass(frozen=True)
 class ProbeResult:
     status: str
     messages: list[messages.Message]
     events: list[events.AgentEvent]
+    boundary_stop: HostBoundaryStop | None = None
 
 
 @dataclass(frozen=True)
@@ -86,7 +104,10 @@ class StepBoundary:
 
 
 StepBoundaryCallback = Callable[
-    [StepBoundary], Awaitable[Sequence[messages.Message] | messages.Message | None]
+    [StepBoundary],
+    Awaitable[
+        Sequence[messages.Message] | messages.Message | HostBoundaryStop | HostBoundaryPark | None
+    ],
 ]
 StepCommitCallback = Callable[["StepCommit"], Awaitable[None]]
 EventCallback = Callable[[events.AgentEvent], Awaitable[None]]
@@ -362,6 +383,14 @@ class _OrderedAgent(ai.Agent):
                         run_id=owner.run_id, step=owner.step,
                         messages=tuple(context.messages),
                     ))
+                    if isinstance(injected, (HostBoundaryStop, HostBoundaryPark)):
+                        owner.host_boundary_stop = (
+                            injected if isinstance(injected, HostBoundaryStop) else None
+                        )
+                        owner.host_boundary_park = (
+                            injected if isinstance(injected, HostBoundaryPark) else None
+                        )
+                        return
                     if injected is not None:
                         # A bare Message is accepted for convenience; a pydantic
                         # Message would otherwise iterate into its parts.
@@ -462,6 +491,8 @@ class SDKAdapter:
         # retained in ProbeResult. All default to the previous single-agent
         # behavior.
         self.step_boundary, self.on_step_commit = step_boundary, on_step_commit
+        self.host_boundary_stop: HostBoundaryStop | None = None
+        self.host_boundary_park: HostBoundaryPark | None = None
         self.on_event, self.max_events = on_event, max_events
         # 失联恢复缝：generic event ledger 围栏命中（intent/失败 tool_end 且无旧
         # ok）时，先问宿主的持久接受回执（domain 只查 spawn/send/Team 已接受
@@ -1168,6 +1199,7 @@ class SDKAdapter:
         *,
         resume: bool = False,
         replies: Mapping[str, bool] | None = None,
+        resume_input: list[messages.Message] | None = None,
     ) -> ProbeResult:
         """Run the SDK, deferring approval to a durable checkpoint when necessary.
 
@@ -1175,6 +1207,8 @@ class SDKAdapter:
         must use its existing reply_approval binding/expiry checks before here.
         """
         await self.check_stop()
+        self.host_boundary_stop = None
+        self.host_boundary_park = None
         if resume:
             saved = await self.store.read_checkpoint(self.run_id)
             if saved is None:
@@ -1186,6 +1220,10 @@ class SDKAdapter:
                 raise ProbeStopped("host has not claimed the run")
         if history is None:
             raise ValueError("missing history")
+        if resume_input:
+            if not resume or any(message.replay for message in resume_input):
+                raise ValueError("host resume input requires a restored checkpoint")
+            history = [*history, *resume_input]
         # SDK replay bypasses the provider; authorize before entering Agent.run
         # as well as at each real model request. No checkpoint implies permission.
         history = await self.prepare_input(history)
@@ -1240,4 +1278,11 @@ class SDKAdapter:
                 raise ProbeStopped("stop won awaiting transition")
             await self.check_stop()
             return ProbeResult("awaiting", current, collected)
+        if self.host_boundary_park is not None:
+            # The host callback already wrote the canonical checkpoint bound to
+            # its wait marker; replay reads it without re-executing the batch.
+            await self.check_stop()
+            return ProbeResult("awaiting", current, collected)
+        if self.host_boundary_stop is not None:
+            return ProbeResult("host_completed", current, collected, self.host_boundary_stop)
         return ProbeResult("completed", current, collected)

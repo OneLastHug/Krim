@@ -21,10 +21,8 @@ from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from krim_agent.collaboration.contracts import GrantContext
+from krim_agent.collaboration.execution.phases import current_executions as deliveries_table
 from krim_agent.contracts import TERMINAL, ServiceError, fingerprint, parse_json
-from krim_agent.storage.collaboration_execution_models import (
-    execution_deliveries as deliveries_table,
-)
 from krim_agent.storage.collaboration_execution_models import execution_threads as threads_table
 from krim_agent.storage.collaboration_resource_models import collaboration_resource_requests
 from krim_agent.storage.development_models import development_operations, development_processes

@@ -64,14 +64,19 @@ class PeerWorkspaceActionExecution:
     @staticmethod
     def action_context(value: Any) -> PeerActionContext:
         intent = value.preparation.intent
-        baseline = value.artifact.recovery_baseline or intent.baseline
-        assignment = intent.assignment.model_copy(update={
+        child = getattr(value.artifact, "child_workspace", None)
+        baseline = (child.baseline if child is not None
+                    else value.artifact.recovery_baseline or intent.baseline)
+        assignment = child.assignment if child is not None else intent.assignment
+        assignment = assignment.model_copy(update={
             "baseline_fingerprint": baseline.fingerprint, "input_version": baseline.input_version,
         })
         return PeerActionContext(
             action_id=value.action.id, kind=value.action.request.kind,
             preparation_id=intent.preparation_id, segment_id=intent.segment_id,
-            agent_id=intent.agent_id, workspace_agent_id=intent.workspace_agent_id,
+            agent_id=intent.agent_id,
+            workspace_agent_id=(child.target_view.agent_id if child is not None
+                                else intent.workspace_agent_id),
             project_id=intent.assignment.source_project_id,
             grant_context_key=value.requesting_grant.context_key(),
             environment_revision=intent.environment.environment_revision,
@@ -116,7 +121,8 @@ class PeerWorkspaceActionExecution:
         value = await self.store.work_read(lambda conn: self.context_in_transaction(conn, run_id))
         if value is None or self.action_context(value) != expected:
             raise ServiceError("target_binding_changed")
-        if value.preparation.last_write_revision != expected.expected_write_revision:
+        if (value.action.state == "accepted"
+                and value.preparation.last_write_revision != expected.expected_write_revision):
             raise ServiceError("revision_conflict")
         if value.action.state == "accepted":
             active = await self.store.work_read(lambda conn: conn.scalar(select(
@@ -128,10 +134,51 @@ class PeerWorkspaceActionExecution:
         return value
 
     @staticmethod
-    def _arguments_allowed(action: PeerActionContext, invocation: Invocation) -> bool:
+    def _arguments_allowed(
+        action: PeerActionContext, invocation: Invocation, *, child_workspace: Any = None,
+    ) -> bool:
         arguments = parse_json(invocation.arguments_json)
         if not isinstance(arguments, dict):
             return False
+        if child_workspace is not None:
+            from krim_agent.subagents.workspace_view import _relative
+
+            path = arguments.get("path")
+            if not isinstance(path, str):
+                return False
+            parent = child_workspace.source_view.directory
+            target = child_workspace.target_view.directory
+            if invocation.name in {"read", "list"}:
+                if not invocation.call_id.startswith("op-wsfile-" + action.action_id + "-"):
+                    return False
+                for directory in (parent, target):
+                    if path == directory:
+                        return True
+                    if path.startswith(directory + "/"):
+                        relative = path[len(directory) + 1:]
+                        try:
+                            _relative(relative, allow_root=False)
+                        except ServiceError:
+                            return False
+                        return not any(part in {".git", ".krim", "node_modules", ".venv"}
+                                       for part in relative.split("/"))
+                return False
+            if action.kind == "discard" and invocation.name == "remove":
+                if not path.startswith(target + "/"):
+                    return False
+                relative = path[len(target) + 1:]
+            else:
+                if not path.startswith(parent + "/"):
+                    return False
+                relative = path[len(parent) + 1:]
+            try:
+                _relative(relative, allow_root=False)
+            except ServiceError:
+                return False
+            if any(part in {".git", ".krim"} for part in relative.split("/")):
+                return False
+            if action.kind != "discard":
+                arguments = {**arguments, "path": relative}
         if not invocation.call_id.startswith("op-wsfile-" + action.action_id + "-"):
             return False
         if invocation.name in {"read", "list"}:
@@ -203,7 +250,10 @@ class PeerWorkspaceActionExecution:
         action = self.action_context(value)
         if (value.action.state != "accepted" or invocation.run_id != scope.run_id
                 or invocation.name != spec.name or spec.fingerprint != invocation.tool_hash
-                or not self._arguments_allowed(action, invocation)):
+                or not self._arguments_allowed(
+                    action, invocation,
+                    child_workspace=getattr(value.artifact, "child_workspace", None),
+                )):
             raise ServiceError("permission_denied", 403)
         target = await conn.scalar(select(runs.c.target).where(runs.c.id == scope.run_id))
         frozen = next((item for item in target.get("tools", [])
@@ -300,16 +350,29 @@ class PeerWorkspaceActionExecution:
                     or identity.operation_id != invocation.call_id
                     or identity.request_digest != operation_request_digest(
                         invocation.name, arguments, invocation.tool_hash,
-                    ) or not service._arguments_allowed(action, invocation)):
+                    ) or not service._arguments_allowed(
+                        action, invocation,
+                        child_workspace=getattr(value.artifact, "child_workspace", None),
+                    )):
                 return False
             return await service._approved(run_id, action)
 
+        native_port = DevelopmentActionPort(
+            executor=executor, context=context, operations=operations,
+            environment=environment, ownership=ownership, run_id=run_id,
+            operation_prefix="op-wsfile-" + action.action_id, approval_scope=scope_approval,
+            report_conflicts=getattr(action.baseline, "baseline_source", None) is not None,
+        )
+        child = getattr(value.artifact, "child_workspace", None)
+        if child is not None:
+            from krim_agent.subagents.child_action_port import ChildActionPort
+
+            action_port: WorkspacePort = ChildActionPort(native_port, child, kind=action.kind)
+        else:
+            action_port = native_port
+
         class Host:
-            port: WorkspacePort = DevelopmentActionPort(
-                executor=executor, context=context, operations=operations,
-                environment=environment, ownership=ownership, run_id=run_id,
-                operation_prefix="op-wsfile-" + action.action_id, approval_scope=scope_approval,
-            )
+            port: WorkspacePort = action_port
 
             async def authorize(self, expected: PeerActionContext) -> None:
                 await service._current(run_id, expected)

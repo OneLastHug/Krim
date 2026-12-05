@@ -93,6 +93,11 @@ def ready_environment(development):
             environment=record.environment.model_copy(update={"state": "ready"}),
         )
         await development.repositories.environments.compare_and_swap(record, ready)
+        from test_git_snapshot_adapter_v2 import LocalReadRunner
+
+        # This fixture replaces container transport with local processes. The
+        # read worker must use the same registered local project mapping.
+        development.environments.runner = LocalReadRunner(ready.content_path)
         return ready.environment
 
     return start
@@ -136,6 +141,24 @@ async def environment_application(tmp_path, monkeypatch, provider, *, sandbox: b
             actor, project_id=project["project_id"], request_key="provision",
         )
         development = app.development
+        import os
+
+        def verify_local_mount(spec):
+            # Match the real verifier's path/fd/inode checks. The functional
+            # transport runs as this test user, not the container uid 65532.
+            path = spec.mount.path
+            if path.resolve(strict=True) != path:
+                raise ServiceError("environment_binding_changed")
+            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                info = os.fstat(fd)
+            finally:
+                os.close(fd)
+            if ((info.st_dev, info.st_ino) != (spec.mount.device, spec.mount.inode)
+                    or (info.st_uid, info.st_gid) != (os.getuid(), os.getgid())):
+                raise ServiceError("environment_binding_changed")
+
+        monkeypatch.setattr(development.environments, "mount_check", verify_local_mount)
         monkeypatch.setattr(development.environments, "start", ready_environment(development))
         from fixtures.execution_environment_local import LocalExecutionPort
 

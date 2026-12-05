@@ -106,6 +106,7 @@ class DevelopmentActionPort:
         operation_prefix: str,
         approval_scope: ApprovalScope | None = None,
         remove_via: NativeRemove | None = None,
+        report_conflicts: bool = False,
     ) -> None:
         if not operation_prefix or len(operation_prefix) > 80:
             raise ServiceError("invalid_input", 422)
@@ -119,6 +120,7 @@ class DevelopmentActionPort:
         self._registry: ToolRegistry = executor.registry
         self._approval_scope = approval_scope
         self._remove_via = remove_via
+        self._report_conflicts = report_conflicts
         self._seq = 0
         self.confirmed_writes = 0
         self.confirmed_removes = 0
@@ -251,7 +253,10 @@ class DevelopmentActionPort:
         if value.get("ok") is not True or value.get("exit_code") != 0:
             if receipt is not None:
                 await self._save(receipt, "failed", None)
-            raise ServiceError("execution_error")
+            code = value.get("code")
+            raise ServiceError(code if self._report_conflicts and code in {
+                "source_changed", "artifact_conflict", "input_revision_conflict",
+            } else "execution_error")
         worker_sha = value.get("sha256")
         if worker_sha is not None \
                 and worker_sha != hashlib.sha256(content.encode("utf-8")).hexdigest():
@@ -289,7 +294,10 @@ class DevelopmentActionPort:
         if value.get("ok") is not True or value.get("exit_code") != 0:
             if receipt is not None:
                 await self._save(receipt, "failed", None)
-            raise ServiceError("execution_error")
+            code = value.get("code")
+            raise ServiceError(code if self._report_conflicts and code in {
+                "source_changed", "artifact_conflict", "input_revision_conflict",
+            } else "execution_error")
         if (value.get("removed") is not True
                 or value.get("sha256") != expected_sha256
                 or value.get("path") != path):

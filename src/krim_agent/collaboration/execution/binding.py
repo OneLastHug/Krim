@@ -33,16 +33,17 @@ from krim_agent.storage.collaboration_execution_models import (
 from krim_agent.storage.collaboration_models import collab_agent_versions, collab_messages
 from krim_agent.storage.models import sessions, turns
 from krim_agent.storage.peer_workspace_models import peer_workspace_preparations
-from krim_agent.subagents.workspace import WorkspaceIsolation
 
+from . import phases
 from .authority import AuthorityMixin
 from .context_projection import project
-from .workspace import PeerBaselineReader
 from .workspace_contracts import PeerWorkspaceIntent, workspace_copy_id
 
 
 class BindingMixin(AuthorityMixin):
-    async def bind(self, claim: DeliveryClaim) -> TurnLaunch:
+    async def bind(
+        self, claim: DeliveryClaim, *, continuation: bool = False,
+    ) -> TurnLaunch:
         """Create a Session first, then atomically admit exactly one Turn + launch.
 
         Session creation has a deterministic key and no executable input. A crash
@@ -63,15 +64,33 @@ class BindingMixin(AuthorityMixin):
 
         async def prepare(conn: AsyncConnection) -> dict[str, Any]:
             await self.deliveries._owned(conn, claim)
-            old = (await conn.execute(select(executions).where(
-                executions.c.delivery_id == claim.delivery.id,
-            ))).mappings().first()
+            old = await phases.current(conn, claim.delivery.id)
+            continuation_row = None
             if old is not None:
-                launch = await self._launch_in_transaction(conn, old)
-                await conn.execute(update(executions).where(
-                    executions.c.delivery_id == claim.delivery.id,
-                ).values(claim=claim.model_dump(mode="json")))
-                return {"launch": launch}
+                if not continuation or old["phase"] == 1:
+                    launch = await self._launch_in_transaction(conn, old)
+                    await conn.execute(update(executions).where(
+                        executions.c.delivery_id == claim.delivery.id,
+                    ).values(claim=claim.model_dump(mode="json")))
+                    return {"launch": launch}
+                from krim_agent.storage.collaboration_execution_models import (
+                    execution_continuations,
+                )
+
+                continuation_row = (await conn.execute(select(execution_continuations).where(
+                    execution_continuations.c.delivery_id == claim.delivery.id,
+                ))).mappings().one_or_none()
+                if continuation_row is None or continuation_row["state"] != "boundary_closed":
+                    raise ServiceError("workspace_busy")
+                verify = getattr(self, "verify_work_mode_continuation_in_transaction", None)
+                if verify is None:
+                    raise ServiceError("workspace_contract_required")
+                old_turn = (await conn.execute(select(turns).where(
+                    turns.c.id == old["turn_id"],
+                ))).mappings().one()
+                await verify(conn, claim, dict(old_turn))
+            elif continuation:
+                raise ServiceError("facts_corrupt")
             # 环境与来源授权在同一事务内解析：项目默认/宿主规则决定，角色名称
             # 与产品入口都不参与。环境身份随后进入分段键，变化即新上下文段。
             environment = await self.collaboration.environments.decide_in_transaction(
@@ -92,10 +111,19 @@ class BindingMixin(AuthorityMixin):
             selection = await self._workspace_lifecycle().selection(
                 conn, grant, claim.delivery.conversation_id, version.agent.agent_id,
             )
+            initial_mode = getattr(self, "initial_work_mode_in_transaction", None)
+            if not continuation and initial_mode is not None:
+                selection = await initial_mode(conn, claim, selection)
             requested_mode = (selection.request.mode if selection is not None
                               else self.collaboration.configuration.default_work_mode)
-            effective_mode = (selection.request.effective_mode if selection is not None
-                              else "isolated" if requested_mode == "isolated" else "shared")
+            planning = (not continuation and grant.project_id is not None
+                        and grant.requester.kind == "human" and requested_mode == "auto")
+            if (grant.project_id is not None and grant.requester.kind != "human"
+                    and requested_mode == "auto"):
+                raise ServiceError("workspace_contract_required")
+            effective_mode = ("shared" if planning else
+                              selection.request.effective_mode if selection is not None else
+                              "isolated" if requested_mode == "isolated" else "shared")
             if effective_mode == "isolated" and (
                 environment.kind != "development" or grant.project_id is None
                 or self.workspace_host is None
@@ -105,7 +133,11 @@ class BindingMixin(AuthorityMixin):
                 "workspace_selection": selection.identity if selection is not None else {
                     "mode": requested_mode, "effective_mode": effective_mode,
                 },
-            } if selection is not None or effective_mode == "isolated" else {})
+            } if selection is not None or effective_mode == "isolated" or planning else {})
+            if planning:
+                workspace_policy["planning_gate"] = "peer-planning-readonly/1"
+            if continuation:
+                workspace_policy["continuation"] = claim.delivery.id
             key = fingerprint({
                 "project_policy": "explicit-grant-project/1", **workspace_policy,
                 "grant": grant.context_key(), "agent": body, "project_revision": project_revision,
@@ -127,9 +159,13 @@ class BindingMixin(AuthorityMixin):
                 if (reserved is not None and reserved != claim.delivery.id
                         and thread["preparing_until"] > time.time()):
                     raise ServiceError("capacity", 429)
-                active = await conn.scalar(select(executions.c.delivery_id).join(
-                    segments, executions.c.segment_id == segments.c.id,
-                ).where(segments.c.thread_id == thread_id, executions.c.status == "active"))
+                current_rows = phases.current_executions
+                active = await conn.scalar(select(current_rows.c.delivery_id).join(
+                    segments, current_rows.c.segment_id == segments.c.id,
+                ).where(
+                    segments.c.thread_id == thread_id, current_rows.c.status == "active",
+                    *([current_rows.c.delivery_id != claim.delivery.id] if continuation else []),
+                ))
                 if active is not None:
                     raise ServiceError("capacity", 429)
             if thread is None:
@@ -182,6 +218,15 @@ class BindingMixin(AuthorityMixin):
                 if changed:
                     generation += 1
                     segment = None
+            if continuation_row is not None and continuation_row["next_segment_id"] is not None:
+                segment = (await conn.execute(select(segments).where(
+                    segments.c.id == continuation_row["next_segment_id"],
+                ))).mappings().one()
+                if segment["context_key"] != key or segment["thread_id"] != thread_id:
+                    raise ServiceError("context_binding_changed")
+                generation = segment["generation"]
+            elif continuation:
+                segment = None
             if segment is None:
                 identity = uuid.uuid4().hex
                 await conn.execute(insert(segments).values(
@@ -189,9 +234,15 @@ class BindingMixin(AuthorityMixin):
                     context_key=key, grant=grant.model_dump(mode="json"), agent=body,
                     created_at=time.time(),
                 ))
-                await conn.execute(update(threads).where(threads.c.id == thread_id).values(
-                    current_segment_id=identity, generation=generation,
-                ))
+                if continuation:
+                    await conn.execute(update(execution_continuations).where(
+                        execution_continuations.c.delivery_id == claim.delivery.id,
+                        execution_continuations.c.next_segment_id.is_(None),
+                    ).values(next_segment_id=identity, updated_at=time.time()))
+                else:
+                    await conn.execute(update(threads).where(threads.c.id == thread_id).values(
+                        current_segment_id=identity, generation=generation,
+                    ))
             else:
                 identity = segment["id"]
             await conn.execute(update(threads).where(threads.c.id == thread_id).values(
@@ -207,6 +258,7 @@ class BindingMixin(AuthorityMixin):
             return {"segment_id": identity, "thread_id": thread_id,
                     "agent": version, "cutoff": cutoff, "environment": environment,
                     "selection": selection, "effective_mode": effective_mode,
+                    "planning": planning, "generation": generation,
                     "record": record, "workspace": segment["workspace"] if segment else None}
 
         async def confirm_prepare() -> None:
@@ -236,15 +288,44 @@ class BindingMixin(AuthorityMixin):
                     async def read(conn: AsyncConnection) -> None:
                         await self.deliveries._owned(conn, claim)
                         await self.recheck_capability_source(conn, claim)
+                        await self.collaboration.environments.validate_decision(
+                            conn, actor, environment,
+                        )
+                        selected = await self._workspace_lifecycle().selection(
+                            conn, grant, claim.delivery.conversation_id, version.agent.agent_id,
+                        )
+                        if selected != selection:
+                            raise ServiceError("revision_conflict")
+                        if (selection is not None
+                                and selection.request.baseline_source == "working_tree"):
+                            from krim_agent.collaboration.work_modes import current_user_preference
+
+                            message_id = selection.request.source_message_id
+                            if message_id is None:
+                                raise ServiceError("permission_denied", 403)
+                            message_hook = getattr(self, "_work_mode_message", None)
+                            if message_hook is None:
+                                raise ServiceError("workspace_contract_required")
+                            message = await message_hook(
+                                conn, grant, message_id, require_latest=True,
+                            )
+                            if current_user_preference(message).baseline_source != "working_tree":
+                                raise ServiceError("permission_denied", 403)
                     await self.store.work_read(read)
 
+                from krim_agent.collaboration.workspaces.git_snapshot_adapter import (
+                    DevelopmentGitSnapshotAdapter,
+                )
+
                 await check_baseline()
-                assignment, baseline = await WorkspaceIsolation(
-                    PeerBaselineReader(
-                        sandbox, actor, project_id=grant.project_id, check=check_baseline,
-                    ),
-                ).assign("isolated_write", source_project_id=grant.project_id,
-                         agent_id=copy_id, input_version=1)
+                assignment, baseline = await DevelopmentGitSnapshotAdapter(self).assign(
+                    actor=actor, project_id=grant.project_id, environment=environment,
+                    check=check_baseline, agent_id=copy_id, input_version=1,
+                    baseline_source=(selection.request.baseline_source
+                                     if selection is not None
+                                     and selection.request.baseline_source is not None
+                                     else "git_head"),
+                )
                 await check_baseline()
                 if baseline.truncated:
                     raise ServiceError("workspace_contract_required")
@@ -265,7 +346,8 @@ class BindingMixin(AuthorityMixin):
                 WorkspaceRequest(
                     request_key="peer-" + segment_id, project_id=grant.project_id,
                     agent_id=version.agent.agent_id, requested_mode="shared",
-                    access=selection.request.access if selection is not None else "read",
+                    access=("read" if prepared["planning"] else
+                            selection.request.access if selection is not None else "read"),
                     reason="Peer execution in the authorized conversation project.",
                 ), grant=grant,
             )
@@ -290,11 +372,19 @@ class BindingMixin(AuthorityMixin):
         async def admit(conn: AsyncConnection) -> TurnLaunch:
             await self.deliveries._owned(conn, claim)
             await self._check_grant_chain(conn, grant)
-            old = (await conn.execute(select(executions).where(
-                executions.c.delivery_id == claim.delivery.id,
-            ))).mappings().first()
-            if old is not None:
+            old = await phases.current(conn, claim.delivery.id)
+            if old is not None and (not continuation or old["phase"] == 1):
                 return await self._launch_in_transaction(conn, old)
+            if continuation:
+                if old is None:
+                    raise ServiceError("facts_corrupt")
+                old_turn = (await conn.execute(select(turns).where(
+                    turns.c.id == old["turn_id"],
+                ))).mappings().one()
+                verify = getattr(self, "verify_work_mode_continuation_in_transaction", None)
+                if verify is None:
+                    raise ServiceError("workspace_contract_required")
+                await verify(conn, claim, dict(old_turn))
             await self._project_identity(conn, session.id, grant)
             await self.collaboration.environments.validate_decision(conn, actor, environment)
             selected_now = await self._workspace_lifecycle().selection(
@@ -315,7 +405,7 @@ class BindingMixin(AuthorityMixin):
             reservation = (await conn.execute(select(threads).where(
                 threads.c.id == prepared["thread_id"],
             ))).mappings().one()
-            if (current != segment_id
+            if ((not continuation and current != segment_id)
                     or reservation["preparing_delivery_id"] != claim.delivery.id
                     or reservation["preparing_epoch"] != claim.epoch):
                 raise ServiceError("revision_conflict")
@@ -323,25 +413,30 @@ class BindingMixin(AuthorityMixin):
                 raise ServiceError("facts_corrupt")
             count = await conn.scalar(select(func.count()).select_from(executions).where(
                 executions.c.status == "active",
+                *([executions.c.delivery_id != claim.delivery.id] if continuation else []),
             ))
             if (count or 0) >= self.collaboration.configuration.max_active_deliveries:
                 raise ServiceError("capacity", 429)
             # A different delivery must not overtake an active turn of this peer,
             # even if a permissions change just created a new Session segment.
-            active = await conn.scalar(select(executions.c.delivery_id).join(
-                segments, executions.c.segment_id == segments.c.id,
+            current_rows = phases.current_executions
+            active = await conn.scalar(select(current_rows.c.delivery_id).join(
+                segments, current_rows.c.segment_id == segments.c.id,
             ).where(segments.c.thread_id == prepared["thread_id"],
-                    executions.c.status == "active"))
+                    current_rows.c.status == "active",
+                    *([current_rows.c.delivery_id != claim.delivery.id] if continuation else [])))
             if active is not None:
                 raise ServiceError("capacity", 429)
             if (grant.project_id is not None
                     and getattr(self.application, "collaboration_resources", None) is None):
                 # Without the resource host, retain conservative project-wide
                 # serialization. An assembled host arbitrates actual effects.
-                other = await conn.scalar(select(executions.c.delivery_id).join(
-                    segments, executions.c.segment_id == segments.c.id,
-                ).where(executions.c.status == "active",
-                        segments.c.grant["project_id"].as_string() == grant.project_id))
+                other = await conn.scalar(select(current_rows.c.delivery_id).join(
+                    segments, current_rows.c.segment_id == segments.c.id,
+                ).where(current_rows.c.status == "active",
+                        segments.c.grant["project_id"].as_string() == grant.project_id,
+                        *([current_rows.c.delivery_id != claim.delivery.id]
+                          if continuation else [])))
                 if other is not None:
                     raise ServiceError("capacity", 429)
             revision = await conn.scalar(select(sessions.c.revision).where(
@@ -351,7 +446,8 @@ class BindingMixin(AuthorityMixin):
                 raise ServiceError("facts_corrupt")
             turn = await session_sql.submit_in_transaction(
                 self.store, conn, session.id,
-                TurnRequest(request_key="collab-delivery-" + claim.delivery.id,
+                TurnRequest(request_key=("collab-continuation-" if continuation
+                                         else "collab-delivery-") + claim.delivery.id,
                             text=projection.text, expected_revision=revision),
                 self.application.settings, actor=actor,
                 extension_service=self.application.extensions,
@@ -365,13 +461,53 @@ class BindingMixin(AuthorityMixin):
                 session_id=session.id,
                 workspace=workspace.model_dump(mode="json") if workspace is not None else None,
             ))
-            await conn.execute(insert(executions).values(
-                delivery_id=claim.delivery.id, segment_id=segment_id, turn_id=turn.id,
-                claim=claim.model_dump(mode="json"), cutoff_seq=projection.cutoff_seq,
-                projection_hash=projection.digest, status="active", cancel_applied=0,
-                created_at=time.time(),
-            ))
-            bound = await self.deliveries.bind_launch_in_transaction(conn, claim, launch)
+            if continuation:
+                if old is None:
+                    raise ServiceError("facts_corrupt")
+                from krim_agent.storage.collaboration_execution_models import (
+                    execution_continuations,
+                )
+
+                changed = await conn.execute(update(execution_continuations).where(
+                    execution_continuations.c.delivery_id == claim.delivery.id,
+                    execution_continuations.c.state == "boundary_closed",
+                    execution_continuations.c.next_turn_id.is_(None),
+                    execution_continuations.c.next_segment_id == segment_id,
+                ).values(
+                    state="continued", revision=execution_continuations.c.revision + 1,
+                    next_session_id=session.id, next_turn_id=turn.id,
+                    next_launch=launch.model_dump(mode="json"),
+                    next_projection_hash=projection.digest, updated_at=time.time(),
+                ))
+                if changed.rowcount != 1:
+                    raise ServiceError("revision_conflict")
+                await conn.execute(update(threads).where(
+                    threads.c.id == prepared["thread_id"],
+                ).values(current_segment_id=segment_id, generation=prepared["generation"]))
+                await self.collaboration.repository.event_in_transaction(
+                    conn, claim.delivery.conversation_id, "delivery.continued",
+                    {"delivery_id": claim.delivery.id, "planner_turn_id": old["turn_id"],
+                     "turn_id": turn.id, "segment_id": segment_id},
+                )
+                bound = launch
+            else:
+                await conn.execute(insert(executions).values(
+                    delivery_id=claim.delivery.id, segment_id=segment_id, turn_id=turn.id,
+                    claim=claim.model_dump(mode="json"), cutoff_seq=projection.cutoff_seq,
+                    projection_hash=projection.digest, status="active", cancel_applied=0,
+                    created_at=time.time(),
+                ))
+                if prepared["planning"]:
+                    record_planner = getattr(self, "record_work_mode_planner_in_transaction", None)
+                    if record_planner is None:
+                        raise ServiceError("workspace_contract_required")
+                    await record_planner(
+                        conn, claim, launch,
+                        expected_selection_revision=selection.revision if selection else 0,
+                        environment_revision=environment.environment_revision,
+                        source_projection_hash=projection.digest,
+                    )
+                bound = await self.deliveries.bind_launch_in_transaction(conn, claim, launch)
             await conn.execute(update(threads).where(
                 threads.c.id == prepared["thread_id"],
             ).values(preparing_delivery_id=None, preparing_epoch=None, preparing_until=None))
@@ -379,9 +515,9 @@ class BindingMixin(AuthorityMixin):
 
         async def confirm() -> TurnLaunch | None:
             async def read(conn: AsyncConnection) -> TurnLaunch | None:
-                row = (await conn.execute(select(executions).where(
-                    executions.c.delivery_id == claim.delivery.id,
-                ))).mappings().first()
+                row = await phases.current(conn, claim.delivery.id)
+                if continuation and (row is None or row["phase"] != 1):
+                    return None
                 return await self._launch_in_transaction(conn, row) if row is not None else None
             return await self.store.work_read(read)
 

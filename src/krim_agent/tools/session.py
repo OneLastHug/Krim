@@ -76,6 +76,12 @@ SESSION_CAPABILITIES: dict[str, str] = {
     "collab_stop": "session_state",
     "collab_workspace_status": "session_read",
     "collab_workspace_recover": "session_state",
+    "collab_propose_work_mode": "session_state",
+    "collab_work_mode_status": "session_read",
+    "collab_workspace_collect": "session_state",
+    "collab_workspace_integrate": "session_state",
+    "collab_workspace_discard": "session_state",
+    "collab_workspace_action": "session_read",
 }
 SESSION_RISKS = {
     "session_read": "read",

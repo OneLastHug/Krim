@@ -5,7 +5,7 @@
 Run/域结果，不把控制平面JSON当用户turn，不创建隐藏会话。
 """
 
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from fastapi import APIRouter, FastAPI, Query, Request
 from pydantic import Field
@@ -23,6 +23,18 @@ from krim_agent.storage.subagent_models import (
     subagent_tasks,
     subagent_trees,
 )
+from krim_agent.subagents.scoped import ScopedSubagents
+from krim_agent.subagents.scoped_control import (
+    ChildAnswer,
+    ChildApproval,
+    ChildCancel,
+    ChildHandle,
+    ChildMessage,
+    answer_child,
+    cancel_child,
+    exact_write,
+    interactions,
+)
 
 from .sessions import application, principal
 
@@ -36,7 +48,7 @@ def _domain(request: Request) -> Any:
     return domain
 
 
-def _store(request: Request):
+def _store(request: Request) -> Any:
     return application(request).store
 
 
@@ -45,23 +57,29 @@ async def _authorize_read(request: Request, workspace_id: str, session_id: str) 
     if sessions is None:
         raise ServiceError("schema_upgrade_required")
     await sessions.get(principal(request), workspace_id, session_id)
+    await ScopedSubagents(
+        application(request), principal(request), workspace_id, session_id
+    ).scope()
 
 
 async def _agent_session(store: Any, agent_id: str) -> str | None:
     """归属核对：agent必须属于指定session的树，否则一律not_found。"""
 
     async def read(conn: Any) -> str | None:
-        return await conn.scalar(
-            select(subagent_trees.c.session_id)
-            .select_from(
-                subagent_members.join(
-                    subagent_trees, subagent_members.c.tree_id == subagent_trees.c.id
+        return cast(
+            str | None,
+            await conn.scalar(
+                select(subagent_trees.c.session_id)
+                .select_from(
+                    subagent_members.join(
+                        subagent_trees, subagent_members.c.tree_id == subagent_trees.c.id
+                    )
                 )
-            )
-            .where(subagent_members.c.id == agent_id)
+                .where(subagent_members.c.id == agent_id)
+            ),
         )
 
-    return await store.work_read(read)
+    return cast(str | None, await store.work_read(read))
 
 
 async def _require_agent_session(store: Any, agent_id: str, session_id: str) -> None:
@@ -78,27 +96,38 @@ async def _list_members(
     tree = subagent_trees.alias("tree")
     after = after_path if after_path is not None else ""
 
-    async def read(conn: Any) -> list[dict[str, Any]]:
+    async def read(conn: Any) -> tuple[list[dict[str, Any]], bool]:
         rows = (
-            await conn.execute(
-                select(
-                    member.c.id.label("agent_id"), member.c.tree_id,
-                    member.c.path, member.c.role, member.c.status, member.c.depth,
-                    member.c.profile, member.c.provider, member.c.workdir,
-                    member.c.revision, member.c.current_task_id,
-                    parent.c.path.label("parent_path"),
-                    tree.c.status.label("tree_status"),
-                )
-                .select_from(
-                    member.join(tree, member.c.tree_id == tree.c.id).join(
-                        parent, member.c.parent_id == parent.c.id, isouter=True
+            (
+                await conn.execute(
+                    select(
+                        member.c.id.label("agent_id"),
+                        member.c.tree_id,
+                        member.c.path,
+                        member.c.role,
+                        member.c.status,
+                        member.c.depth,
+                        member.c.profile,
+                        member.c.provider,
+                        member.c.workdir,
+                        member.c.revision,
+                        member.c.current_task_id,
+                        parent.c.path.label("parent_path"),
+                        tree.c.status.label("tree_status"),
                     )
+                    .select_from(
+                        member.join(tree, member.c.tree_id == tree.c.id).join(
+                            parent, member.c.parent_id == parent.c.id, isouter=True
+                        )
+                    )
+                    .where(tree.c.session_id == session_id, member.c.path > after)
+                    .order_by(member.c.path)
+                    .limit(limit + 1)
                 )
-                .where(tree.c.session_id == session_id, member.c.path > after)
-                .order_by(member.c.path)
-                .limit(limit + 1)
             )
-        ).mappings().all()
+            .mappings()
+            .all()
+        )
         out = [await _member_entry(conn, row) for row in rows]
         has_more = len(out) > limit
         return out[:limit], has_more
@@ -121,7 +150,7 @@ async def _agent_run_ids(store: Any, agent_id: str) -> list[str]:
             ).scalars()
         )
 
-    return await store.work_read(read)
+    return cast(list[str], await store.work_read(read))
 
 
 class AgentControlBody(StrictModel):
@@ -143,23 +172,31 @@ async def _member_entry(conn: Any, row: Any) -> dict[str, Any]:
         raise ServiceError("not_found", 404)
     entry = dict(row)
     if "parent_path" not in entry:
-        entry["parent_path"] = await conn.scalar(
-            select(subagent_members.c.path).where(
-                subagent_members.c.id == entry.get("parent_id")
+        entry["parent_path"] = (
+            await conn.scalar(
+                select(subagent_members.c.path).where(
+                    subagent_members.c.id == entry.get("parent_id")
+                )
             )
-        ) if entry.get("parent_id") is not None else None
+            if entry.get("parent_id") is not None
+            else None
+        )
     entry.pop("parent_id", None)
     # route_key只来自持久run的target['key']；无run不猜测，保持None
     # （正式binding键为subagent:<family>:<profile>，由宿主装配决定）。
     entry["route_key"] = None
     activation = (
-        await conn.execute(
-            select(subagent_activations)
-            .where(subagent_activations.c.agent_id == entry["agent_id"])
-            .order_by(subagent_activations.c.instance.desc())
-            .limit(1)
+        (
+            await conn.execute(
+                select(subagent_activations)
+                .where(subagent_activations.c.agent_id == entry["agent_id"])
+                .order_by(subagent_activations.c.instance.desc())
+                .limit(1)
+            )
         )
-    ).mappings().first()
+        .mappings()
+        .first()
+    )
     entry["activation"] = (
         {
             "activation_id": activation["id"],
@@ -173,14 +210,20 @@ async def _member_entry(conn: Any, row: Any) -> dict[str, Any]:
     entry["title"] = None
     if entry["current_task_id"]:
         task = (
-            await conn.execute(
-                select(subagent_tasks).where(subagent_tasks.c.id == entry["current_task_id"])
+            (
+                await conn.execute(
+                    select(subagent_tasks).where(subagent_tasks.c.id == entry["current_task_id"])
+                )
             )
-        ).mappings().first()
+            .mappings()
+            .first()
+        )
         if task is not None:
             entry["task"] = {
-                "task_id": task["id"], "status": task["status"],
-                "run_id": task["run_id"], "ordinal": task["ordinal"],
+                "task_id": task["id"],
+                "status": task["status"],
+                "run_id": task["run_id"],
+                "ordinal": task["ordinal"],
                 "input": task["input"] if isinstance(task["input"], dict) else None,
             }
             if task["run_id"] is not None:
@@ -198,7 +241,7 @@ async def _member_entry(conn: Any, row: Any) -> dict[str, Any]:
                 )
             ).scalar_one_or_none()
             entry["title"] = (
-                first.get("text")[:160]
+                cast(str, first.get("text"))[:160]
                 if isinstance(first, dict) and isinstance(first.get("text"), str)
                 else None
             )
@@ -219,6 +262,7 @@ def mount_subagents(app: FastAPI) -> None:
     ) -> Any:
         await _authorize_read(request, workspace_id, session_id)
         rows, has_more = await _list_members(_store(request), session_id, after_path, limit)
+        await _authorize_read(request, workspace_id, session_id)
         return {
             "subagents": rows,
             "next_after_path": rows[-1]["path"] if has_more and rows else None,
@@ -237,24 +281,34 @@ def mount_subagents(app: FastAPI) -> None:
 
         async def read(conn: Any) -> dict[str, Any]:
             row = (
-                await conn.execute(
-                    select(
-                        subagent_members.c.id.label("agent_id"), subagent_members.c.tree_id,
-                        subagent_members.c.path, subagent_members.c.role,
-                        subagent_members.c.status, subagent_members.c.depth,
-                        subagent_members.c.profile, subagent_members.c.provider,
-                        subagent_members.c.workdir, subagent_members.c.revision,
-                        subagent_members.c.current_task_id, subagent_members.c.parent_id,
-                        subagent_trees.c.status.label("tree_status"),
-                    )
-                    .select_from(
-                        subagent_members.join(
-                            subagent_trees, subagent_members.c.tree_id == subagent_trees.c.id
+                (
+                    await conn.execute(
+                        select(
+                            subagent_members.c.id.label("agent_id"),
+                            subagent_members.c.tree_id,
+                            subagent_members.c.path,
+                            subagent_members.c.role,
+                            subagent_members.c.status,
+                            subagent_members.c.depth,
+                            subagent_members.c.profile,
+                            subagent_members.c.provider,
+                            subagent_members.c.workdir,
+                            subagent_members.c.revision,
+                            subagent_members.c.current_task_id,
+                            subagent_members.c.parent_id,
+                            subagent_trees.c.status.label("tree_status"),
                         )
+                        .select_from(
+                            subagent_members.join(
+                                subagent_trees, subagent_members.c.tree_id == subagent_trees.c.id
+                            )
+                        )
+                        .where(subagent_members.c.id == agent_id)
                     )
-                    .where(subagent_members.c.id == agent_id)
                 )
-            ).mappings().first()
+                .mappings()
+                .first()
+            )
             entry = await _member_entry(conn, row)
             run_ids = list(
                 (
@@ -270,15 +324,21 @@ def mount_subagents(app: FastAPI) -> None:
                 for item in (
                     await conn.execute(
                         select(
-                            subagent_messages.c.seq, subagent_messages.c.id,
-                            subagent_messages.c.kind, subagent_messages.c.wake,
-                            subagent_messages.c.body, subagent_messages.c.sender_id,
-                            subagent_messages.c.task_id, subagent_messages.c.accepted_at,
+                            subagent_messages.c.seq,
+                            subagent_messages.c.id,
+                            subagent_messages.c.kind,
+                            subagent_messages.c.wake,
+                            subagent_messages.c.body,
+                            subagent_messages.c.sender_id,
+                            subagent_messages.c.task_id,
+                            subagent_messages.c.accepted_at,
                         )
                         .where(subagent_messages.c.target_id == agent_id)
                         .order_by(subagent_messages.c.seq.desc())
                     )
-                ).mappings().all()
+                )
+                .mappings()
+                .all()
             ][::-1]
             results = [
                 dict(item)
@@ -290,8 +350,10 @@ def mount_subagents(app: FastAPI) -> None:
                             subagent_notifications.c.status.label("notification_status"),
                             subagent_notifications.c.result_id,
                             subagent_notifications.c.task_id,
-                            subagent_results.c.stop_reason, subagent_results.c.code,
-                            subagent_results.c.output, subagent_results.c.diagnostics,
+                            subagent_results.c.stop_reason,
+                            subagent_results.c.code,
+                            subagent_results.c.output,
+                            subagent_results.c.diagnostics,
                             subagent_results.c.settled_at,
                         )
                         .select_from(
@@ -303,7 +365,9 @@ def mount_subagents(app: FastAPI) -> None:
                         .where(subagent_notifications.c.producer_id == agent_id)
                         .order_by(subagent_notifications.c.seq.desc())
                     )
-                ).mappings().all()
+                )
+                .mappings()
+                .all()
             ][::-1]
             for result in results:
                 result["producer_path"] = entry["path"]
@@ -323,11 +387,13 @@ def mount_subagents(app: FastAPI) -> None:
         # 没有任何run时events/approvals为空，run为null，不伪装主会话run。
         service = application(request).service
         latest_run_id = (
-            (entry.get("task") or {}).get("run_id")
-            if entry.get("task") is not None
-            else None
+            (entry.get("task") or {}).get("run_id") if entry.get("task") is not None else None
         ) or (run_ids[-1] if run_ids else None)
+        reader = ScopedSubagents(
+            application(request), principal(request), workspace_id, session_id, agent_id
+        )
         if latest_run_id is not None:
+            await reader.scope(latest_run_id)
             view = await service.get(latest_run_id)
             run_view = view.model_dump(mode="json")
             # 全量返回执行记录：快照本就载入全部事件，前端完整渲染历史。
@@ -335,6 +401,7 @@ def mount_subagents(app: FastAPI) -> None:
             events = list(snapshot.events)
             pending = await service.approvals(latest_run_id)
             approvals = [dict(record) | {"run_id": latest_run_id} for record in pending]
+        await reader.scope(latest_run_id)
         return {
             "agent": entry,
             "messages": data["messages"],
@@ -359,27 +426,38 @@ def mount_subagents(app: FastAPI) -> None:
         store = _store(request)
         await _require_agent_session(store, agent_id, session_id)
 
-        async def read(conn: Any) -> list[dict[str, Any]]:
+        async def read(conn: Any) -> tuple[list[dict[str, Any]], bool]:
             rows = (
-                await conn.execute(
-                    select(
-                        subagent_messages.c.seq, subagent_messages.c.id,
-                        subagent_messages.c.kind, subagent_messages.c.wake,
-                        subagent_messages.c.body, subagent_messages.c.sender_id,
-                        subagent_messages.c.task_id, subagent_messages.c.accepted_at,
+                (
+                    await conn.execute(
+                        select(
+                            subagent_messages.c.seq,
+                            subagent_messages.c.id,
+                            subagent_messages.c.kind,
+                            subagent_messages.c.wake,
+                            subagent_messages.c.body,
+                            subagent_messages.c.sender_id,
+                            subagent_messages.c.task_id,
+                            subagent_messages.c.accepted_at,
+                        )
+                        .where(
+                            subagent_messages.c.target_id == agent_id,
+                            subagent_messages.c.seq > after_seq,
+                        )
+                        .order_by(subagent_messages.c.seq)
+                        .limit(limit + 1)
                     )
-                    .where(
-                        subagent_messages.c.target_id == agent_id,
-                        subagent_messages.c.seq > after_seq,
-                    )
-                    .order_by(subagent_messages.c.seq)
-                    .limit(limit + 1)
                 )
-            ).mappings().all()
+                .mappings()
+                .all()
+            )
             has_more = len(rows) > limit
             return [dict(row) for row in rows[:limit]], has_more
 
         messages, has_more = await store.work_read(read)
+        await ScopedSubagents(
+            application(request), principal(request), workspace_id, session_id, agent_id
+        ).scope()
         return {
             "messages": messages,
             "next_after_seq": messages[-1]["seq"] if has_more and messages else None,
@@ -423,47 +501,56 @@ def mount_subagents(app: FastAPI) -> None:
         store = _store(request)
         await _require_agent_session(store, agent_id, session_id)
 
-        async def read(conn: Any) -> list[dict[str, Any]]:
+        async def read(conn: Any) -> tuple[list[dict[str, Any]], bool]:
             producer = subagent_members.alias("producer")
             rows = (
-                await conn.execute(
-                    select(
-                        subagent_notifications.c.seq,
-                        subagent_notifications.c.id.label("notification_id"),
-                        subagent_notifications.c.status.label("notification_status"),
-                        subagent_notifications.c.result_id,
-                        subagent_notifications.c.task_id,
-                        producer.c.path.label("producer_path"),
-                        subagent_results.c.stop_reason, subagent_results.c.code,
-                        subagent_results.c.output, subagent_results.c.diagnostics,
-                        subagent_results.c.settled_at,
-                    )
-                    .select_from(
-                        subagent_notifications.join(
-                            subagent_results,
-                            subagent_notifications.c.result_id == subagent_results.c.id,
-                        ).join(
-                            producer,
-                            subagent_notifications.c.producer_id == producer.c.id,
+                (
+                    await conn.execute(
+                        select(
+                            subagent_notifications.c.seq,
+                            subagent_notifications.c.id.label("notification_id"),
+                            subagent_notifications.c.status.label("notification_status"),
+                            subagent_notifications.c.result_id,
+                            subagent_notifications.c.task_id,
+                            producer.c.path.label("producer_path"),
+                            subagent_results.c.stop_reason,
+                            subagent_results.c.code,
+                            subagent_results.c.output,
+                            subagent_results.c.diagnostics,
+                            subagent_results.c.settled_at,
                         )
-                    )
-                    .where(
-                        subagent_notifications.c.tree_id.in_(
-                            select(subagent_trees.c.id).where(
-                                subagent_trees.c.session_id == session_id
+                        .select_from(
+                            subagent_notifications.join(
+                                subagent_results,
+                                subagent_notifications.c.result_id == subagent_results.c.id,
+                            ).join(
+                                producer,
+                                subagent_notifications.c.producer_id == producer.c.id,
                             )
-                        ),
-                        subagent_notifications.c.producer_id == agent_id,
-                        subagent_notifications.c.seq > after_seq,
+                        )
+                        .where(
+                            subagent_notifications.c.tree_id.in_(
+                                select(subagent_trees.c.id).where(
+                                    subagent_trees.c.session_id == session_id
+                                )
+                            ),
+                            subagent_notifications.c.producer_id == agent_id,
+                            subagent_notifications.c.seq > after_seq,
+                        )
+                        .order_by(subagent_notifications.c.seq)
+                        .limit(limit + 1)
                     )
-                    .order_by(subagent_notifications.c.seq)
-                    .limit(limit + 1)
                 )
-            ).mappings().all()
+                .mappings()
+                .all()
+            )
             has_more = len(rows) > limit
             return [dict(row) for row in rows[:limit]], has_more
 
         results, has_more = await store.work_read(read)
+        await ScopedSubagents(
+            application(request), principal(request), workspace_id, session_id, agent_id
+        ).scope()
         return {
             "results": results,
             "next_after_seq": results[-1]["seq"] if has_more and results else None,
@@ -508,6 +595,252 @@ def mount_subagents(app: FastAPI) -> None:
         return await domain.approval_reply(
             user, workspace_id, session_id, agent_id, request_id, body
         )
+
+    # Revision-2 scoped routes are additive: old Code clients retain their wire shape.
+    def scoped(
+        request: Request,
+        workspace_id: str,
+        session_id: str,
+        agent_id: str | None = None,
+        root_turn_id: str | None = None,
+    ) -> ScopedSubagents:
+        return ScopedSubagents(
+            application(request),
+            principal(request),
+            workspace_id,
+            session_id,
+            agent_id,
+            root_turn_id,
+        )
+
+    @router.get(base + "/scope/members")
+    async def scoped_members(
+        workspace_id: str,
+        session_id: str,
+        request: Request,
+        root_turn_id: str | None = Query(default=None, max_length=36),
+        cursor: str | None = Query(default=None, max_length=2048),
+        limit: int = Query(default=20, ge=1, le=50),
+    ) -> Any:
+        return await scoped(
+            request, workspace_id, session_id, root_turn_id=root_turn_id
+        ).members_page(cursor=cursor, limit=limit)
+
+    @router.get(base + "/{agent_id}/scope")
+    async def child_scope(
+        workspace_id: str,
+        session_id: str,
+        agent_id: str,
+        request: Request,
+        root_turn_id: str | None = Query(default=None, max_length=36),
+        run_id: str | None = Query(default=None, max_length=36),
+    ) -> Any:
+        return await scoped(request, workspace_id, session_id, agent_id, root_turn_id).scope(run_id)
+
+    @router.get(base + "/{agent_id}/history/{kind}")
+    async def child_history(
+        workspace_id: str,
+        session_id: str,
+        agent_id: str,
+        kind: Literal["tasks", "activations", "runs"],
+        request: Request,
+        cursor: str | None = Query(default=None, max_length=2048),
+        limit: int = Query(default=20, ge=1, le=50),
+        root_turn_id: str | None = Query(default=None, max_length=36),
+    ) -> Any:
+        return await scoped(request, workspace_id, session_id, agent_id, root_turn_id).history(
+            kind,
+            cursor=cursor,
+            limit=limit,
+        )
+
+    @router.get(base + "/{agent_id}/runs/{run_id}/events")
+    async def child_events(
+        workspace_id: str,
+        session_id: str,
+        agent_id: str,
+        run_id: str,
+        request: Request,
+        cursor: str | None = Query(default=None, max_length=2048),
+        from_seq: int = Query(default=0, ge=0),
+        limit: int = Query(default=64, ge=1, le=64),
+        root_turn_id: str | None = Query(default=None, max_length=36),
+    ) -> Any:
+        return await scoped(request, workspace_id, session_id, agent_id, root_turn_id).events(
+            run_id,
+            cursor=cursor,
+            from_seq=from_seq,
+            limit=limit,
+        )
+
+    @router.get(base + "/{agent_id}/runs/{run_id}")
+    async def child_run(
+        workspace_id: str,
+        session_id: str,
+        agent_id: str,
+        run_id: str,
+        request: Request,
+        root_turn_id: str | None = Query(default=None, max_length=36),
+    ) -> Any:
+        result = await scoped(request, workspace_id, session_id, agent_id, root_turn_id).run_value(
+            run_id,
+            lambda: application(request).service.get(run_id),
+        )
+        return {"scope": result["scope"], "run": result["value"].model_dump(mode="json")}
+
+    @router.get(base + "/{agent_id}/runs/{run_id}/trace")
+    async def child_trace(
+        workspace_id: str,
+        session_id: str,
+        agent_id: str,
+        run_id: str,
+        request: Request,
+        root_turn_id: str | None = Query(default=None, max_length=36),
+    ) -> Any:
+        result = await scoped(request, workspace_id, session_id, agent_id, root_turn_id).run_value(
+            run_id,
+            lambda: application(request).service.trace(run_id),
+        )
+        return {"scope": result["scope"], "trace": result["value"].model_dump(mode="json")}
+
+    @router.get(base + "/{agent_id}/runs/{run_id}/approvals")
+    async def child_approvals(
+        workspace_id: str,
+        session_id: str,
+        agent_id: str,
+        run_id: str,
+        request: Request,
+        root_turn_id: str | None = Query(default=None, max_length=36),
+    ) -> Any:
+        result = await scoped(request, workspace_id, session_id, agent_id, root_turn_id).run_value(
+            run_id,
+            lambda: application(request).service.approvals(run_id),
+        )
+        return {"scope": result["scope"], "approvals": result["value"]}
+
+    @router.get(base + "/{agent_id}/runs/{run_id}/interactions")
+    async def child_interactions(
+        workspace_id: str, session_id: str, agent_id: str, run_id: str, request: Request,
+        root_turn_id: str | None = Query(default=None, max_length=36),
+    ) -> Any:
+        return await interactions(scoped(request, workspace_id, session_id, agent_id,
+                                         root_turn_id), run_id)
+
+    @router.post(base + "/{agent_id}/runs/{run_id}/interactions/{request_id}/answer")
+    async def child_answer(
+        workspace_id: str,
+        session_id: str,
+        agent_id: str,
+        run_id: str,
+        request_id: str,
+        body: ChildAnswer,
+        request: Request,
+        root_turn_id: str | None = Query(default=None, max_length=36),
+    ) -> Any:
+        return await answer_child(
+            scoped(request, workspace_id, session_id, agent_id, root_turn_id),
+            run_id, request_id, body,
+        )
+
+    @router.post(base + "/{agent_id}/runs/{run_id}/interactions/{request_id}/cancel")
+    async def child_cancel(
+        workspace_id: str, session_id: str, agent_id: str, run_id: str,
+        request_id: str, body: ChildCancel, request: Request,
+        root_turn_id: str | None = Query(default=None, max_length=36),
+    ) -> Any:
+        return await cancel_child(
+            scoped(request, workspace_id, session_id, agent_id, root_turn_id),
+            run_id, request_id, body,
+        )
+
+    @router.post(base + "/{agent_id}/scoped/messages", status_code=202)
+    async def child_message(
+        workspace_id: str, session_id: str, agent_id: str, body: ChildMessage, request: Request,
+        root_turn_id: str | None = Query(default=None, max_length=36),
+        run_id: str | None = Query(default=None, max_length=36),
+    ) -> Any:
+        reader = scoped(request, workspace_id, session_id, agent_id, root_turn_id)
+        domain = _domain(request)
+
+        async def execute(guard: Any) -> Any:
+            method = getattr(domain, "host_send_message_scoped", None)
+            if method is None:
+                raise ServiceError("workspace_contract_required", 409)
+            return await method(
+                principal(request),
+                workspace_id,
+                session_id,
+                agent_id,
+                text=body.text,
+                wake=body.wake,
+                task_id=body.task_id,
+                activation_id=body.activation_id,
+                request_key=body.request_key,
+                guard=guard,
+            )
+
+        return await exact_write(reader, body, execute, run_id=run_id)
+
+    @router.post(base + "/{agent_id}/scoped/{action}")
+    async def child_control(
+        workspace_id: str,
+        session_id: str,
+        agent_id: str,
+        action: Literal["interrupt", "close"],
+        body: ChildHandle,
+        request: Request,
+        root_turn_id: str | None = Query(default=None, max_length=36),
+        run_id: str | None = Query(default=None, max_length=36),
+    ) -> Any:
+        reader = scoped(request, workspace_id, session_id, agent_id, root_turn_id)
+        domain = _domain(request)
+
+        async def execute(guard: Any) -> Any:
+            method = getattr(domain, "control_scoped", None)
+            if method is None:
+                raise ServiceError("workspace_contract_required", 409)
+            return await method(
+                principal(request),
+                workspace_id,
+                session_id,
+                agent_id,
+                action=action,
+                activation_id=body.activation_id,
+                task_id=body.task_id,
+                guard=guard,
+            )
+
+        return await exact_write(reader, body, execute, run_id=run_id)
+
+    @router.post(base + "/{agent_id}/runs/{run_id}/approvals/{request_id}")
+    async def child_approval_reply(
+        workspace_id: str,
+        session_id: str,
+        agent_id: str,
+        run_id: str,
+        request_id: str,
+        body: ChildApproval,
+        request: Request,
+        root_turn_id: str | None = Query(default=None, max_length=36),
+    ) -> Any:
+        reader = scoped(request, workspace_id, session_id, agent_id, root_turn_id)
+
+        async def execute(guard: Any) -> Any:
+            method = getattr(_domain(request), "approval_reply_scoped", None)
+            if method is None:
+                raise ServiceError("workspace_contract_required", 409)
+            return await method(
+                principal(request),
+                workspace_id,
+                session_id,
+                agent_id,
+                run_id,
+                request_id,
+                body.reply,
+                guard=guard,
+            )
+
+        return await exact_write(reader, body, execute, run_id=run_id, approve=True)
 
     app.include_router(router)
 
