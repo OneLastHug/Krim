@@ -195,6 +195,21 @@ class AuthorityMixin(WorkspaceMixin):
             raise ServiceError("permission_denied", 403)
         return segment, AgentVersion.model_validate(segment["agent"]), claim
 
+    async def _run_authority(
+        self, conn: AsyncConnection, run_id: str, execution: Any,
+    ) -> tuple[Any, AgentVersion, DeliveryClaim]:
+        """Authorize a live execution, or one exact explicit host child task.
+
+        Public peer grants/publications deliberately keep using _authority.
+        The historical validator is never changed by this execution-only seam.
+        """
+        from .host_followup import resolve_host_followup
+
+        proof = await resolve_host_followup(self, conn, run_id)
+        if proof is not None:
+            return proof.segment, proof.agent, proof.claim
+        return await self._authority(conn, execution)
+
     async def _scope_authority(
         self, conn: AsyncConnection, scope: SessionToolScope,
     ) -> tuple[AgentVersion, DeliveryClaim] | None:
@@ -207,7 +222,7 @@ class AuthorityMixin(WorkspaceMixin):
             if peer_session is not None:
                 raise ServiceError("permission_denied", 403)
             return None
-        segment, agent, claim = await self._authority(conn, execution)
+        segment, agent, claim = await self._run_authority(conn, scope.run_id, execution)
         workspace = await self._workspace_record(conn, segment, claim.delivery.grant)
         if workspace is not None:
             root_run = await conn.scalar(select(turns.c.run_id).where(
@@ -330,7 +345,7 @@ class AuthorityMixin(WorkspaceMixin):
             execution = await self._execution_for_run(conn, scope.run_id)
             if execution is None:
                 return None
-            segment, agent, claim = await self._authority(conn, execution)
+            segment, agent, claim = await self._run_authority(conn, scope.run_id, execution)
             record = await self._workspace_record(conn, segment, claim.delivery.grant)
             planner = getattr(self, "work_mode_planning_in_transaction", None)
             planning = planner is not None and await planner(conn, execution)

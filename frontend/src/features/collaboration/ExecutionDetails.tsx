@@ -4,12 +4,16 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { request } from "../../api";
 import { chatReason } from "../../lib/copy";
-import { memberTitle, subagentState, type SubagentMember } from "../../lib/subagent-contracts";
+import type { SubagentMember } from "../../lib/subagent-contracts";
 import { parseInteractionState, type InteractionAnswerBody, type InteractionCancelBody, type InteractionRequest, type InteractionState } from "../../lib/interaction-contracts";
 import { UserQuestion } from "../../components/UserQuestion";
 import { Button } from "../../components/ui/button";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "../../components/ui/dialog";
-import { SubagentStatus } from "../../components/SubagentPanel";
+import { ScopedSubagentDialog } from "../../components/ScopedSubagentDialog";
+import { listScopedSubagents } from "../../lib/subagent-scoped-client";
+import type { ScopedMemberSummary } from "../../lib/subagent-scoped-contracts";
+import { usePeerWorkspace } from "../../hooks/use-peer-workspace";
+import { PeerWorkspaceReview } from "./PeerWorkspaceReview";
 
 export interface ExecutionDetailsProps {
   apiKey: string;
@@ -86,10 +90,6 @@ const statusLabels: Record<string, string> = {
   queued: "排队中", held: "已暂存", running: "执行中", waiting_input: "等待输入",
   waiting_child: "等待子代理", waiting_resource: "等待资源",
   completed: "已完成", failed: "失败", cancelled: "已停止",
-};
-
-const stateLabels: Record<string, string> = {
-  running: "运行中", approval: "等待批准", completed: "已完成", error: "失败", idle: "空闲", closed: "已关闭",
 };
 
 const terminalStatuses = ["completed", "failed", "cancelled"];
@@ -299,14 +299,18 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
 
 const EMPTY_LAUNCH: MemberLaunch = { deliveryId: "", status: "", code: null, sessionId: "", turnId: "", runId: null };
 
-export default function ExecutionDetails({ apiKey, workspace, roomId, memberId, memberName, canWrite, canApprove = canWrite, refresh, onClose, onChanged, onTrace }: ExecutionDetailsProps) {
+export default function ExecutionDetails({ apiKey, workspace, roomId, memberId, memberName, canWrite, canApprove = false, refresh, onClose, onChanged, onTrace }: ExecutionDetailsProps) {
   const [error, setError] = useState<Failure | null>(null);
   const [launches, setLaunches] = useState<MemberLaunch[] | null>(null);
+  const [launchesOwner, setLaunchesOwner] = useState("");
   const [selected, setSelected] = useState(0);
+  const [phasePick, setPhasePick] = useState<{ deliveryId: string; sessionId: string; turnId: string; runId: string | null; status: string; isCurrent: boolean } | null>(null);
   const [runId, setRunId] = useState<string | null>(null);
   const [runResolved, setRunResolved] = useState(false);
   const [record, setRecord] = useState<CapabilityRecord | null>(null);
-  const [subagents, setSubagents] = useState<SubagentMember[] | null>(null);
+  const [subagents, setSubagents] = useState<ScopedMemberSummary[] | null>(null);
+  const [childPrincipal, setChildPrincipal] = useState<{ id: string; generation: number } | null>(null);
+  const [child, setChild] = useState<{ identity: string; agentId: string; title: string } | null>(null);
   const [subagentError, setSubagentError] = useState<string | null>(null);
   const [subagentsTruncated, setSubagentsTruncated] = useState(false);
   const [interactions, setInteractions] = useState<InteractionState | null>(null);
@@ -320,10 +324,30 @@ export default function ExecutionDetails({ apiKey, workspace, roomId, memberId, 
   scopeRef.current = scope;
   const generation = useRef(0);
   const active = useRef<AbortController | null>(null);
-  const current = launches !== null && selected >= 0 && selected < launches.length ? launches[selected]! : EMPTY_LAUNCH;
+  const launch = launchesOwner === scope && launches !== null && selected >= 0 && selected < launches.length ? launches[selected]! : EMPTY_LAUNCH;
+  const workspaceState = usePeerWorkspace({ apiKey, target: { workspace, conversationId: roomId, agentId: memberId, deliveryId: launch.deliveryId || undefined, identityKey: scope }, canWrite, canApprove, enabled: launchesOwner === scope && launches !== null, refresh });
+  const activePhase = workspaceState.phase?.current;
+  const pickedPhase = phasePick?.deliveryId === launch.deliveryId ? workspaceState.review?.execution.phases.find(value => value.session_id === phasePick.sessionId && value.turn_id === phasePick.turnId && value.run_id === phasePick.runId) : null;
+  const displayedPhase = pickedPhase ?? activePhase;
+  const selectedPhase = displayedPhase?.session_id && displayedPhase.turn_id ? { deliveryId: launch.deliveryId, sessionId: displayedPhase.session_id, turnId: displayedPhase.turn_id, runId: displayedPhase.run_id, status: displayedPhase.status, isCurrent: displayedPhase.is_current } : null;
+  const current = selectedPhase ? { ...launch, ...selectedPhase } : launch;
+  const detailSnapshot = useRef({ scope, launches: launchesOwner === scope ? launches : null, selected, current });
+  detailSnapshot.current = { scope, launches: launchesOwner === scope ? launches : null, selected, current };
+  const historicalPhase = !!selectedPhase && !selectedPhase.isCurrent;
+  const phaseControls = !!workspaceState.review && !workspaceState.error && !historicalPhase;
+  const phaseIdentity = JSON.stringify([current.deliveryId, current.sessionId, current.turnId, current.runId]);
+  const pollingIdentity = JSON.stringify([scope, phaseIdentity, historicalPhase]);
+  const pollingScope = useRef({ identity: pollingIdentity, epoch: 0 });
+  if (pollingScope.current.identity !== pollingIdentity) pollingScope.current = { identity: pollingIdentity, epoch: pollingScope.current.epoch + 1 };
+  const pollingEpoch = pollingScope.current.epoch;
+  const mutationBusy = useRef(false);
+  mutationBusy.current = busy || stopping;
+  const pollingActive = !!current.sessionId && !!current.turnId && !historicalPhase
+    && (["queued", "running", "awaiting", "held", "accepted", "waiting_input", "waiting_child", "waiting_resource", "awaiting_approval"].includes(current.status)
+      || ["queued", "running", "awaiting"].includes(record?.runStatus ?? "") || !!record?.pending.length || !!interactions?.pending.length);
 
   function clear() {
-    setError(null); setRunId(null); setRunResolved(false); setRecord(null); setSubagents(null);
+    setError(null); setRunId(null); setRunResolved(false); setRecord(null); setSubagents(null); setChildPrincipal(null);
     setSubagentError(null); setSubagentsTruncated(false); setInteractions(null);
     setInteractionError(null); setActionError(null); setStopError(null);
   }
@@ -336,8 +360,8 @@ export default function ExecutionDetails({ apiKey, workspace, roomId, memberId, 
     return { controller, live: () => !controller.signal.aborted && generation.current === gen && scopeRef.current === scope };
   }, [scope]);
 
-  const loadDetail = useCallback(async (launch: MemberLaunch, signal: AbortSignal, live: () => boolean) => {
-    clear();
+  const loadDetail = useCallback(async (launch: MemberLaunch, signal: AbortSignal, live: () => boolean, silent = false) => {
+    if (!silent) clear();
     let resolved = launch.runId;
     try {
       // r10 捕获：完成的 launch.run_id 仍为 null；从精确 turn 解析运行，不用其他运行猜。
@@ -365,7 +389,7 @@ export default function ExecutionDetails({ apiKey, workspace, roomId, memberId, 
         setError({ code: "invalid_record", text: "返回记录与所选执行不一致，已停止显示。" });
         return;
       }
-      setRecord(parsed);
+      setRecord(parsed); setError(null);
     } catch (requestError) {
       if (!live()) return;
       setRunId(resolved); setRunResolved(Boolean(resolved));
@@ -374,11 +398,11 @@ export default function ExecutionDetails({ apiKey, workspace, roomId, memberId, 
       return;
     }
     try {
-      const page = await request(`/v2/workspaces/${encodeURIComponent(workspace)}/sessions/${encodeURIComponent(launch.sessionId)}/subagents?limit=50`, apiKey, undefined, signal);
-      const result = parseSubagents(page);
+      const result = await listScopedSubagents(apiKey, workspace, launch.sessionId, { rootTurnId: launch.turnId, limit: 50 }, signal);
       if (!live()) return;
-      setSubagents(result.members);
-      setSubagentsTruncated(result.truncated);
+      setChildPrincipal({ id: result.scope.principal_id, generation: result.scope.generation });
+      setSubagents(result.subagents.filter(member => member.role !== "root"));
+      setSubagentsTruncated(result.next_cursor !== null);
     } catch (requestError) {
       if (!live()) return;
       setSubagents(null); setSubagentsTruncated(false);
@@ -389,6 +413,7 @@ export default function ExecutionDetails({ apiKey, workspace, roomId, memberId, 
       const state = parseInteractionState(raw);
       if (!live()) return;
       setInteractions({ ...state, pending: state.pending.filter(item => item.session_id === launch.sessionId && item.turn_id === launch.turnId && item.run_id === resolved) });
+      setInteractionError(null);
     } catch (requestError) {
       if (!live()) return;
       setInteractions(null);
@@ -396,10 +421,11 @@ export default function ExecutionDetails({ apiKey, workspace, roomId, memberId, 
     }
   }, [apiKey, workspace]);
 
-  const load = useCallback(async (pick = 0) => {
+  const load = useCallback(async (pick?: number) => {
+    const previous = detailSnapshot.current.scope === scope ? detailSnapshot.current : null;
+    const preserve = previous?.launches !== null && previous?.launches !== undefined;
     const { controller, live } = begin();
-    clear();
-    setLaunches(null); setSelected(0);
+    if (!preserve) { clear(); setLaunches(null); setLaunchesOwner(""); setSelected(0); }
     try {
       const entries: DeliveryPage["entries"] = [];
       let after = "";
@@ -416,30 +442,91 @@ export default function ExecutionDetails({ apiKey, workspace, roomId, memberId, 
         .filter(entry => entry.targetId === memberId && entry.launch !== null)
         .map(entry => ({ deliveryId: entry.id, status: entry.status, code: entry.code, ...entry.launch! }))
         .reverse();
-      setLaunches(mine);
-      if (!mine.length) return;
-      const index = Math.min(pick, mine.length - 1);
+      setLaunches(mine); setLaunchesOwner(scope);
+      if (!mine.length) { clear(); return; }
+      const previousDelivery = preserve ? previous.current.deliveryId : "";
+      const previousIndex = mine.findIndex(item => item.deliveryId === previousDelivery);
+      const index = previousIndex >= 0 ? previousIndex : Math.min(pick ?? previous?.selected ?? 0, mine.length - 1);
       setSelected(index);
-      await loadDetail(mine[index]!, controller.signal, live);
+      const sameDelivery = preserve && mine[index]!.deliveryId === previousDelivery;
+      await loadDetail(sameDelivery ? { ...mine[index]!, sessionId: previous.current.sessionId, turnId: previous.current.turnId, runId: previous.current.runId } : mine[index]!, controller.signal, live, sameDelivery);
     } catch (requestError) {
       if (!live()) return;
-      setLaunches(null);
+      setLaunches(null); setLaunchesOwner("");
       setError(failure(requestError));
     }
   }, [apiKey, workspace, roomId, memberId, begin, loadDetail]);
 
   useEffect(() => {
-    clear();
-    void load(0);
+    void load();
     return () => { active.current?.abort(); };
   }, [load, refresh]);
+
+  useEffect(() => {
+    if (!selectedPhase?.sessionId || !selectedPhase.turnId) return;
+    const { controller, live } = begin();
+    void loadDetail(current, controller.signal, live);
+    return () => controller.abort();
+  }, [phaseIdentity, loadDetail, begin]);
+
+  // Poll only the selected live phase. Successful reads replace facts in place so
+  // the existing question subtree, draft and focused control stay mounted.
+  useEffect(() => {
+    if (!pollingActive) return;
+    const controller = new AbortController();
+    const selectedSession = current.sessionId, selectedTurn = current.turnId;
+    const expectedRun = current.runId ?? runId;
+    const selectedIdentity = pollingIdentity, selectedEpoch = pollingEpoch;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const owns = () => !controller.signal.aborted && scopeRef.current === scope
+      && pollingScope.current.identity === selectedIdentity && pollingScope.current.epoch === selectedEpoch;
+    const schedule = () => { if (owns()) timer = setTimeout(() => { void poll(); }, 1500); };
+    async function poll() {
+      if (!owns()) return;
+      if (mutationBusy.current) { schedule(); return; }
+      const readGeneration = generation.current;
+      const live = () => owns() && generation.current === readGeneration && !mutationBusy.current;
+      const base = `/v2/workspaces/${encodeURIComponent(workspace)}/sessions/${encodeURIComponent(selectedSession)}`;
+      let stop = false;
+      try {
+        const turn = parseTurn(await request(`${base}/turns/${encodeURIComponent(selectedTurn)}`, apiKey, undefined, controller.signal));
+        if (!live()) return;
+        if (turn.sessionId !== selectedSession || turn.turnId !== selectedTurn
+          || expectedRun && turn.runId !== expectedRun) throw new Error("记录格式无效");
+        if (!turn.runId) return;
+        const selectedRun = turn.runId;
+        const [capabilityRaw, interactionRaw] = await Promise.all([
+          request(`${base}/execution-environment?run_id=${encodeURIComponent(selectedRun)}`, apiKey, undefined, controller.signal),
+          request(`${base}/interactions`, apiKey, undefined, controller.signal),
+        ]);
+        const capability = parseCapability(capabilityRaw), interaction = parseInteractionState(interactionRaw);
+        if (!live()) return;
+        if (capability.sessionId !== selectedSession || capability.runId !== selectedRun) throw new Error("记录格式无效");
+        const after = parseTurn(await request(`${base}/turns/${encodeURIComponent(selectedTurn)}`, apiKey, undefined, controller.signal));
+        if (!live()) return;
+        if (after.sessionId !== selectedSession || after.turnId !== selectedTurn || after.runId !== selectedRun) throw new Error("记录格式无效");
+        setRunId(selectedRun); setRunResolved(true); setRecord(capability); setError(null);
+        setInteractions({ ...interaction, pending: interaction.pending.filter(item => item.session_id === selectedSession && item.turn_id === selectedTurn && item.run_id === selectedRun) });
+        setInteractionError(null);
+        stop = terminalStatuses.includes(after.status) && !["queued", "running", "awaiting"].includes(capability.runStatus ?? "")
+          && capability.pending.length === 0 && interaction.pending.every(item => item.session_id !== selectedSession || item.turn_id !== selectedTurn || item.run_id !== selectedRun);
+      } catch (requestError) {
+        if (!live()) return;
+        setRecord(null); setInteractions(null); setError(failure(requestError, true));
+        const status = requestError instanceof Error && "status" in requestError ? requestError.status : null;
+        stop = status === 401 || status === 403 || status === 404 || requestError instanceof Error && requestError.message === "记录格式无效";
+      } finally { if (!stop) schedule(); }
+    }
+    schedule();
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [apiKey, workspace, scope, pollingIdentity, pollingEpoch, pollingActive, current.runId, runId]);
 
   function sessionBase() {
     return `/v2/workspaces/${encodeURIComponent(workspace)}/sessions/${encodeURIComponent(current.sessionId)}`;
   }
 
   async function control(call: () => Promise<unknown>, marker: string) {
-    if (busy || !canWrite) return;
+    if (busy || !phaseControls || !canWrite) return;
     setBusy(true); setActionError(null);
     try {
       await call();
@@ -453,7 +540,7 @@ export default function ExecutionDetails({ apiKey, workspace, roomId, memberId, 
   }
 
   async function stop() {
-    if (!current.deliveryId || stopping || !canWrite) return;
+    if (!current.deliveryId || stopping || !canWrite || !phaseControls) return;
     setStopping(true); setStopError(null);
     try {
       await request(`/v2/workspaces/${encodeURIComponent(workspace)}/collaboration/conversations/${encodeURIComponent(roomId)}/deliveries/${encodeURIComponent(current.deliveryId)}/cancel`, apiKey, {});
@@ -467,7 +554,7 @@ export default function ExecutionDetails({ apiKey, workspace, roomId, memberId, 
   }
 
   async function replyApproval(item: CapabilityRecord["pending"][number], allow: boolean, scopeSession: boolean) {
-    if (!canApprove || !record || !current.turnId || !item.argumentsHash || !item.toolHash) return;
+    if (!phaseControls || !canApprove || !record || !current.turnId || !item.argumentsHash || !item.toolHash) return;
     const requestKey = crypto.randomUUID();
     await control(() => request(`${sessionBase()}/turns/${encodeURIComponent(current.turnId)}/approvals/${encodeURIComponent(item.requestId)}`, apiKey, {
       request_key: requestKey, call_id: item.callId,
@@ -483,7 +570,7 @@ export default function ExecutionDetails({ apiKey, workspace, roomId, memberId, 
   }
 
   async function replyToQuestion(item: InteractionRequest, action: "answer" | "cancel", body: InteractionAnswerBody | InteractionCancelBody) {
-    if (!canWrite || item.session_id !== current.sessionId || item.turn_id !== current.turnId || item.run_id !== runId) return;
+    if (!phaseControls || !canWrite || item.session_id !== current.sessionId || item.turn_id !== current.turnId || item.run_id !== runId) return;
     await request(`${sessionBase()}/interactions/${encodeURIComponent(item.id)}/${action}`, apiKey, body);
     onChanged();
   }
@@ -491,7 +578,7 @@ export default function ExecutionDetails({ apiKey, workspace, roomId, memberId, 
   function select(index: number) {
     const launch = launches?.[index];
     if (!launch) return;
-    setSelected(index);
+    setSelected(index); setPhasePick(null);
     const { controller, live } = begin();
     void loadDetail(launch, controller.signal, live);
   }
@@ -539,7 +626,9 @@ export default function ExecutionDetails({ apiKey, workspace, roomId, memberId, 
         ? <p className="mt-3 text-muted-foreground text-sm" role="status">投递已启动，运行尚未开始；开始后此处显示配置记录。</p>
         : null}
       {launches === null && !error && <p role="status">正在读取执行记录…</p>}
-      {record && <>
+      <PeerWorkspaceReview key={`${scope}:${launch.deliveryId}`} state={workspaceState} canWrite={canWrite && !historicalPhase} canApprove={canApprove && !historicalPhase} onInspectPhase={phase => { if (phase.turn_id) setPhasePick({ deliveryId: launch.deliveryId, sessionId: phase.session_id, turnId: phase.turn_id, runId: phase.run_id, status: phase.status, isCurrent: phase.is_current }); }}/>
+      {historicalPhase && <p className="text-muted-foreground text-sm" role="status">正在查看历史阶段，只读。</p>}
+      {record && record.sessionId === current.sessionId && (!current.runId || record.runId === current.runId) && <>
         {issue && <div className="text-destructive text-sm" role="alert">{issue}</div>}
         {actionError && <div className="text-destructive text-sm" role="alert">{actionError}</div>}
         <div className="mt-3"><Facts rows={rows}/></div>
@@ -550,9 +639,9 @@ export default function ExecutionDetails({ apiKey, workspace, roomId, memberId, 
             <p>{item.name}</p>
             <pre className="overflow-x-auto rounded-md bg-muted p-2 text-xs">{JSON.stringify(item.arguments, null, 2)}</pre>
             <div className="mt-1 flex gap-2">
-              <Button variant="outline" size="sm" disabled={busy || !canWrite || !canApprove || !item.argumentsHash || !item.toolHash} onClick={() => void replyApproval(item, true, false)}>允许一次</Button>
-              <Button variant="outline" size="sm" disabled={busy || !canWrite || !canApprove || !item.argumentsHash || !item.toolHash} onClick={() => void replyApproval(item, true, true)}>允许本会话</Button>
-              <Button variant="outline" size="sm" disabled={busy || !canWrite || !canApprove || !item.argumentsHash || !item.toolHash} onClick={() => void replyApproval(item, false, false)}>拒绝</Button>
+              <Button variant="outline" size="sm" disabled={busy || !phaseControls || !canWrite || !canApprove || !item.argumentsHash || !item.toolHash} onClick={() => void replyApproval(item, true, false)}>允许一次</Button>
+              <Button variant="outline" size="sm" disabled={busy || !phaseControls || !canWrite || !canApprove || !item.argumentsHash || !item.toolHash} onClick={() => void replyApproval(item, true, true)}>允许本会话</Button>
+              <Button variant="outline" size="sm" disabled={busy || !phaseControls || !canWrite || !canApprove || !item.argumentsHash || !item.toolHash} onClick={() => void replyApproval(item, false, false)}>拒绝</Button>
             </div>
           </div>)}
         </Section>}
@@ -561,15 +650,15 @@ export default function ExecutionDetails({ apiKey, workspace, roomId, memberId, 
           {interactions === null && !interactionError && <p className="text-muted-foreground text-sm">正在读取等待回答的请求…</p>}
           {interactions && !interactionError && interactions.pending.length === 0
             ? <p className="text-muted-foreground text-sm">这次执行没有等待回答的问题。</p> : null}
-          {interactions?.pending.map(item => item.kind === "user_input" ? <UserQuestion key={item.id} request={item} disabled={busy || !canWrite}
+          {interactions?.pending.map(item => item.kind === "user_input" ? <UserQuestion key={item.id} request={item} disabled={busy || !canWrite || !phaseControls}
             onAnswer={(request, body) => replyToQuestion(request, "answer", body)}
             onCancel={(request, body) => replyToQuestion(request, "cancel", body)}/>
             : <div key={item.id} className="mb-3 rounded-md border p-2">
               <p className="text-sm font-medium">计划确认</p>
               <pre className="mt-1 overflow-x-auto rounded-md bg-muted p-2 text-xs">{item.payload.plan}</pre>
               <div className="mt-2 flex flex-wrap gap-2">
-                <Button variant="outline" size="sm" disabled={busy || !canWrite} onClick={() => void answerInteraction(item, { answers: [], confirmed: true })}>确认执行</Button>
-                <Button variant="outline" size="sm" disabled={busy || !canWrite} onClick={() => void answerInteraction(item, { answers: [], confirmed: false })}>保持计划</Button>
+                <Button variant="outline" size="sm" disabled={busy || !canWrite || !phaseControls} onClick={() => void answerInteraction(item, { answers: [], confirmed: true })}>确认执行</Button>
+                <Button variant="outline" size="sm" disabled={busy || !canWrite || !phaseControls} onClick={() => void answerInteraction(item, { answers: [], confirmed: false })}>保持计划</Button>
               </div>
             </div>)}
         </Section>
@@ -605,10 +694,10 @@ export default function ExecutionDetails({ apiKey, workspace, roomId, memberId, 
           {subagentError && <p className="text-destructive text-sm" role="alert">{subagentError}</p>}
           {subagents !== null && subagents.length > 0 && <ul className="divide-y text-sm">
             {subagents.map(member => <li key={member.agent_id} className="flex items-center gap-2 py-1.5">
-              <SubagentStatus member={member}/>
-              <span>{memberTitle(member)}</span>
+              <span>{member.profile}</span>
               <code className="text-muted-foreground">{member.path}</code>
-              <span className="text-muted-foreground ml-auto">{stateLabels[subagentState(member)] ?? subagentState(member)}</span>
+              <span className="text-muted-foreground ml-auto">{member.status === "closed" ? "已关闭" : member.scope.capabilities.write ? "当前执行" : "只读"}</span>
+              <Button variant="outline" size="sm" onClick={() => setChild({ identity: `${scope}:${current.sessionId}:${current.turnId}`, agentId: member.agent_id, title: member.profile })}>查看</Button>
             </li>)}
           </ul>}
           {subagents !== null && !subagents.length && <p className="text-muted-foreground text-sm">这次执行没有后台子代理。</p>}
@@ -618,12 +707,13 @@ export default function ExecutionDetails({ apiKey, workspace, roomId, memberId, 
       </>}
       <DialogFooter>
         {record && onTrace && <Button variant="outline" onClick={() => onTrace(current.sessionId, current.turnId)}>查看 Trace</Button>}
-        <Button variant="outline" disabled={!canWrite || stopping || !current.deliveryId
+        <Button variant="outline" disabled={!canWrite || !phaseControls || stopping || !current.deliveryId
           || terminalStatuses.includes(current.status)}
           onClick={() => void stop()}>{stopping ? "停止中…" : "停止执行"}</Button>
         <Button variant="outline" onClick={onClose}>关闭</Button>
       </DialogFooter>
       {stopError && <p className="text-destructive text-sm" role="alert">{stopError}</p>}
     </DialogContent>
+    {child?.identity === `${scope}:${current.sessionId}:${current.turnId}` && <ScopedSubagentDialog apiKey={apiKey} target={{ workspace, sessionId: current.sessionId, agentId: child.agentId, rootTurnId: current.turnId, identityKey: `${scope}:${current.sessionId}:${current.turnId}`, ...(childPrincipal ? { principal: childPrincipal } : {}) }} title={child.title} canWrite={canWrite && phaseControls} canApprove={canApprove && phaseControls} onClose={() => setChild(null)}/>}
   </Dialog>;
 }

@@ -1088,6 +1088,24 @@ class SubagentService:
         if current is not None and current.get("input_closed"):
             followup = True
         caller = Caller(member, tree, None)
+        collaboration = getattr(self.application, "collaboration", None)
+        peer_guard = None
+        if collaboration is not None and followup:
+            from krim_agent.collaboration.execution.host_followup import (
+                check_host_followup_admission,
+            )
+
+            async def check_peer(conn: Any, *, replay: bool = False) -> None:
+                current_tree = dict((await conn.execute(select(subagent_trees).where(
+                    subagent_trees.c.id == member["tree_id"],
+                ))).mappings().one())
+                current_tree["tree_id"] = current_tree["id"]
+                await check_host_followup_admission(
+                    collaboration.execution, conn, actor, current_tree, member,
+                )
+
+            peer_guard = check_peer
+            await self.store.work_read(check_peer)
         receipt = await self._deliver(
             caller,
             SendAgentMessage(
@@ -1100,6 +1118,8 @@ class SubagentService:
             ),
             parent_run_id=tree.get("root_run_id"),
             actor=actor,
+            host_guard=peer_guard,
+            host_may_reopen=True,
             host_intent=fingerprint({"text": text, "wake": wake,
                                      "new_task": new_task, "task_id": task_id}),
         )
@@ -1199,6 +1219,7 @@ class SubagentService:
         actor: Any | None = None,
         host_intent: str | None = None,
         host_guard: Callable[..., Awaitable[None]] | None = None,
+        host_may_reopen: bool = False,
         expected_activation_id: str | None = None,
     ) -> dict[str, Any]:
         """模型入口与host入口共享的派发逻辑；scope为None表示host入口。
@@ -1354,7 +1375,10 @@ class SubagentService:
                 else:
                     caller.scope.check()
                 current_tree = await self.repository.tree(caller.tree["tree_id"])
-                if host_guard is not None and current_tree["status"] != "open":
+                if host_guard is not None:
+                    await self.store.work_read(lambda conn: host_guard(conn, replay=False))
+                if (host_guard is not None and not host_may_reopen
+                        and current_tree["status"] != "open"):
                     raise SubagentError("subagent_tree_closed", accepted=False)
                 if actor is not None and current_tree["status"] != "open":
                     current_tree = await self.repository.reopen_for_host(

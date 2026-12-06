@@ -159,6 +159,8 @@ only-include = [
   "src/krim_agent/collaboration/execution/phases.py",
   "src/krim_agent/collaboration/execution/work_mode_lifecycle.py",
   "src/krim_agent/collaboration/execution/workspace_consumer.py",
+  "src/krim_agent/collaboration/execution/workspace_review.py",
+  "src/krim_agent/collaboration/execution/host_followup.py",
   "src/krim_agent/collaboration/execution/consumer_binding.py",
   "src/krim_agent/collaboration/execution/workspace_lifecycle.py",
   "src/krim_agent/collaboration/execution/workspace_ports.py",

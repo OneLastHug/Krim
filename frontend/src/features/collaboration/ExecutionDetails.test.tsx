@@ -101,6 +101,12 @@ function mockFetch() {
     const body = init?.body === undefined ? undefined : JSON.parse(String(init.body));
     calls.push({ url, method: init?.method ?? "GET", body });
     const respond = (payload: unknown, ok = true, status = 200) => ({ ok, status, json: async () => payload });
+    if (url === "/v2/me") return respond({ principal_id: "owner-1", generation: 1, legacy: false, workspaces: [{ workspace_id: "local", role: "admin", approve: true }], target_keys: [] });
+    if (url.includes("/workspace-review")) return respond({ selection: null, preparation: null,
+      delivery_id: new URL(url, "http://localhost").searchParams.get("delivery_id"), source_message_id: null,
+      execution: { current_phase: null, phases: [], source_run_id: null },
+      capabilities: { can_select: false, can_collect: false, can_integrate: false, can_discard: false, can_approve: true, blocked_reasons: {} },
+      project_access: null, user_preference: { source_message_id: null, mode: null, baseline_source: null, working_tree_allowed: false }, artifacts: [], actions: [] });
     if (url.includes("/collaboration/conversations/room-1/deliveries?")) {
       return respond([
         capturedDelivery(ALPHA.deliveryId, "alpha", "completed", ALPHA.sessionId, ALPHA.turnId),
@@ -118,6 +124,19 @@ function mockFetch() {
       const runId = url.match(/[?&]run_id=([^&]+)/)?.[1];
       const payload = runId ? capabilities.get(decodeURIComponent(runId)) : undefined;
       return payload === undefined ? respond({ error: { code: "not_found" } }, false, 404) : respond(payload);
+    }
+    if (url.includes("/subagents/scope/members")) {
+      const parsed = new URL(url, "http://localhost");
+      const session = parsed.pathname.split("/sessions/")[1]!.split("/")[0]!;
+      const turn = parsed.searchParams.get("root_turn_id");
+      const scope = { principal_id: "owner-1", generation: 1, workspace_id: "local", session_id: session,
+        peer_session_id: session, peer: {}, range: "root_turn", root_turn_id: turn,
+        tree_id: null, agent_id: null, task_id: null, activation_id: null, run_id: null,
+        binding_revision: 1, project_id: null, project_access_revision: null,
+        capabilities: { read: true, write: false, approve: false }, fence: "a".repeat(64) };
+      return respond({ subagents: [{ agent_id: "sa-child", tree_id: "tree-1", root_turn_id: turn,
+        path: "0/1", role: "agent", status: "active", profile: "样本子代理", depth: 1,
+        scope: { ...scope, tree_id: "tree-1", agent_id: "sa-child" } }], next_cursor: null, scope });
     }
     if (url.includes("/subagents")) return respond({ subagents: [subagent], next_after_path: null });
     if (url.includes("/interactions")) {
@@ -137,7 +156,7 @@ async function settle() {
 async function render(props?: Partial<ExecutionDetailsProps>) {
   await act(async () => root.render(<ExecutionDetails
     apiKey="key-1" workspace="local" roomId="room-1" memberId="alpha" memberName="样本成员"
-    canWrite={true} refresh={0} onClose={closed} onChanged={changed} {...props} />));
+    canWrite={true} canApprove={true} refresh={0} onClose={closed} onChanged={changed} {...props} />));
   await settle();
 }
 
@@ -159,6 +178,7 @@ afterEach(async () => {
   await act(async () => root.unmount());
   host.remove();
   vi.unstubAllGlobals();
+  vi.useRealTimers();
 });
 
 function body() { return document.body; }
@@ -292,4 +312,163 @@ test("解析器拒绝不完整或跨运行的记录", () => {
   const turn = parseTurn(capturedTurn("t-1", "sess-1", null));
   expect(turn).toEqual({ turnId: "t-1", sessionId: "sess-1", status: "completed", runId: null });
   expect(() => parseTurn({ id: "t", session_id: 5 })).toThrow();
+});
+
+
+test("子代理列表限定所选根轮次并提供独立查看入口", async () => {
+  await render();
+  const scoped = calls.filter(call => call.url.includes("/subagents/scope/members"));
+  expect(scoped).toHaveLength(1);
+  expect(scoped[0]!.url).toContain("/sessions/sess-live/");
+  expect(new URL(scoped[0]!.url, "http://localhost").searchParams.get("root_turn_id")).toBe("turn-live");
+  expect(body().textContent).toContain("样本子代理");
+  expect([...body().querySelectorAll("button")].some(button => button.textContent?.trim() === "查看")).toBe(true);
+});
+
+
+test("真实 current consumer 覆盖旧 writer launch，历史阶段保持只读", async () => {
+  const original = mockFetch();
+  capabilities.set("consumer-run", { ...record, session_id: "consumer-session", run_id: "consumer-run" });
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input instanceof Request ? input.url : input);
+    if (url.includes("/workspace-review")) {
+      calls.push({ url, method: "GET" });
+      const deliveryId = new URL(url, "http://localhost").searchParams.get("delivery_id");
+      return { ok: true, status: 200, json: async () => ({ selection: null, preparation: null, delivery_id: deliveryId, source_message_id: null,
+        execution: { current_phase: "consumer", source_run_id: "run-live", phases: [
+          { phase: "writer", phase_index: 1, session_id: "sess-live", segment_id: "writer-segment", turn_id: "turn-live", run_id: "run-live", status: "completed", is_current: false, mode: "isolated", access: "write", baseline_source: "git_head" },
+          { phase: "consumer", phase_index: 2, session_id: "consumer-session", segment_id: "consumer-segment", turn_id: "consumer-turn", run_id: "consumer-run", status: "running", is_current: true, mode: "isolated", access: "read", baseline_source: "git_head" },
+        ] }, capabilities: { can_select: false, can_collect: false, can_integrate: false, can_discard: false, can_approve: true, blocked_reasons: {} }, project_access: "write",
+        user_preference: { source_message_id: null, mode: null, baseline_source: null, working_tree_allowed: false }, artifacts: [], actions: [] }) };
+    }
+    return original(input, init);
+  }));
+  await render(); await settle();
+  expect(body().querySelector("[data-current-workspace-run]")?.textContent).toBe("consumer-run");
+  expect(body().querySelector("[data-source-writer-run]")?.textContent).toBe("run-live");
+  expect(calls.some(call => call.url.includes("/sessions/consumer-session/execution-environment?run_id=consumer-run"))).toBe(true);
+  const history = [...body().querySelectorAll<HTMLButtonElement>("button")].find(button => button.textContent === "查看历史运行");
+  expect(history).toBeTruthy();
+  await act(async () => history!.click()); await settle();
+  expect(body().textContent).toContain("正在查看历史阶段，只读");
+  expect([...body().querySelectorAll<HTMLButtonElement>("button")].find(button => button.textContent === "停止执行")?.disabled).toBe(true);
+  const decision = [...body().querySelectorAll<HTMLButtonElement>("button")].find(button => button.textContent === "允许一次");
+  expect(decision?.disabled).toBe(true);
+  expect(calls.filter(call => call.method === "POST")).toHaveLength(0);
+});
+
+
+test("bootstrap 批准后同阶段迟到的 write 审批自动出现且保留提问草稿", async () => {
+  vi.useFakeTimers();
+  const original = mockFetch();
+  let approved = false, writeReady = false;
+  const question = { ...interactions.pending[0]!, id: "draft-question", kind: "user_input", revision: 1,
+    payload: { questions: [{ id: "q1", prompt: "保留当前草稿", mode: "text", options: [], allow_text: true }] } };
+  const respond = (value: unknown) => ({ ok: true, status: 200, json: async () => value });
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input instanceof Request ? input.url : input);
+    if (url.includes("/execution-environment") && url.includes("run_id=run-live")) {
+      calls.push({ url, method: "GET" });
+      return respond({ ...record, session_id: "sess-live", run_id: "run-live", run_status: "awaiting",
+        pending_approvals: approved ? writeReady ? [{ ...record.pending_approvals[0]!, request_id: "write-request", call_id: "write-call", name: "sandbox_write", arguments: { path: "result.txt", content: "完成" } }] : [] : record.pending_approvals });
+    }
+    if (url.endsWith("/turns/turn-live/approvals/req-1") && init?.method === "POST") {
+      calls.push({ url, method: "POST", body: JSON.parse(String(init.body)) }); approved = true;
+      return respond({ session_id: "sess-live", request_key: "approved", status: "completed" });
+    }
+    if (url.endsWith("/sessions/sess-live/interactions")) { calls.push({ url, method: "GET" }); return respond({ mode: "execute", revision: 1, pending: [question] }); }
+    return original(input, init);
+  }));
+  await render();
+  await act(async () => [...body().querySelectorAll<HTMLButtonElement>("button")].find(button => button.textContent === "允许一次")!.click());
+  await settle();
+  expect(body().textContent).not.toContain("sandbox_write");
+  const input = body().querySelector<HTMLTextAreaElement>('textarea[aria-label="保留当前草稿"]')!;
+  expect(input).toBeTruthy();
+  await act(async () => { Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(input, "未提交的回答"); input.dispatchEvent(new Event("input", { bubbles: true })); input.focus(); });
+  const beforeDeliveries = calls.filter(call => call.url.includes("/deliveries?")).length;
+  writeReady = true;
+  await act(async () => { await vi.advanceTimersByTimeAsync(1500); });
+  await settle();
+  expect(body().textContent).toContain("sandbox_write");
+  expect(body().querySelector('textarea[aria-label="保留当前草稿"]')).toBe(input);
+  expect(input.value).toBe("未提交的回答");
+  expect(document.activeElement).toBe(input);
+  expect(calls.filter(call => call.url.includes("/deliveries?")).length).toBe(beforeDeliveries);
+  const decisions = calls.filter(call => call.method === "POST"); expect(decisions).toHaveLength(1);
+  expect(calls.filter(call => call.url.includes("/execution-environment") && call.url.includes("run_id=run-live")).length).toBeGreaterThanOrEqual(3);
+  await act(async () => root.render(null));
+  const afterUnmount = calls.length;
+  await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+  expect(calls).toHaveLength(afterUnmount);
+});
+
+
+test("旧阶段轮询的迟到审批不会回填新选择", async () => {
+  vi.useFakeTimers();
+  const original = mockFetch();
+  let hold = false, release!: (value: { ok: boolean; status: number; json: () => Promise<unknown> }) => void;
+  const gate = new Promise<{ ok: boolean; status: number; json: () => Promise<unknown> }>(resolve => { release = resolve; });
+  let pollSignal: AbortSignal | null | undefined;
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input instanceof Request ? input.url : input);
+    if (hold && url.includes("/execution-environment?run_id=run-live")) {
+      calls.push({ url, method: "GET" }); pollSignal = init?.signal; return gate;
+    }
+    return original(input, init);
+  }));
+  await render(); hold = true;
+  await act(async () => { await vi.advanceTimersByTimeAsync(1500); });
+  expect(pollSignal).toBeTruthy();
+  const select = body().querySelector<HTMLSelectElement>("#collab-execution-select")!;
+  await act(async () => { select.value = "1"; select.dispatchEvent(new Event("change", { bubbles: true })); });
+  await settle(); expect(pollSignal?.aborted).toBe(true);
+  await act(async () => { release({ ok: true, status: 200, json: async () => ({ ...record, session_id: "sess-live", run_id: "run-live", pending_approvals: [{ ...record.pending_approvals[0]!, name: "旧阶段迟到写入" }] }) }); await gate; });
+  await settle();
+  expect(body().textContent).not.toContain("旧阶段迟到写入");
+  expect(body().textContent).toContain(ALPHA.runId);
+});
+
+
+test("同一投递的父详情 refresh 不取消正在校验身份的收集请求", async () => {
+  const original = mockFetch();
+  const hex = "a".repeat(64);
+  let holdNextMe = false, release!: (value: { ok: boolean; status: number; json: () => Promise<unknown> }) => void;
+  const gate = new Promise<{ ok: boolean; status: number; json: () => Promise<unknown> }>(resolve => { release = resolve; });
+  const respond = (value: unknown) => ({ ok: true, status: 200, json: async () => value });
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input instanceof Request ? input.url : input);
+    if (url === "/v2/me" && holdNextMe) { holdNextMe = false; calls.push({ url, method: "GET" }); return gate; }
+    if (url.includes("/workspace-review")) {
+      calls.push({ url, method: "GET" });
+      return respond({ selection: null, delivery_id: "d-live", source_message_id: "message-live", project_access: "write",
+        preparation: { id: "preparation", segment_id: "writer-segment", phase: "ready", revision: 2, run_id: "writer-run", binding: null, directory: ".agent-workspaces/peer", write_revision: 1, dirty: true, baseline_source: "git_head", access: "write", active_action_id: null, artifacts: [] },
+        execution: { current_phase: "consumer", source_run_id: "writer-run", phases: [
+          { phase: "writer", phase_index: 1, session_id: "writer-session", segment_id: "writer-segment", turn_id: "writer-turn", run_id: "writer-run", status: "completed", is_current: false, mode: "isolated", access: "write", baseline_source: "git_head" },
+          { phase: "consumer", phase_index: 2, session_id: "sess-live", segment_id: "consumer-segment", turn_id: "turn-live", run_id: "run-live", status: "completed", is_current: true, mode: "isolated", access: "read", baseline_source: "git_head" },
+        ] }, capabilities: { can_select: true, can_collect: true, can_integrate: false, can_discard: false, can_approve: true, blocked_reasons: {} },
+        user_preference: { source_message_id: "message-live", mode: null, baseline_source: null, working_tree_allowed: false }, artifacts: [], actions: [] });
+    }
+    if (url.endsWith("/workspace/collect") && init?.method === "POST") {
+      calls.push({ url, method: "POST", body: JSON.parse(String(init.body)) });
+      return respond({ id: "collected", preparation_id: "preparation", segment_id: "writer-segment", source_run_id: "writer-run", write_revision: 1,
+        patch: { mode: "isolated_write", source_project_id: "project", workspace_project_id: "project", directory: ".agent-workspaces/peer", input_version: 1, baseline_fingerprint: hex, changes: [], truncated: false, created_at: 1, fingerprint: hex } });
+    }
+    return original(input, init);
+  }));
+  await render(); await settle();
+  const collect = [...body().querySelectorAll<HTMLButtonElement>("button")].find(button => button.textContent === "收集产物")!;
+  expect(collect.disabled).toBe(false);
+  holdNextMe = true;
+  await act(async () => { collect.click(); await Promise.resolve(); });
+  expect(collect.disabled).toBe(true);
+  await render({ refresh: 1 }); await settle();
+  expect(body().querySelector('[data-current-workspace-run]')?.textContent).toBe("run-live");
+  expect([...body().querySelectorAll<HTMLButtonElement>("button")].find(button => button.textContent === "收集产物")).toBe(collect);
+  await act(async () => { release(respond({ principal_id: "owner-1", generation: 1, legacy: false, workspaces: [{ workspace_id: "local", role: "admin", approve: true }], target_keys: [] })); await gate; });
+  await settle();
+  const writes = calls.filter(call => call.url.endsWith("/workspace/collect") && call.method === "POST");
+  expect(writes).toHaveLength(1);
+  expect(writes[0]!.url).toContain("/executions/d-live/workspace/collect");
+  expect([...body().querySelectorAll<HTMLButtonElement>("button")].find(button => button.textContent === "收集产物")?.disabled).toBe(false);
 });

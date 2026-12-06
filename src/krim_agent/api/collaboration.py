@@ -494,4 +494,51 @@ def mount_collaboration(
         grant = await grant_for(request, workspace_id, conversation_id, "read")
         return await execution_service(request).workspace_action(grant, action_id)
 
+    @router.get("/conversations/{conversation_id}/agents/{agent_id}/workspace-review")
+    async def get_peer_workspace_review(
+        request: Request, workspace_id: str, conversation_id: str, agent_id: str,
+        delivery_id: Key | None = None,
+    ) -> Any:
+        from krim_agent.collaboration.execution.workspace_review import workspace_review
+
+        grant = await grant_for(request, workspace_id, conversation_id, "read")
+        return await workspace_review(
+            execution_service(request), grant, conversation_id, agent_id, delivery_id,
+        )
+
+    @router.get(
+        "/conversations/{conversation_id}/executions/{delivery_id}"
+        "/workspace/artifacts/{artifact_id}",
+    )
+    async def get_peer_workspace_artifact(
+        request: Request, workspace_id: str, conversation_id: str,
+        delivery_id: str, artifact_id: str,
+    ) -> Any:
+        from krim_agent.collaboration.execution.workspace_review import artifact_detail
+
+        grant = await grant_for(request, workspace_id, conversation_id, "read")
+        return await artifact_detail(
+            execution_service(request), grant, conversation_id, delivery_id, artifact_id,
+        )
+
+    @router.get(
+        "/conversations/{conversation_id}/executions/{delivery_id}"
+        "/workspace/artifacts/{artifact_id}/file",
+    )
+    async def get_peer_workspace_artifact_file(
+        request: Request, workspace_id: str, conversation_id: str,
+        delivery_id: str, artifact_id: str,
+        path: str = Query(min_length=1, max_length=512),
+        side: Literal["source", "copy"] = "source",
+        offset: int = Query(default=0, ge=0),
+        limit: int = Query(default=65536, ge=1, le=65536),
+    ) -> Any:
+        from krim_agent.collaboration.execution.workspace_review import artifact_file
+
+        grant = await grant_for(request, workspace_id, conversation_id, "read")
+        return await artifact_file(
+            execution_service(request), grant, conversation_id, delivery_id, artifact_id,
+            path=path, side=side, offset=offset, limit=limit,
+        )
+
     app.include_router(router)

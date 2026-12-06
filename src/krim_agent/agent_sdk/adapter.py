@@ -764,6 +764,7 @@ class SDKAdapter:
         handoff_gate, entry.startup_gate = entry.startup_gate, None
         handoff = StartupHandoff(handoff_gate) if handoff_gate is not None else None
         identity = entry.identity
+        input_intent = None
         if identity is not None and entry.admission.decision != "deny":
             assert self.operations is not None
             receipt = await self.operations.lookup(identity)
@@ -837,6 +838,21 @@ class SDKAdapter:
                     if recovered is not None:
                         return recovered
                     raise ServiceError("facts_corrupt")
+                intents = [event for event in prior if event.kind == "tool_intent"]
+                if entry.invocation.name in INPUT_TOOLS and intents:
+                    if len(intents) != 1:
+                        raise ServiceError("facts_corrupt")
+                    invocation = entry.invocation
+                    starts = [event for event in snapshot.events
+                              if event.kind == "tool_start"
+                              and event.data.get("call_id") == invocation.call_id]
+                    if (len(starts) != 1
+                            or starts[0].data.get("name") != invocation.name
+                            or starts[0].data.get("provider_call_id") != invocation.provider_call_id
+                            or starts[0].data.get("span_id") != invocation.span_id
+                            or starts[0].data.get("step_index") != invocation.step_index):
+                        raise ServiceError("facts_corrupt")
+                    input_intent = intents[0]
         if self.operations is None and entry.admission.decision == "deny":
             # A denied legacy batch item never entered execute/wrap. Preserve
             # that boundary, including an explicit rejected approval observation.
@@ -863,6 +879,21 @@ class SDKAdapter:
         try:
             await self.check_stop()
             dispatch_context = self.context()
+            if input_intent is not None:
+                original_emit = dispatch_context.emit
+                saved_intent = input_intent
+
+                async def resume_input_emit(kind: str, data: dict[str, JsonValue]) -> Any:
+                    if kind == "tool_intent":
+                        await self.check_stop()
+                        if data != saved_intent.data:
+                            raise ServiceError("facts_corrupt")
+                        return saved_intent
+                    return await original_emit(kind, data)
+
+                # A parked input resumes the same tool invocation, not a new
+                # dispatch. Keep its original intent and strict event pairing.
+                dispatch_context = replace(dispatch_context, emit=resume_input_emit)
             if handoff is not None:
                 dispatch_context = replace(dispatch_context, startup_gate=handoff)
             observation = await self.executor.execute(

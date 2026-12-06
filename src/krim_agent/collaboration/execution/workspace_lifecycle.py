@@ -389,7 +389,9 @@ class PeerWorkspaceLifecycle:
                 or patch.workspace_project_id != intent.assignment.workspace_project_id
                 or patch.input_version != expected_baseline.input_version or patch.truncated):
             raise ServiceError("input_revision_conflict")
-        identity = "artifact-" + fingerprint({"preparation": preparation_id, "digest": digest})[:48]
+        identity = "artifact-" + fingerprint({
+            "preparation": preparation_id, "digest": digest, "request_key": request_key,
+        })[:48]
         payload = patch.model_dump(mode="json")
         if recovery_baseline is not None:
             payload = {"format": "peer-remainder-artifact/1", "patch": payload,

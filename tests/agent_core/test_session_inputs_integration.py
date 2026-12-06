@@ -24,8 +24,8 @@ from krim_agent.interaction.contracts import Answer, AnswerRequest, CancelReques
 from krim_agent.providers.types import ModelEvent, ModelText, ModelToolCall
 from krim_agent.security import LOCAL
 from krim_agent.sessions.types import ControlRequest, SessionCreate, TurnRequest
-from tests.support.builtins import builtin_registry, demo_policy
 from krim_agent.tools.core import Invocation
+from tests.support.builtins import builtin_registry, demo_policy
 
 
 class ScriptedInputProvider:
@@ -191,8 +191,12 @@ async def test_answer_wakes_parked_run_and_completes_once(tmp_path, wire):
         finished = await wait_run(app, run_id, "completed")
         assert finished.code is None
         assert len(wire.requests) == 2  # 停靠步 + 恢复收尾步
-        end_events = [event for event in await events_of(app, run_id) if event.kind == "tool_end"]
+        saved_events = await events_of(app, run_id)
+        intents = [event for event in saved_events if event.kind == "tool_intent"]
+        assert len(intents) == 1
+        end_events = [event for event in saved_events if event.kind == "tool_end"]
         assert len(end_events) == 1 and end_events[0].data["name"] == "ask_user"
+        assert intents[0].data["call_id"] == end_events[0].data["call_id"]
         replies = [
             event for event in await events_of(app, run_id)
             if event.kind == "user_input_reply"
@@ -225,13 +229,20 @@ async def test_reopen_recovers_committed_answer_without_new_user_action(tmp_path
         session = await app.sessions.create(LOCAL, "local", SessionCreate(request_key="session"))
         turn = await submit_turn(app, session, "/ask q1", "turn-1")
         run_id, row = await wait_input_park(app, session, turn)
-        # 模拟答复提交后、唤醒前宿主崩溃：关闭调度收敛，只留持久答复。
-        app.service.interactions = None
+        # Pause the actual dispatcher reconciliation seam before committing the
+        # answer. The removed service.interactions attribute no longer gates it.
+        reconciled = asyncio.Event()
+
+        async def paused_reconciliation():
+            reconciled.set()
+
+        async with app.service.input_gate:
+            app.service._reconcile_inputs = paused_reconciliation
         answered = await app.interactions.answer(
             LOCAL, "local", session.id, row["id"], answer_body(row, "answer-1")
         )
         assert answered["status"] == "answered"
-        await asyncio.sleep(1.5)  # 超过一个调度周期：本实例不得自行唤醒
+        await asyncio.wait_for(reconciled.wait(), 60)
         assert (await app.service.get(run_id)).status == "awaiting"
         requests_before = len(wire.requests)
     async with input_application(wire, tmp_path, "restart-recovery.sqlite") as reopened:
@@ -250,7 +261,9 @@ async def test_input_waits_for_all_requests_in_mixed_parked_batch(tmp_path, wire
         # Add the sibling durable approval from the same parked batch. The SDK
         # checkpoint remains real; the synthetic sibling isolates the invariant
         # that neither answer path may resume while either persisted wait is open.
-        echo = app.service.bindings["demo"].loop.executor.registry.get("echo")
+        binding = await app.service._binding_for_run(await app.store.snapshot(run_id))
+        assert binding is not None
+        echo = binding.loop.executor.registry.get("echo")
         invocation = Invocation(
             run_id=run_id,
             call_id="sibling-approval-call",

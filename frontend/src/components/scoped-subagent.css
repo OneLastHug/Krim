@@ -1,0 +1,15 @@
+.scoped-child-dialog.dev-dialog[data-slot=dialog-content]{width:min(680px,calc(100vw - 24px));height:min(840px,calc(100dvh - 24px));max-height:calc(100dvh - 24px);grid-template-rows:auto minmax(0,1fr) auto;overflow:hidden}
+.scoped-child-body.workbench-shell{display:flex;flex-direction:column;gap:8px;min-height:0;padding:0;overflow:hidden}
+.scoped-child-body>.sa-metadata{flex-shrink:0}.scoped-child-body>.sa-agent-transcript{min-height:64px}
+.scoped-run-select{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:11px;color:var(--muted-foreground)}
+.scoped-run-select select{min-width:0;flex:1;max-width:100%;padding:4px 6px;border:1px solid var(--border);border-radius:6px;background:var(--input-surface);color:var(--foreground);font:inherit}.scoped-run-select>span{white-space:nowrap}
+.scoped-child-footer{display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap}
+.scoped-trace-dialog.dev-dialog[data-slot=dialog-content]{width:min(680px,calc(100vw - 24px));max-height:calc(100dvh - 24px);overflow:auto}.scoped-trace-spans{min-width:0;overflow:auto}.scoped-trace-spans pre{max-width:100%;overflow:auto}
+@media(max-width:500px){.scoped-child-dialog.dev-dialog[data-slot=dialog-content]{padding:16px 12px}}
+
+.scoped-child-body>.sa-panel{flex:1;min-height:0}.scoped-child-body>.sa-panel>.sa-metadata{flex-shrink:0}
+.scoped-child-backdrop[data-slot=dialog-overlay]{z-index:60;background:rgb(0 0 0 / 35%)}
+.scoped-child-dialog.dev-dialog[data-slot=dialog-content]{z-index:61;max-width:none;padding:20px 22px;gap:14px;border:1px solid var(--border);background:var(--background);color:var(--foreground);box-shadow:0 16px 44px rgb(0 0 0 / 20%)}
+.scoped-child-compact.scoped-child-dialog.dev-dialog[data-slot=dialog-content]{height:auto;max-height:calc(100dvh - 24px)}
+.scoped-child-body.scoped-trace-dialog{min-height:0;overflow:auto}.scoped-child-body.sa-confirm{min-height:0;overflow:auto}
+.scoped-child-dialog .message-copy-feedback{pointer-events:none}

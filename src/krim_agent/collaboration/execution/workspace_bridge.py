@@ -357,7 +357,7 @@ class WorkspaceMixin(ExecutionState):
             scope.check()
             return True
         execution = await self._execution_for_run(conn, scope.run_id)
-        segment, _, claim = await self._authority(conn, execution)
+        segment, _, claim = await self._run_authority(conn, scope.run_id, execution)
         record = await self._workspace_record(conn, segment, claim.delivery.grant)
         if record is None or record.intent.phase != "pending":
             return False
@@ -395,7 +395,7 @@ class WorkspaceMixin(ExecutionState):
         consumer_gate = getattr(self, "authorize_workspace_consumer_model_in_transaction", None)
         if consumer_gate is not None:
             await consumer_gate(conn, scope)
-        segment, _, claim = await self._authority(conn, execution)
+        segment, _, claim = await self._run_authority(conn, scope.run_id, execution)
         record = await self._workspace_record(conn, segment, claim.delivery.grant)
         if record is not None and record.intent.phase != "ready":
             recovery = await self.collaboration.workspace_recovery.context_in_transaction(
@@ -411,7 +411,7 @@ class WorkspaceMixin(ExecutionState):
             execution = await self._execution_for_run(conn, run_id)
             if execution is None:
                 return
-            segment, _, claim = await self._authority(conn, execution)
+            segment, _, claim = await self._run_authority(conn, run_id, execution)
             record = await self._workspace_record(conn, segment, claim.delivery.grant)
             if record is not None and record.intent.phase != "ready":
                 recovery = await self.collaboration.workspace_recovery.context_in_transaction(
@@ -477,7 +477,7 @@ class WorkspaceMixin(ExecutionState):
                 return
         if spec.risk == "read" or spec.capability in {"session_read", "session_state"}:
             return
-        segment, _, claim = await self._authority(conn, execution)
+        segment, _, claim = await self._run_authority(conn, scope.run_id, execution)
         record = await self._workspace_record(conn, segment, claim.delivery.grant)
         if record is None:
             return
@@ -749,7 +749,7 @@ class WorkspaceMixin(ExecutionState):
         execution = await self._execution_for_run(conn, run_id)
         if execution is None:
             return {}
-        segment, _, claim = await self._authority(conn, execution)
+        segment, _, claim = await self._run_authority(conn, run_id, execution)
         record = await self._workspace_lifecycle().for_segment(conn, segment["id"])
         if record is None:
             return {}

@@ -590,13 +590,17 @@ class SessionService:
                 ).distinct()
             ))
 
-        for run_id in await self.store.work_read(earlier):
-            await self.runs.cancel(run_id)
+        run_ids = await self.store.work_read(earlier)
+        # The caller holds the input-admission gate: record the accepted user
+        # message's supersession before generic stop cleanup cancels pending
+        # questions. A crash here is reconciled from the durable supersession.
         await interactions.supersede(
             principal, workspace, accepted.session_id,
             "message:" + fingerprint({"turn_id": accepted.id}),
             before_turn_id=accepted.id,
         )
+        for run_id in run_ids:
+            await self.runs.cancel(run_id)
 
     def _owner_principal(self, owner_id: str) -> PrincipalContext:
         if owner_id in self._revoked:
