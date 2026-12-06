@@ -92,6 +92,14 @@ class OneWriteThenQuiet:
         self.hold = hold_call3
 
     async def stream(self, messages, tools):
+        names = {tool["name"] for tool in tools}
+        if names and names <= {
+            "collab_work_mode_status", "collab_workspace_status", "collab_workspace_collect",
+            "collab_workspace_integrate", "collab_workspace_discard", "collab_workspace_action",
+            "ask_user",
+        }:
+            yield ModelText(text="Read-only consumer finished without changing the copy.")
+            return
         self.calls += 1
         seen_tool = any(message.role == "tool" for message in messages)
         if self.calls == 1:

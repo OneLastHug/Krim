@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 from krim_agent.collaboration.contracts import (
     AgentVersion,
     DeliveryClaim,
+    GrantContext,
     TurnLaunch,
     WorkspaceBinding,
     WorkspaceRequest,
@@ -32,7 +33,10 @@ from krim_agent.storage.collaboration_execution_models import (
 )
 from krim_agent.storage.collaboration_models import collab_agent_versions, collab_messages
 from krim_agent.storage.models import sessions, turns
-from krim_agent.storage.peer_workspace_models import peer_workspace_preparations
+from krim_agent.storage.peer_workspace_models import (
+    peer_workspace_actions,
+    peer_workspace_preparations,
+)
 
 from . import phases
 from .authority import AuthorityMixin
@@ -180,7 +184,36 @@ class BindingMixin(AuthorityMixin):
                 segment = (await conn.execute(select(segments).where(
                     segments.c.id == thread["current_segment_id"],
                 ))).mappings().first()
-                changed = segment is not None and segment["context_key"] != key
+                rejoined = False
+                if segment is not None:
+                    # The one-shot consumer review turn displaces the thread
+                    # pointer. Follow-up deliveries rejoin the writer segment only
+                    # when the durable consumer→source reservation proves the
+                    # mapping and the preparation is still in a recovery state
+                    # (failed/unknown, or ready with an active unknown action);
+                    # ordinary completed writers keep the new-segment behaviour.
+                    recovery = await self._consumer_recovery_segment(
+                        conn, segment["id"], thread_id,
+                    )
+                    if recovery is not None:
+                        consumer_row, source = recovery
+                        variant = fingerprint({
+                            # Mirror the key composition above; the continuation
+                            # entry is the only difference (the writer segment of
+                            # a propose→continuation flow froze under it).
+                            "project_policy": "explicit-grant-project/1",
+                            **workspace_policy, "continuation": consumer_row["delivery_id"],
+                            "grant": grant.context_key(), "agent": body,
+                            "project_revision": project_revision,
+                            "environment": environment.environment_revision,
+                            "model_gateway_revision": model_revision,
+                            "host_model": self.collaboration.environments.host_model_fingerprint(
+                                environment.target_key),
+                        })
+                        if source["context_key"] in {key, variant}:
+                            rejoined, segment = True, source
+                changed = (segment is not None and segment["context_key"] != key
+                           and not rejoined)
                 if segment is not None and not changed:
                     record = await self._workspace_lifecycle().for_segment(conn, segment["id"])
                     if record is not None and record.intent.phase == "retired":
@@ -405,8 +438,16 @@ class BindingMixin(AuthorityMixin):
             reservation = (await conn.execute(select(threads).where(
                 threads.c.id == prepared["thread_id"],
             ))).mappings().one()
-            if ((not continuation and current != segment_id)
-                    or reservation["preparing_delivery_id"] != claim.delivery.id
+            if not continuation and current != segment_id:
+                # The displaced thread pointer may only be reclaimed through the
+                # same durable consumer→source mapping, re-proven in this
+                # transaction (reservation row, source segment, recovery phase).
+                recovery = await self._consumer_recovery_segment(
+                    conn, current, prepared["thread_id"],
+                )
+                if recovery is None or recovery[1]["id"] != segment_id:
+                    raise ServiceError("revision_conflict")
+            if (reservation["preparing_delivery_id"] != claim.delivery.id
                     or reservation["preparing_epoch"] != claim.epoch):
                 raise ServiceError("revision_conflict")
             if segment["session_id"] not in {None, session.id}:
@@ -461,6 +502,12 @@ class BindingMixin(AuthorityMixin):
                 session_id=session.id,
                 workspace=workspace.model_dump(mode="json") if workspace is not None else None,
             ))
+            if not continuation and current != segment_id:
+                # Restore the thread pointer displaced by the consumer review
+                # segment; later deliveries bind against this segment again.
+                await conn.execute(update(threads).where(
+                    threads.c.id == prepared["thread_id"],
+                ).values(current_segment_id=segment_id))
             if continuation:
                 if old is None:
                     raise ServiceError("facts_corrupt")
@@ -527,6 +574,73 @@ class BindingMixin(AuthorityMixin):
             launch = await self.store.work_write(admit, confirm)
         self.application.service.slot_changed.set()
         return launch
+
+    async def _consumer_recovery_segment(
+        self: Any, conn: AsyncConnection, consumer_segment_id: str | None, thread_id: str,
+    ) -> tuple[Any, Any] | None:
+        """Resolve a finished consumer review segment back to its writer segment.
+
+        Ownership is proven by durable facts only: the continuation reservation
+        keyed by ``consumer_segment_id`` must exist and be admitted, its frozen
+        ``ConsumerRecord`` must be self-consistent and target a segment of this
+        same thread whose recorded preparation (identity, selection, session,
+        grant) matches the frozen source and is still in a recovery state —
+        failed/unknown, or ready with an active unknown action (the N05
+        disposition case). Ordinary completed writers never rejoin and keep the
+        new-segment behaviour.
+        """
+        from krim_agent.storage.collaboration_execution_models import (
+            execution_continuations as continuations,
+        )
+
+        from .workspace_consumer import ConsumerRecord
+
+        row = (await conn.execute(select(continuations).where(
+            continuations.c.consumer_segment_id == consumer_segment_id,
+        ))).mappings().first()
+        if (row is None or not isinstance(row["consumer_record"], dict)
+                or row["consumer_turn_id"] is None):
+            return None
+        record = ConsumerRecord.model_validate(row["consumer_record"])
+        if record.source_fingerprint != record.source.identity:
+            return None
+        source = record.source
+        segment = (await conn.execute(select(segments).where(
+            segments.c.id == source.source_segment_id,
+        ))).mappings().first()
+        if segment is None or segment["thread_id"] != thread_id:
+            return None
+        if (segment["id"] == consumer_segment_id
+                or segment["session_id"] != source.source_session_id
+                or GrantContext.model_validate(segment["grant"]).context_key()
+                != source.grant_context_key):
+            return None
+        # Canonical intent parsing lives on the lifecycle (get_preparation);
+        # a strict raw-dict revalidation here could mask facts_corrupt as None.
+        preparation = await self._workspace_lifecycle().get_preparation(
+            conn, source.preparation_id,
+        )
+        if (preparation.intent.segment_id != segment["id"]
+                or preparation.intent.identity != source.preparation_identity
+                or preparation.intent.run_id != source.source_run_id
+                or preparation.intent.selection_id != source.selection_id
+                or preparation.intent.selection_revision != source.selection_revision):
+            return None
+        action_owner = (await conn.execute(select(
+            peer_workspace_preparations.c.state,
+            peer_workspace_preparations.c.active_action_id,
+        ).where(peer_workspace_preparations.c.id == source.preparation_id))).one()
+        state, active = action_owner
+        if state == "ready":
+            if active is None:
+                return None
+            if (await conn.scalar(select(peer_workspace_actions.c.state).where(
+                peer_workspace_actions.c.id == active,
+            ))) != "unknown":
+                return None
+        elif state not in {"failed", "unknown"}:
+            return None
+        return row, segment
 
     async def _launch_in_transaction(self, conn: AsyncConnection, execution: Any) -> TurnLaunch:
         segment = (await conn.execute(select(segments).where(

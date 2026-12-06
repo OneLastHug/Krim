@@ -27,7 +27,10 @@ from krim_agent.storage.collaboration_execution_models import execution_threads 
 from krim_agent.storage.collaboration_resource_models import collaboration_resource_requests
 from krim_agent.storage.development_models import development_operations, development_processes
 from krim_agent.storage.models import run_events, runs, turns
-from krim_agent.storage.peer_workspace_models import peer_workspace_preparations
+from krim_agent.storage.peer_workspace_models import (
+    peer_workspace_actions,
+    peer_workspace_preparations,
+)
 from krim_agent.tools.core import Invocation, ToolSpec
 from krim_agent.tools.outcomes import VERSION
 from krim_agent.tools.session import SessionToolScope
@@ -152,20 +155,38 @@ class PeerWorkspaceRecovery:
             raise ServiceError("facts_corrupt")
         preparation_revision = cast(int, data["preparation_revision"])
         original_run_id = cast(str, data["original_run_id"])
+        dispositioned = False
         if record.revision != preparation_revision:
             row = (await conn.execute(select(peer_workspace_preparations.c.receipt).where(
                 peer_workspace_preparations.c.id == record.intent.preparation_id,
             ))).scalar_one()
-            retired = (record.intent.phase == "retired" and isinstance(row, dict)
-                       and row.get("descriptor_id") == data["descriptor_id"])
-            repaired = (record.intent.phase == "ready" and record.binding is not None
-                        and isinstance(row, dict) and row.get("run_id") == data["original_run_id"]
-                        and row.get("operation_id") == _BOOTSTRAP_OPERATION
-                        + original_run_id)
-            if (not (retired or repaired)
-                    or retired and record.revision != preparation_revision + 1
-                    or repaired and record.revision < preparation_revision + 1):
-                raise ServiceError("revision_conflict")
+            if data.get("issue_reason") == "active-unknown-action":
+                # Issued for exactly one active unknown action: only that
+                # action's disposition, performed on this same recovery run,
+                # may close the revision drift. The repaired shortcut of
+                # bootstrap-issued descriptors never applies here.
+                dispositioned = (record.intent.phase == "ready"
+                                 and isinstance(row, dict)
+                                 and row.get("disposition_format")
+                                 == "peer-workspace-action-disposition/1"
+                                 and row.get("closed_action_id") == data.get("action_id")
+                                 and row.get("expected_revision") == preparation_revision
+                                 and row.get("closed_action_run_id") == data["run_id"]
+                                 and record.revision == preparation_revision + 1)
+                if not dispositioned:
+                    raise ServiceError("revision_conflict")
+            else:
+                retired = (record.intent.phase == "retired" and isinstance(row, dict)
+                           and row.get("descriptor_id") == data["descriptor_id"])
+                repaired = (record.intent.phase == "ready" and record.binding is not None
+                            and isinstance(row, dict)
+                            and row.get("run_id") == data["original_run_id"]
+                            and row.get("operation_id") == _BOOTSTRAP_OPERATION
+                            + original_run_id)
+                if (not (retired or repaired)
+                        or retired and record.revision != preparation_revision + 1
+                        or repaired and record.revision < preparation_revision + 1):
+                    raise ServiceError("revision_conflict")
         if (record.intent.run_id != data["original_run_id"]
                 or record.intent.environment.model_dump(mode="json") != data.get("environment")
                 or record.intent.assignment.directory != data["directory"]
@@ -187,9 +208,19 @@ class PeerWorkspaceRecovery:
         ))
         if conversation != data["conversation_id"]:
             raise ServiceError("facts_corrupt")
+        active_action = await conn.scalar(select(
+            peer_workspace_preparations.c.active_action_id,
+        ).where(peer_workspace_preparations.c.id == record.intent.preparation_id))
+        active_unknown = False
+        if active_action is not None:
+            active_unknown = (await conn.scalar(select(
+                peer_workspace_actions.c.state,
+            ).where(peer_workspace_actions.c.id == active_action))) == "unknown"
         return {
             "descriptor": data, "phase": record.intent.phase,
             "tools_allowed": record.intent.phase in {"failed", "unknown"},
+            "active_unknown": active_unknown, "active_action_id": active_action,
+            "dispositioned": dispositioned,
             "record": record, "segment": segment, "agent": agent, "claim": claim,
             "grant": claim.delivery.grant,
         }
@@ -204,7 +235,10 @@ class PeerWorkspaceRecovery:
             value = await self.store.work_read(
                 lambda conn: self.context_in_transaction(conn, run_id),
             )
-            return None if value is not None and value["phase"] == "ready" else existing
+            if value is not None and value["phase"] == "ready" and not (
+                    value.get("active_unknown") or value.get("dispositioned")):
+                return None  # the repaired copy uses the ordinary isolated gates
+            return cast(dict[str, JsonValue], existing)
         if code is not None:
             async def fail_current(conn: AsyncConnection) -> None:
                 execution, row = await self._live_context(conn, run_id)
@@ -288,7 +322,20 @@ class PeerWorkspaceRecovery:
         except ServiceError:
             return None
         record = await execution._workspace_lifecycle().for_segment(conn, segment["id"])
-        if record is None or record.intent.phase not in {"failed", "unknown"}:
+        active_unknown = False
+        active_action_id = None
+        if record is not None and record.intent.phase == "ready":
+            # A ready preparation whose active integrate action ended unknown is
+            # itself a recovery carrier: its blocking ownership may be disposed.
+            active_action_id = await conn.scalar(select(
+                peer_workspace_preparations.c.active_action_id,
+            ).where(peer_workspace_preparations.c.id == record.intent.preparation_id))
+            if active_action_id is not None:
+                active_unknown = (await conn.scalar(select(
+                    peer_workspace_actions.c.state,
+                ).where(peer_workspace_actions.c.id == active_action_id))) == "unknown"
+        if (record is None or record.intent.phase not in {"failed", "unknown"}
+                and not (record.intent.phase == "ready" and active_unknown)):
             return None
         original_run = record.intent.run_id
         if not isinstance(original_run, str):
@@ -340,6 +387,12 @@ class PeerWorkspaceRecovery:
             "baseline_fingerprint": record.intent.baseline.fingerprint,
             "terminal_code": code,
         }
+        if active_unknown:
+            # Only the active-unknown-action carrier carries these marker
+            # fields; preparation-issued descriptors stay byte-identical to the
+            # pre-existing format.
+            descriptor["issue_reason"] = "active-unknown-action"
+            descriptor["action_id"] = active_action_id
         descriptor["descriptor_id"] = DESCRIPTOR_PREFIX + fingerprint({
             key: value for key, value in descriptor.items() if key != "descriptor_id"
         })[:48]
@@ -357,7 +410,8 @@ class PeerWorkspaceRecovery:
             return False
         data = context["descriptor"]
         grant = context["grant"]
-        if context["phase"] == "ready":
+        if context["phase"] == "ready" and not (context.get("active_unknown")
+                                                or context.get("dispositioned")):
             return False  # the repaired copy uses the ordinary isolated gates
         if not context["tools_allowed"] and invocation.name not in RECOVERY_TOOLS:
             # Retirement only permits idempotent status/finish and the final
@@ -530,12 +584,20 @@ class PeerWorkspaceRecovery:
                     or identity.ownership.owner_id != context["grant"].owner_id
                     or identity.environment.project_id != context["grant"].project_id
                     or identity.request_digest != _request_digest(
-                        _shell_fingerprint(original_target), data["directory"],
+                        _shell_fingerprint(original_target), data["directory"], record.intent,
                     )):
                 raise ServiceError("facts_corrupt")
             op_state = receipt.state
         exit_code = process["handle"].get("exit_code") if process is not None else None
-        if prepared and op_state == "completed":
+        active_action = (await conn.execute(select(
+            peer_workspace_preparations.c.active_action_id,
+        ).where(peer_workspace_preparations.c.id == data["preparation_id"]))).scalar_one_or_none()
+        if data.get("issue_reason") == "active-unknown-action":
+            # Issued for a ready preparation's active unknown action: the
+            # bootstrap itself is registered; the unknown fact is that action
+            # (or its authorized disposition on this same recovery run).
+            classification = "unknown"
+        elif prepared and op_state == "completed":
             classification = "complete_unregistered"
         elif (denied and operation is None and process is None and not started and not prepared
               and not active_resources):
@@ -549,9 +611,6 @@ class PeerWorkspaceRecovery:
             classification = "known_failed"
         else:
             classification = "unknown"
-        active_action = (await conn.execute(select(
-            peer_workspace_preparations.c.active_action_id,
-        ).where(peer_workspace_preparations.c.id == data["preparation_id"]))).scalar_one_or_none()
         return {
             "format": FACTS_FORMAT,
             "descriptor_id": data["descriptor_id"],
@@ -588,8 +647,6 @@ class PeerWorkspaceRecovery:
         execution = self._execution()
 
         async def write(conn: AsyncConnection) -> dict[str, JsonValue]:
-            from krim_agent.storage.peer_workspace_models import peer_workspace_actions
-
             current_execution = await execution._execution_for_run(conn, run_id)
             if current_execution is None:
                 raise ServiceError("permission_denied", 403)
