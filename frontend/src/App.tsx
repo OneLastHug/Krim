@@ -419,7 +419,7 @@ export function App() {
         {identity && identity.workspaces.length > 1 && <select className="workbench-workspace-select" aria-label="协作工作区" value={agentWorkspace} onChange={event => navigateAgent(event.target.value)}>{identity.workspaces.map(item => <option key={item.workspace_id} value={item.workspace_id}>{workspaceNames[item.workspace_id] ?? item.workspace_id}</option>)}</select>}
         <Button variant="ghost" className="icon-button" aria-label="新建协作会话" title="新建协作会话" disabled={!agentCanWrite} onClick={() => setAgentDialog("create")}><SquarePlus aria-hidden="true"/></Button>
         {agentRoom?.project_id && <Button variant="ghost" className="icon-button" aria-label="项目执行环境" title="项目执行环境" onClick={() => setAgentDialog("project")}><Folder aria-hidden="true"/></Button>}
-        {agentRoom && <Button variant="ghost" className="icon-button" aria-label="查看渠道" title="查看渠道" onClick={() => setAgentDialog("channels")}><Globe aria-hidden="true"/></Button>}
+        {agentRoom && <Button variant="ghost" className="icon-button" aria-label="查看渠道" title="消息渠道" onClick={() => setAgentDialog("channels")}><Globe aria-hidden="true"/></Button>}
       </>}
       view={mode}
       identity={identity}
@@ -456,7 +456,7 @@ export function App() {
         {!agentReady ? <UnavailablePage title={loggedOut ? "登录 Krim" : "协作"}>
           {loggedOut ? <Button variant="outline" onClick={() => setKeyOpen(true)}>输入访问密钥</Button> : identityError || "正在读取协作工作区…"}
         </UnavailablePage> : <>
-          {agentRoomId && agentRooms?.some(room => room.id === agentRoomId) ? <CollaborationThread key={JSON.stringify([chatMount, identity?.principal_id, identity?.generation, agentWorkspace, agentRoomId])} apiKey={key} workspace={agentWorkspace} roomId={agentRoomId} canWrite={agentCanWrite} canApprove={agentMember?.approve === true} refresh={agentRefresh} onInvite={() => setAgentDialog("invite")} onTrace={(sessionId, turnId) => openTrace(agentWorkspace, sessionId, turnId)}/>
+          {agentRoomId && agentRooms?.some(room => room.id === agentRoomId) ? <CollaborationThread key={JSON.stringify([chatMount, identity?.principal_id, identity?.generation, agentWorkspace, agentRoomId])} apiKey={key} workspace={agentWorkspace} roomId={agentRoomId} canWrite={agentCanWrite} canApprove={agentMember?.approve === true} refresh={agentRefresh} currentUserId={identity?.principal_id} currentUserName={accountName} currentUserAvatar={accountIdentity.profile?.avatar_url} onInvite={() => setAgentDialog("invite")} onTrace={(sessionId, turnId) => openTrace(agentWorkspace, sessionId, turnId)}/>
             : <UnavailablePage title="协作会话">{agentRoomsError || (agentRoomId && agentRooms ? "当前身份无法读取这条会话。" : "从侧栏选择群聊或私聊。")}</UnavailablePage>}
           {agentDialog === "search" && <RoomSearch rooms={agentRooms} onSelect={id => navigateAgent(agentWorkspace, id)} onClose={() => setAgentDialog(null)}/>}
           {agentDialog && agentDialog !== "search" && <CollaborationConfiguration key={JSON.stringify([chatMount, identity?.principal_id, identity?.generation, agentWorkspace, agentRoomId, agentDialog])} apiKey={key} workspace={agentWorkspace} roomId={agentRoomId} canWrite={agentCanWrite} mode={agentDialog} onClose={() => setAgentDialog(null)} onChanged={id => { setAgentRefresh(value => value + 1); if (id) navigateAgent(agentWorkspace, id); }}/>}

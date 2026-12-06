@@ -1,7 +1,19 @@
 import { useEffect, useRef, useState } from "react";
 import { RequestError, request } from "../../api";
 import { chatReason } from "../../lib/copy";
-import { roomPath, upsertMessages, workspacePath, type Conversation, type Delivery, type Member, type Message, type Role } from "./contracts";
+import {
+  participantProfileKey,
+  roomPath,
+  upsertMessages,
+  workspacePath,
+  type Conversation,
+  type ConversationSummary,
+  type Delivery,
+  type Member,
+  type Message,
+  type ParticipantProfile,
+  type Role,
+} from "./contracts";
 
 const limit = 100;
 const interval = 2500;
@@ -35,9 +47,29 @@ export function useRooms(apiKey: string, workspace: string, refresh: number) {
     let timer: ReturnType<typeof setTimeout>;
     async function read() {
       try {
-        const rooms = await pages<Conversation>(after => request(`${base}/conversations?limit=${limit}&after_id=${encodeURIComponent(after)}`, apiKey, undefined, ctrl.signal), room => room.id, ctrl.signal);
+        const [rawRooms, summariesRaw] = await Promise.all([
+          pages<Conversation>(after => request(`${base}/conversations?limit=${limit}&after_id=${encodeURIComponent(after)}`, apiKey, undefined, ctrl.signal), room => room.id, ctrl.signal),
+          request(`${base}/conversations/summaries?limit=${limit}`, apiKey, undefined, ctrl.signal).catch(() => null),
+        ]);
         if (ctrl.signal.aborted) return;
-        if (rooms.some(room => room.workspace_id !== workspace)) throw new Error("Invalid workspace");
+        if (rawRooms.some(room => room.workspace_id !== workspace)) throw new Error("Invalid workspace");
+        const summaryMap = new Map<string, ConversationSummary>();
+        if (summariesRaw && typeof summariesRaw === "object" && Array.isArray((summariesRaw as { items?: unknown }).items)) {
+          for (const item of (summariesRaw as { items: ConversationSummary[] }).items) {
+            if (item && typeof item.conversation_id === "string") summaryMap.set(item.conversation_id, item);
+          }
+        }
+        const rooms = rawRooms.map(room => {
+          const summary = summaryMap.get(room.id);
+          if (!summary) return room;
+          return {
+            ...room,
+            member_count: room.member_count ?? summary.member_count,
+            last_message_preview: room.last_message_preview ?? summary.last_message_preview ?? null,
+            last_message_at: room.last_message_at ?? summary.last_message_at ?? null,
+            channel_provider: room.channel_provider ?? summary.channel_provider ?? null,
+          };
+        });
         setState({ workspace, apiKey, rooms, error: "" });
       } catch (error) {
         if (ctrl.signal.aborted) return;
@@ -52,7 +84,14 @@ export function useRooms(apiKey: string, workspace: string, refresh: number) {
   return workspace && state?.workspace === workspace && state.apiKey === apiKey ? state : { rooms: null, error: "" };
 }
 
-type Thread = { room: Conversation; messages: Message[]; deliveries: Delivery[]; members: Member[]; roles: Role[] };
+type Thread = {
+  room: Conversation;
+  messages: Message[];
+  deliveries: Delivery[];
+  members: Member[];
+  roles: Role[];
+  profiles: Map<string, ParticipantProfile>;
+};
 type RoomEvent = { seq: number; kind: string; conversation_id: string };
 
 export function useRoom(apiKey: string, workspace: string, roomId: string, refresh: number) {
@@ -82,13 +121,14 @@ export function useRoom(apiKey: string, workspace: string, roomId: string, refre
         if (events.some(event => event.conversation_id !== roomId)) throw new Error("Invalid conversation event");
         const reset = !previous || events.some(event => event.kind === "message.edited");
         const afterMessage = reset ? 0 : previous.messages.at(-1)?.seq ?? 0;
-        const [messages, deliveries, members, roles] = await Promise.all([
+        const [messages, deliveries, members, roles, profilesRaw] = await Promise.all([
           pages<Message>(after => read(`/messages?limit=${limit}&after_seq=${after}&through_seq=${room.message_seq}`), item => String(item.seq), ctrl.signal, String(afterMessage)),
           pages<Delivery>(after => read(`/deliveries?limit=${limit}&after_id=${encodeURIComponent(after)}`), item => item.id, ctrl.signal),
           read("/members").then(list<Member>),
           (!previous || force || room.revision !== previous.room.revision)
             ? pages<Role>(after => request(`${workspacePath(workspace)}/agents?limit=${limit}&after_id=${encodeURIComponent(after)}`, apiKey, undefined, ctrl.signal), item => item.configuration.agent.agent_id, ctrl.signal)
             : Promise.resolve(previous.roles),
+          read("/profiles").catch(() => null),
         ]);
         if (ctrl.signal.aborted) return;
         const latest = await read() as Conversation;
@@ -97,7 +137,16 @@ export function useRoom(apiKey: string, workspace: string, roomId: string, refre
           data.current = null; setThread(null); eventCursor.current = 0; force = true;
           return;
         }
-        const value = { room, deliveries, members, roles, messages: upsertMessages(reset ? [] : previous.messages, messages) };
+        const profiles = new Map<string, ParticipantProfile>(previous?.profiles ?? []);
+        if (profilesRaw && typeof profilesRaw === "object" && Array.isArray((profilesRaw as { items?: unknown }).items)) {
+          profiles.clear();
+          for (const item of (profilesRaw as { items: ParticipantProfile[] }).items) {
+            if (item?.participant?.kind && item.participant.id) {
+              profiles.set(participantProfileKey(item.participant), item);
+            }
+          }
+        }
+        const value = { room, deliveries, members, roles, profiles, messages: upsertMessages(reset ? [] : previous.messages, messages) };
         data.current = value;
         // Events can arrive during fan-out. Advance only through the room snapshot we applied.
         eventCursor.current = room.event_seq;

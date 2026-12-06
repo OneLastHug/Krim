@@ -11,6 +11,7 @@ must import these contracts rather than copy their own cross-module models.
 
 from __future__ import annotations
 
+import re
 from typing import Annotated, Literal
 
 from pydantic import Field, JsonValue, field_validator, model_validator
@@ -22,6 +23,30 @@ CONTRACT_REVISION = "collaboration/1"
 Key = Annotated[str, Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$")]
 OpaqueId = Annotated[str, Field(min_length=1, max_length=512)]
 Digest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+
+_HTTP_AVATAR_RE = re.compile(r"^https?://[^\s\x00-\x1f\x7f]{1,2040}$")
+_DATA_IMAGE_AVATAR_RE = re.compile(
+    r"^data:image/(?:png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]{1,131000}$"
+)
+_PRESET_AVATAR_RE = re.compile(r"^preset:[a-z0-9_-]{1,32}$")
+
+
+def validate_avatar_url(value: object) -> str | None:
+    """Allow only safe external image URLs, raster data URIs, or built-in preset tokens."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("avatar_url must be a string")
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if (
+        _HTTP_AVATAR_RE.fullmatch(cleaned)
+        or _DATA_IMAGE_AVATAR_RE.fullmatch(cleaned)
+        or _PRESET_AVATAR_RE.fullmatch(cleaned)
+    ):
+        return cleaned
+    raise ValueError("avatar_url must be an http(s) URL, raster base64 image, or preset token")
 
 RequestedWorkMode = Literal["auto", "shared", "isolated"]
 EffectiveWorkMode = Literal["shared", "isolated"]
@@ -72,11 +97,17 @@ class AgentVersion(StrictModel):
     # None means the host profile ceiling, never unrestricted tools.
     tools: tuple[Key, ...] | None = None
     may_delegate: bool = False
+    avatar_url: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @field_validator("tools", mode="before")
     @classmethod
     def tuple_tools(cls, value: object) -> object:
         return _tuple(value)
+
+    @field_validator("avatar_url", mode="before")
+    @classmethod
+    def check_avatar_url(cls, value: object) -> str | None:
+        return validate_avatar_url(value)
 
     @model_validator(mode="after")
     def meaningful_role(self) -> AgentVersion:

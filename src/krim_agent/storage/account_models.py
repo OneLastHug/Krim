@@ -89,3 +89,4 @@ ACCOUNT_TABLES = (
 )
 ACCOUNT_TABLE_NAMES = frozenset(table.name for table in ACCOUNT_TABLES)
 IDENTITY_META_ID = "identity"
+AVATARS_META_ID = "avatars"

@@ -34,6 +34,7 @@ class CreateAccountBody(StrictModel):
 
 class UpdateAccountBody(StrictModel):
     display_name: str | None = Field(default=None, min_length=1, max_length=64)
+    avatar_url: str | None = None
     status: Literal["active", "disabled"] | None = None
     platform_role: Literal["member", "platform_admin"] | None = None
     expected_revision: int | None = Field(default=None, ge=1)
@@ -70,6 +71,7 @@ class KeyView(StrictModel):
 class AccountView(StrictModel):
     principal_id: str
     display_name: str
+    avatar_url: str | None = Field(default=None, exclude_if=lambda value: value is None)
     status: Literal["active", "disabled"]
     platform_role: Literal["member", "platform_admin"]
     generation: int
@@ -92,6 +94,7 @@ class WorkspaceRef(StrictModel):
 class ProfileView(StrictModel):
     principal_id: str
     display_name: str
+    avatar_url: str | None = Field(default=None, exclude_if=lambda value: value is None)
     status: Literal["active", "disabled"]
     platform_role: Literal["member", "platform_admin"]
     generation: int

@@ -5,6 +5,25 @@
  * 组件挂载即打开；卸载时中止读取，未完成的写入响应也会被丢弃。
  */
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import {
+  AlertCircle,
+  Bot,
+  ChevronDown,
+  Cpu,
+  FolderKanban,
+  Globe,
+  Info,
+  MessageSquare,
+  Plus,
+  Search,
+  Settings2,
+  ShieldCheck,
+  Sparkles,
+  Terminal,
+  UserPlus,
+  Users,
+  Wrench,
+} from "lucide-react";
 
 import { object, request, RequestError } from "../../api";
 import { Button } from "../../components/ui/button";
@@ -32,7 +51,15 @@ import {
 } from "../../lib/model-gateways";
 import { defaultFormalTarget } from "../../lib/run-requests";
 import { parseActor } from "../../lib/session-contracts";
-import { roomPath, workspacePath } from "./contracts";
+import {
+  participantProfileKey,
+  platformMeta,
+  roomPath,
+  workspacePath,
+  type ParticipantProfile,
+  type SubagentProfileInfo,
+} from "./contracts";
+import { AGENT_AVATAR_PRESETS, ParticipantAvatar } from "./ParticipantAvatar";
 
 export type CollaborationConfigurationMode = "create" | "invite" | "roles" | "project" | "channels";
 
@@ -66,6 +93,7 @@ interface AgentRecord {
   version: number;
   name: string;
   rolePrompt: string;
+  avatarUrl: string | null;
   modelSelection: WireSelection | null;
   tools: string[] | null;
   mayDelegate: boolean;
@@ -88,6 +116,7 @@ function parseAgent(raw: unknown): AgentRecord {
     version: agent.version,
     name: configuration.name,
     rolePrompt: configuration.role_prompt,
+    avatarUrl: text(configuration.avatar_url) ? configuration.avatar_url : null,
     modelSelection: parseWireSelection(configuration.model_selection),
     tools: tools === null ? null : (tools as string[]),
     mayDelegate: configuration.may_delegate,
@@ -141,6 +170,10 @@ function parseConversation(raw: unknown): ConversationRecord {
 interface MemberRecord {
   kind: string;
   id: string;
+  installationId: string | null;
+  displayName: string | null;
+  avatarUrl: string | null;
+  platform: string | null;
   status: string;
   role: string;
 }
@@ -152,7 +185,16 @@ function parseMember(raw: unknown): MemberRecord {
     || !["active", "paused", "left"].includes(String(value.status))
     || !["manager", "member"].includes(String(value.role))
   ) fail();
-  return { kind: participant.kind, id: participant.id, status: String(value.status), role: String(value.role) };
+  return {
+    kind: participant.kind,
+    id: participant.id,
+    installationId: text(participant.installation_id) ? participant.installation_id : null,
+    displayName: text(participant.display_name) ? participant.display_name : null,
+    avatarUrl: text(participant.avatar_url) ? participant.avatar_url : null,
+    platform: text(participant.platform) ? participant.platform : null,
+    status: String(value.status),
+    role: String(value.role),
+  };
 }
 
 function parseMembers(raw: unknown): MemberRecord[] {
@@ -200,6 +242,60 @@ function parseInstallations(raw: unknown): InstallationRecordView[] {
   const value = object(raw);
   if (!Array.isArray(value.items)) fail();
   return value.items.map(parseInstallation);
+}
+
+interface EndpointBindingView {
+  id: string;
+  installationId: string;
+  roomId: string;
+  threadId: string | null;
+  kind: "group" | "direct";
+  conversationId: string;
+  topicId: string | null;
+  revision: number;
+  inbound: boolean;
+  outbound: boolean;
+  active: boolean;
+}
+
+function parseBindings(raw: unknown): EndpointBindingView[] {
+  if (!raw || typeof raw !== "object") return [];
+  const items = (raw as { items?: unknown }).items;
+  if (!Array.isArray(items)) return [];
+  const result: EndpointBindingView[] = [];
+  for (const entry of items) {
+    if (!entry || typeof entry !== "object") continue;
+    const item = entry as Record<string, unknown>;
+    const ep = item.endpoint && typeof item.endpoint === "object" ? (item.endpoint as Record<string, unknown>) : null;
+    if (!ep || !text(item.id) || !text(ep.installation_id) || !text(ep.room_id) || !text(item.conversation_id) || !integer(item.revision)) continue;
+    result.push({
+      id: item.id,
+      installationId: ep.installation_id,
+      roomId: ep.room_id,
+      threadId: text(ep.thread_id) ? ep.thread_id : null,
+      kind: ep.kind === "direct" ? "direct" : "group",
+      conversationId: item.conversation_id,
+      topicId: text(item.topic_id) ? item.topic_id : null,
+      revision: item.revision,
+      inbound: Boolean(item.inbound),
+      outbound: Boolean(item.outbound),
+      active: Boolean(item.active),
+    });
+  }
+  return result;
+}
+
+function parseProfilesMap(raw: unknown): Map<string, ParticipantProfile> {
+  const map = new Map<string, ParticipantProfile>();
+  if (!raw || typeof raw !== "object") return map;
+  const items = (raw as { items?: unknown }).items;
+  if (!Array.isArray(items)) return map;
+  for (const item of items as ParticipantProfile[]) {
+    if (item?.participant?.kind && item.participant.id) {
+      map.set(participantProfileKey(item.participant), item);
+    }
+  }
+  return map;
 }
 
 type EnvironmentMode = "auto" | "sandbox" | "development";
@@ -283,6 +379,7 @@ function reasonOf(error: unknown): string {
 }
 
 const agentStatusLabels: Record<AgentStatus, string> = { active: "可用", paused: "已暂停", archived: "已归档" };
+const agentStatusTone: Record<AgentStatus, string> = { active: "is-ok", paused: "is-warn", archived: "" };
 const environmentModeLabels: Record<EnvironmentMode, string> = {
   auto: "自动（按项目准备情况）",
   sandbox: "脚本沙箱",
@@ -307,20 +404,20 @@ const channelFeatureLabels: Record<string, string> = {
   proactive_send: "主动发送", query_send: "查询回执", idempotent_send: "幂等发送",
   create_group: "建群", invite: "邀请",
 };
+const inboundFeatures = new Set([
+  "group", "direct", "topics", "receive_unmentioned", "receive_bot_mentions",
+  "receive_other_bots", "history", "edits", "deletions", "attachments",
+]);
 const capabilityStateLabels: Record<string, string> = {
-  supported: "支持", unsupported: "不支持", permission_required: "需要授权", unknown: "未知",
+  supported: "支持", unsupported: "不支持", permission_required: "需授权", unknown: "未知",
 };
-
-const environmentMode = (value: string): EnvironmentMode =>
-  value === "sandbox" ? "sandbox" : value === "development" ? "development" : "auto";
-const agentStatus = (value: string): AgentStatus =>
-  value === "paused" ? "paused" : value === "archived" ? "archived" : "active";
 
 interface RoleDraft {
   mode: "create" | "edit";
   agentId: string;
   name: string;
   prompt: string;
+  avatarUrl: string | null;
   modelId: string | null;
   levelId: string | null;
   inheritTools: boolean;
@@ -331,6 +428,7 @@ interface RoleDraft {
 }
 
 type Screen = "main" | "role";
+type RoleTab = "basic" | "model" | "tools";
 
 export default function CollaborationConfiguration({
   apiKey, workspace, roomId, canWrite, mode, onClose, onChanged,
@@ -351,13 +449,21 @@ export default function CollaborationConfiguration({
   const [projectsUnavailable, setProjectsUnavailable] = useState(false);
   const [conversation, setConversation] = useState<ConversationRecord | null>(null);
   const [members, setMembers] = useState<MemberRecord[]>([]);
+  const [memberProfiles, setMemberProfiles] = useState<Map<string, ParticipantProfile>>(new Map());
   const [installations, setInstallations] = useState<InstallationRecordView[]>([]);
+  const [bindings, setBindings] = useState<EndpointBindingView[]>([]);
   const [environment, setEnvironment] = useState<EnvironmentPreference | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
   const [reload, setReload] = useState(0);
   const [actionError, setActionError] = useState("");
   const [busy, setBusy] = useState(false);
+
+  // Roles directory filter
+  const [roleQuery, setRoleQuery] = useState("");
+  const [roleFilter, setRoleFilter] = useState<"all" | AgentStatus>("all");
+  const [roleTab, setRoleTab] = useState<RoleTab>("basic");
+  const [toolQuery, setToolQuery] = useState("");
 
   useEffect(() => {
     const ticket = ++epoch.current;
@@ -372,7 +478,9 @@ export default function CollaborationConfiguration({
     setProjectsUnavailable(false);
     setConversation(null);
     setMembers([]);
+    setMemberProfiles(new Map());
     setInstallations([]);
+    setBindings([]);
     setEnvironment(null);
     void (async () => {
       try {
@@ -389,15 +497,17 @@ export default function CollaborationConfiguration({
           setProjects(projectList ?? []);
           setProjectsUnavailable(projectList === null);
         } else if (mode === "invite") {
-          const [agentList, roomRaw, memberRaw] = await Promise.all([
+          const [agentList, roomRaw, memberRaw, profileRaw] = await Promise.all([
             loadAgents(apiKey, workspace, controller.signal),
             get(roomPath(workspace, roomId)),
             get(`${roomPath(workspace, roomId)}/members`),
+            get(`${roomPath(workspace, roomId)}/profiles`).catch(() => null),
           ]);
           if (!current()) return;
           setAgents(agentList);
           setConversation(parseConversation(roomRaw));
           setMembers(parseMembers(memberRaw));
+          setMemberProfiles(parseProfilesMap(profileRaw));
         } else if (mode === "roles") {
           const agentList = await loadAgents(apiKey, workspace, controller.signal);
           if (!current()) return;
@@ -417,9 +527,13 @@ export default function CollaborationConfiguration({
             setProjects(parseProjectsPage(projectPage).items);
           }
         } else {
-          const raw = await get(`/v3/channels/installations?workspace_id=${encodeURIComponent(workspace)}`);
+          const [raw, bindingsRaw] = await Promise.all([
+            get(`/v3/channels/installations?workspace_id=${encodeURIComponent(workspace)}`),
+            get(`/v3/channels/bindings?workspace_id=${encodeURIComponent(workspace)}`).catch(() => null),
+          ]);
           if (!current()) return;
           setInstallations(parseInstallations(raw));
+          setBindings(parseBindings(bindingsRaw));
         }
         if (current()) setLoading(false);
       } catch (error) {
@@ -432,7 +546,6 @@ export default function CollaborationConfiguration({
     return () => controller.abort();
   }, [apiKey, workspace, roomId, mode, scope, reload]);
 
-  // 模型目录：优先使用共享网关上下文；未挂载 Provider 时读取同一真实接口。
   const gateway = useModelGateways();
   const [ownGateway, setOwnGateway] = useState<GatewayDocument | null>(null);
   const [ownGatewayError, setOwnGatewayError] = useState("");
@@ -453,6 +566,7 @@ export default function CollaborationConfiguration({
   const [catalog, setCatalog] = useState<{ status: "loading" | "ready" | "error"; groups: ToolGroup[]; error: string }>({
     status: "loading", groups: [], error: "",
   });
+  const [subagentProfiles, setSubagentProfiles] = useState<{ enabled: boolean; defaultProfile: string | null; items: SubagentProfileInfo[] } | null>(null);
   useEffect(() => {
     if (screen !== "role") return;
     const controller = new AbortController();
@@ -461,20 +575,31 @@ export default function CollaborationConfiguration({
     void loadToolCatalog(apiKey, controller.signal)
       .then(groups => { if (alive) setCatalog({ status: "ready", groups, error: "" }); })
       .catch(error => { if (alive) setCatalog({ status: "error", groups: [], error: reasonOf(error) }); });
+    void request(`${workspacePath(workspace)}/subagent-profiles`, apiKey, undefined, controller.signal)
+      .then(raw => {
+        if (!alive || !raw || typeof raw !== "object") return;
+        const obj = raw as { enabled?: unknown; default_profile?: unknown; items?: unknown };
+        setSubagentProfiles({
+          enabled: Boolean(obj.enabled),
+          defaultProfile: text(obj.default_profile) ? obj.default_profile : null,
+          items: Array.isArray(obj.items) ? (obj.items as SubagentProfileInfo[]) : [],
+        });
+      })
+      .catch(() => { if (alive) setSubagentProfiles(null); });
     return () => { alive = false; controller.abort(); };
-  }, [screen, apiKey]);
+  }, [screen, apiKey, workspace]);
 
-  // ---- 会话创建 -----------------------------------------------------------
+  // 会话创建
   const [kind, setKind] = useState<ConversationKind>("group");
   const [title, setTitle] = useState("");
   const [projectId, setProjectId] = useState("");
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [conversationId] = useState(() => `conversation-${crypto.randomUUID()}`);
 
-  // ---- 邀请 ---------------------------------------------------------------
+  // 邀请
   const [inviteSelected, setInviteSelected] = useState<Set<string>>(new Set());
 
-  // ---- 项目环境 -----------------------------------------------------------
+  // 项目环境
   const [modeDraft, setModeDraft] = useState<EnvironmentMode>("auto");
   useEffect(() => { if (environment) setModeDraft(environment.mode); }, [environment]);
 
@@ -500,6 +625,7 @@ export default function CollaborationConfiguration({
       agentId: `agent-${crypto.randomUUID()}`,
       name: "",
       prompt: "",
+      avatarUrl: null,
       modelId: null,
       levelId: null,
       inheritTools: true,
@@ -508,6 +634,8 @@ export default function CollaborationConfiguration({
       status: "active",
       original: null,
     });
+    setRoleTab("basic");
+    setToolQuery("");
     setActionError("");
     setScreen("role");
   }
@@ -518,6 +646,7 @@ export default function CollaborationConfiguration({
       agentId: agent.agentId,
       name: agent.name,
       prompt: agent.rolePrompt,
+      avatarUrl: agent.avatarUrl,
       modelId: agent.modelSelection ? modelKey(agent.modelSelection.gateway_id, agent.modelSelection.model_id) : null,
       levelId: agent.modelSelection?.reasoning_level ?? null,
       inheritTools: agent.tools === null,
@@ -526,6 +655,8 @@ export default function CollaborationConfiguration({
       status: agent.status,
       original: agent,
     });
+    setRoleTab("basic");
+    setToolQuery("");
     setActionError("");
     setScreen("role");
   }
@@ -598,7 +729,7 @@ export default function CollaborationConfiguration({
       setConversation(parseConversation(roomRaw));
       setMembers(parseMembers(memberRaw));
     } catch {
-      // 保留原始错误提示，由调用方展示。
+      /* Preserve primary error message. */
     }
   }
 
@@ -636,13 +767,15 @@ export default function CollaborationConfiguration({
   async function saveRole() {
     if (!canWrite || !draft) return;
     const name = draft.name.trim(), prompt = draft.prompt.trim();
-    if (!name) { setActionError("请输入角色名称。"); return; }
-    if (!prompt) { setActionError("请填写角色提示词。"); return; }
+    if (!name) { setRoleTab("basic"); setActionError("请输入角色名称。"); return; }
+    if (!prompt) { setRoleTab("basic"); setActionError("请填写角色提示词。"); return; }
     if (agents.some(agent => agent.agentId !== draft.agentId && agent.name === name)) {
+      setRoleTab("basic");
       setActionError("角色名称已存在，请使用其他名称。");
       return;
     }
     if (draft.modelId && !models.some(model => model.id === draft.modelId)) {
+      setRoleTab("model");
       setActionError("所选模型已从网关配置移除，请重新选择或改为跟随账号模型。");
       return;
     }
@@ -650,16 +783,28 @@ export default function CollaborationConfiguration({
     try {
       wire = toWireSelection({ modelId: draft.modelId, levelId: draft.levelId }, models);
     } catch (error) {
+      setRoleTab("model");
       setActionError(error instanceof Error ? error.message : "所选模型无效。");
       return;
     }
-    const configuration = {
+    const avatarTrimmed = draft.avatarUrl?.trim() ?? "";
+    if (avatarTrimmed && !/^(?:https?:\/\/\S+|preset:[a-z0-9_-]{1,32}|data:image\/(?:png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+)$/.test(avatarTrimmed)) {
+      setRoleTab("basic");
+      setActionError("头像地址需为 http(s) 图片链接或选择内置预设头像。");
+      return;
+    }
+    const configuration: Record<string, unknown> = {
       name,
       role_prompt: prompt,
       model_selection: wire,
       tools: draft.inheritTools ? null : [...draft.tools],
       may_delegate: draft.mayDelegate,
     };
+    if (avatarTrimmed) {
+      configuration.avatar_url = avatarTrimmed;
+    } else if (draft.original?.avatarUrl) {
+      configuration.avatar_url = null;
+    }
     await run(async () => {
       let saved: AgentRecord;
       if (draft.mode === "create") {
@@ -730,142 +875,412 @@ export default function CollaborationConfiguration({
     });
   }
 
+  async function unbindEndpoint(item: EndpointBindingView) {
+    if (!canWrite) return;
+    await run(async () => {
+      await request(
+        `/v3/channels/bindings/${encodeURIComponent(item.id)}?expected_revision=${item.revision}`,
+        apiKey,
+        undefined,
+        undefined,
+        "DELETE",
+      );
+      if (!mounted()) return;
+      setBindings(current => current.filter(entry => entry.id !== item.id));
+      onChanged();
+    });
+  }
+
+  const headerIcon = screen === "role" ? <Bot aria-hidden="true" />
+    : mode === "create" ? <MessageSquare aria-hidden="true" />
+      : mode === "invite" ? <UserPlus aria-hidden="true" />
+        : mode === "roles" ? <Settings2 aria-hidden="true" />
+          : mode === "project" ? <FolderKanban aria-hidden="true" />
+            : <Globe aria-hidden="true" />;
+
   const heading = screen === "role"
     ? (draft?.mode === "edit" ? `${draft.original?.name ?? "角色"} · 角色配置` : "新建角色")
-    : mode === "create" ? "新建会话"
+    : mode === "create" ? "新建协作会话"
       : mode === "invite" ? "邀请成员"
         : mode === "roles" ? "角色与能力"
-          : mode === "project" ? "共享项目" : "消息渠道";
+          : mode === "project" ? "项目执行环境" : "消息渠道";
 
   const description = screen === "role"
-    ? "提示词、模型、档位与工具上限；保存后创建新版本，之后的运行使用新版本。"
-    : mode === "create" ? "选定成员后开始协作。每个成员保留独立的执行与子代理。"
-      : mode === "invite" ? "新增成员只获得当前会话明确授予的上下文与能力。"
-        : mode === "roles" ? "名称只说明分工；模型与工具上限不能扩大来源授权。"
-          : mode === "project" ? "项目决定执行环境；环境选择不影响模型与角色名称。"
-            : "查看渠道接收范围与外发能力；这里不会向平台发送消息。";
+    ? "配置角色提示词、模型推理与工具上限；保存后自动生成新版本，后续运行生效。"
+    : mode === "create" ? "选择会话形态与协作角色，每个 Agent 保留独立执行与子代理上下文。"
+      : mode === "invite" ? "新增成员只获得当前会话明确授予的上下文与能力范围。"
+        : mode === "roles" ? "集中管理工作区内的协作角色。角色名称仅标识分工，模型与工具上限不扩大来源授权。"
+          : mode === "project" ? "项目决定代码与命令的执行环境；环境切换不影响模型配置与角色名称。"
+            : "查看已接入的外接聊天平台与能力矩阵；此面板仅管理状态，不会向平台主动发消息。";
 
-  function renderMembers() {
+  function renderCurrentMembers() {
     if (!members.length) return null;
-    return <section>
-      <h3>当前成员</h3>
-      <ul>
-        {members.map(member => <li key={`${member.kind}:${member.id}`}>
-          <span>{member.kind === "human"
-            ? "本地账号"
-            : agents.find(agent => agent.agentId === member.id)?.name ?? member.id}</span>
-          <span>{member.role === "manager"
-            ? "管理员"
-            : member.status === "left" ? "已离开"
-              : member.status === "paused" ? "已暂停" : "成员"}</span>
-        </li>)}
-      </ul>
-    </section>;
+    return (
+      <div className="collab-field">
+        <div className="collab-field-head">
+          <span className="collab-field-label">当前会话成员</span>
+          <span className="collab-counter">{members.length} 位</span>
+        </div>
+        <div className="collab-list">
+          {members.map(member => {
+            const matchedAgent = member.kind === "agent" ? agents.find(agent => agent.agentId === member.id) : undefined;
+            const profile = memberProfiles.get(participantProfileKey({
+              kind: member.kind,
+              id: member.id,
+              installation_id: member.installationId,
+            }));
+            const displayName = member.kind === "agent"
+              ? matchedAgent?.name ?? profile?.display_name ?? member.displayName ?? member.id
+              : profile?.display_name ?? member.displayName ?? (member.kind === "human" ? "本地账号" : member.id);
+            const avatarKind = member.kind === "agent" ? "agent" : member.kind === "external" ? "external" : "human";
+            const resolvedPlatform = profile?.platform ?? member.platform;
+            const resolvedAvatar = profile?.avatar_url ?? member.avatarUrl ?? matchedAgent?.avatarUrl;
+            const roleLabel = member.role === "manager" ? "管理员"
+              : member.status === "left" ? "已离开"
+                : member.status === "paused" ? "已暂停" : "成员";
+            const roleTone = member.status === "left" ? "" : member.status === "paused" ? "is-warn" : member.role === "manager" ? "is-info" : "is-ok";
+            const platform = member.kind === "external" ? platformMeta(resolvedPlatform) : null;
+            return (
+              <div key={`${member.kind}:${member.installationId ?? ""}:${member.id}`} className="collab-list-row">
+                <ParticipantAvatar
+                  id={member.id}
+                  name={displayName}
+                  kind={avatarKind}
+                  avatarUrl={resolvedAvatar}
+                  platform={resolvedPlatform}
+                  size="sm"
+                />
+                <div className="collab-list-row-main">
+                  <div className="collab-list-row-title">
+                    <strong>{displayName}</strong>
+                    {member.kind === "agent" && <span className="collab-badge is-plain">Agent</span>}
+                    {platform && (
+                      <span className="collab-room-channel-tag" style={{ background: platform.color }}>
+                        {platform.label}
+                      </span>
+                    )}
+                  </div>
+                  <span className="collab-list-row-sub">{member.id}</span>
+                </div>
+                <span className={`collab-badge ${roleTone}`}>{roleLabel}</span>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    );
   }
 
   function renderCreate(): ReactNode {
-    return <div className="collaboration-fields">
-      <div>
-        <Label htmlFor="collaboration-kind">会话类型</Label>
-        <select id="collaboration-kind" value={kind} disabled={!canWrite || busy}
-          onChange={event => chooseKind(event.target.value === "direct" ? "direct" : "group")}>
-          <option value="group">群聊</option>
-          <option value="direct">私聊</option>
-        </select>
-      </div>
-      <div>
-        <Label htmlFor="collaboration-title">名称</Label>
-        <Input id="collaboration-title" maxLength={256} value={title} disabled={!canWrite || busy}
-          placeholder="例如：文档检查" onChange={event => setTitle(event.target.value)} />
-      </div>
-      <div>
-        <Label htmlFor="collaboration-project">关联项目</Label>
-        <select id="collaboration-project" value={projectsUnavailable ? "" : projectId} disabled={!canWrite || busy || projectsUnavailable}
-          onChange={event => setProjectId(event.target.value)}>
-          <option value="">不关联项目</option>
-          {projects.map(project => <option key={project.project_id} value={project.project_id}>{project.title}</option>)}
-        </select>
-        <p>{projectsUnavailable ? "当前未启用项目管理，可以创建不关联项目的会话。" : "不关联时，成员不会继承账号的默认项目。"}</p>
-      </div>
-      <section>
-        <div>
-          <h3>选择成员</h3>
-          <Button type="button" size="sm" variant="ghost" disabled={!canWrite || busy} onClick={openNewRole}>新建角色</Button>
+    return (
+      <div className="collab-stack">
+        <div className="collab-field">
+          <span className="collab-field-label">会话类型</span>
+          <div className="collab-choice-grid" role="group" aria-label="会话类型">
+            <button
+              type="button"
+              className={`collab-choice-card${kind === "group" ? " is-selected" : ""}`}
+              aria-pressed={kind === "group"}
+              disabled={!canWrite || busy}
+              onClick={() => chooseKind("group")}
+            >
+              <span className="collab-choice-icon"><Users aria-hidden="true" /></span>
+              <span className="collab-choice-body">
+                <strong>多人 / 多 Agent 群聊</strong>
+                <span>通过 @ 精准唤醒一个或多个角色协作</span>
+              </span>
+            </button>
+            <button
+              type="button"
+              className={`collab-choice-card${kind === "direct" ? " is-selected" : ""}`}
+              aria-pressed={kind === "direct"}
+              disabled={!canWrite || busy}
+              onClick={() => chooseKind("direct")}
+            >
+              <span className="collab-choice-icon"><MessageSquare aria-hidden="true" /></span>
+              <span className="collab-choice-body">
+                <strong>1 对 1 私聊</strong>
+                <span>固定与单一位角色直接对话，无需 @</span>
+              </span>
+            </button>
+          </div>
         </div>
-        {availableAgents.length === 0
-          ? <p>还没有可用的角色。先新建一个角色，再创建会话。</p>
-          : availableAgents.map(agent => <label key={agent.agentId}>
-            <input
-              type={kind === "direct" ? "radio" : "checkbox"}
-              name="collaboration-member"
-              checked={selected.has(agent.agentId)}
-              disabled={!canWrite || busy || agent.status === "paused"}
-              onChange={() => toggleMember(agent.agentId)}
+
+        <div className="collab-grid-2">
+          <div className="collab-field">
+            <Label htmlFor="collaboration-title">会话名称</Label>
+            <Input
+              id="collaboration-title"
+              maxLength={256}
+              value={title}
+              disabled={!canWrite || busy}
+              placeholder="例如：架构评审群 / 发布值班"
+              onChange={event => setTitle(event.target.value)}
             />
-            <span>{agent.name}</span>
-            {agent.status === "paused" && <span>{agentStatusLabels.paused}</span>}
-          </label>)}
-        {kind === "direct" && <p>私聊只能选择一个成员。</p>}
-      </section>
-    </div>;
+          </div>
+          <div className="collab-field">
+            <Label htmlFor="collaboration-project">关联项目（可选）</Label>
+            <div className="collab-select-wrap">
+              <select
+                id="collaboration-project"
+                value={projectsUnavailable ? "" : projectId}
+                disabled={!canWrite || busy || projectsUnavailable}
+                onChange={event => setProjectId(event.target.value)}
+              >
+                <option value="">不关联项目</option>
+                {projects.map(project => (
+                  <option key={project.project_id} value={project.project_id}>{project.title}</option>
+                ))}
+              </select>
+              <ChevronDown aria-hidden="true" />
+            </div>
+          </div>
+        </div>
+        <p className="collab-hint" style={{ marginTop: "-8px" }}>
+          {projectsUnavailable
+            ? "当前未启用项目管理，可以创建不关联项目的纯讨论会话。"
+            : "不关联项目时，会话中的成员不会隐式继承账号的默认项目。"}
+        </p>
+
+        <div className="collab-field">
+          <div className="collab-field-head">
+            <span className="collab-field-label">
+              选择成员（已选 {selected.size}{kind === "direct" ? " / 1" : ""}）
+            </span>
+            <Button type="button" size="sm" variant="outline" disabled={!canWrite || busy} onClick={openNewRole}>
+              <Plus aria-hidden="true" />
+              新建角色
+            </Button>
+          </div>
+          {availableAgents.length === 0 ? (
+            <div className="collab-empty-box">
+              <Bot aria-hidden="true" />
+              <span>还没有可用的角色。请先点击右上角「新建角色」。</span>
+            </div>
+          ) : (
+            <div className="collab-list">
+              {availableAgents.map(agent => {
+                const checked = selected.has(agent.agentId);
+                const disabled = !canWrite || busy || agent.status === "paused";
+                return (
+                  <label
+                    key={agent.agentId}
+                    className={`collab-list-row${checked ? " is-checked" : ""}${disabled ? " is-disabled" : ""}`}
+                  >
+                    <input
+                      type={kind === "direct" ? "radio" : "checkbox"}
+                      name="collaboration-member"
+                      checked={checked}
+                      disabled={disabled}
+                      onChange={() => toggleMember(agent.agentId)}
+                    />
+                    <ParticipantAvatar
+                      id={agent.agentId}
+                      name={agent.name}
+                      kind="agent"
+                      avatarUrl={agent.avatarUrl}
+                      size="sm"
+                    />
+                    <div className="collab-list-row-main">
+                      <div className="collab-list-row-title">
+                        <strong>{agent.name}</strong>
+                        <span className="collab-badge is-plain">v{agent.version}</span>
+                      </div>
+                      <span className="collab-list-row-sub">
+                        {agent.modelSelection
+                          ? `${agent.modelSelection.gateway_id} / ${agent.modelSelection.model_id}`
+                          : "跟随账号默认模型"}
+                        {" · "}
+                        {agent.tools === null ? "继承来源工具" : agent.tools.length ? `${agent.tools.length} 项工具` : "无工具"}
+                      </span>
+                    </div>
+                    {agent.status === "paused" && (
+                      <span className="collab-badge is-warn">{agentStatusLabels.paused}</span>
+                    )}
+                  </label>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </div>
+    );
   }
 
   function renderInvite(): ReactNode {
     if (!conversation) return null;
     if (conversation.kind === "direct") {
-      return <div className="collaboration-fields">
-        <p>这段私聊固定为与一位成员的对话，不能再加入其他成员。需要多人协作时请新建群聊。</p>
-        {renderMembers()}
-      </div>;
-    }
-    return <div className="collaboration-fields">
-      <section>
-        <div>
-          <h3>已有角色</h3>
-          <Button type="button" size="sm" variant="ghost" disabled={!canWrite || busy} onClick={openNewRole}>新建角色</Button>
+      return (
+        <div className="collab-stack">
+          <div className="collab-callout">
+            <Info aria-hidden="true" />
+            <span>这段私聊固定为与单一位成员的 1 对 1 对话，不能追加其他成员。如需多人协作，请新建群聊。</span>
+          </div>
+          {renderCurrentMembers()}
         </div>
-        {inviteCandidates.length === 0
-          ? <p>所有可用角色都已在当前会话中。</p>
-          : inviteCandidates.map(agent => <label key={agent.agentId}>
-            <input
-              type="checkbox"
-              checked={inviteSelected.has(agent.agentId)}
-              disabled={!canWrite || busy || agent.status === "paused"}
-              onChange={() => setInviteSelected(current => {
-                const next = new Set(current);
-                if (next.has(agent.agentId)) next.delete(agent.agentId);
-                else next.add(agent.agentId);
-                return next;
+      );
+    }
+    return (
+      <div className="collab-stack">
+        <div className="collab-field">
+          <div className="collab-field-head">
+            <span className="collab-field-label">可邀请角色（已选 {inviteSelected.size}）</span>
+            <Button type="button" size="sm" variant="outline" disabled={!canWrite || busy} onClick={openNewRole}>
+              <Plus aria-hidden="true" />
+              新建角色
+            </Button>
+          </div>
+          {inviteCandidates.length === 0 ? (
+            <div className="collab-empty-box">
+              <Users aria-hidden="true" />
+              <span>所有可用角色都已在当前会话中。</span>
+            </div>
+          ) : (
+            <div className="collab-list">
+              {inviteCandidates.map(agent => {
+                const checked = inviteSelected.has(agent.agentId);
+                const disabled = !canWrite || busy || agent.status === "paused";
+                return (
+                  <label
+                    key={agent.agentId}
+                    className={`collab-list-row${checked ? " is-checked" : ""}${disabled ? " is-disabled" : ""}`}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      disabled={disabled}
+                      onChange={() => setInviteSelected(current => {
+                        const next = new Set(current);
+                        if (next.has(agent.agentId)) next.delete(agent.agentId);
+                        else next.add(agent.agentId);
+                        return next;
+                      })}
+                    />
+                    <ParticipantAvatar
+                      id={agent.agentId}
+                      name={agent.name}
+                      kind="agent"
+                      avatarUrl={agent.avatarUrl}
+                      size="sm"
+                    />
+                    <div className="collab-list-row-main">
+                      <div className="collab-list-row-title">
+                        <strong>{agent.name}</strong>
+                        <span className="collab-badge is-plain">v{agent.version}</span>
+                      </div>
+                      <span className="collab-list-row-sub">
+                        {agent.modelSelection
+                          ? `${agent.modelSelection.gateway_id} / ${agent.modelSelection.model_id}`
+                          : "跟随账号默认模型"}
+                      </span>
+                    </div>
+                    {agent.status === "paused" && (
+                      <span className="collab-badge is-warn">{agentStatusLabels.paused}</span>
+                    )}
+                  </label>
+                );
               })}
-            />
-            <span>{agent.name}</span>
-            {agent.status === "paused" && <span>{agentStatusLabels.paused}</span>}
-          </label>)}
-      </section>
-      {renderMembers()}
-    </div>;
+            </div>
+          )}
+        </div>
+        {renderCurrentMembers()}
+      </div>
+    );
   }
 
   function renderRoles(): ReactNode {
-    return <div className="collaboration-fields">
-      {agents.length === 0
-        ? <p>还没有角色。新建角色后可以邀请到会话。</p>
-        : <ul>
-          {agents.map(agent => <li key={agent.agentId}>
-            <div>
-              <strong>{agent.name}</strong>
-              <p>
-                {agentStatusLabels[agent.status]} · v{agent.version} ·{" "}
-                {agent.modelSelection
-                  ? `${agent.modelSelection.gateway_id} / ${agent.modelSelection.model_id}`
-                  : "跟随账号模型"}
-              </p>
-            </div>
-            <Button type="button" size="sm" variant="ghost" disabled={!canWrite || busy}
-              onClick={() => openRole(agent)}>编辑</Button>
-          </li>)}
-        </ul>}
-    </div>;
+    const q = roleQuery.trim().toLocaleLowerCase();
+    const filtered = agents.filter(agent => {
+      if (roleFilter !== "all" && agent.status !== roleFilter) return false;
+      if (!q) return true;
+      return agent.name.toLocaleLowerCase().includes(q) || agent.rolePrompt.toLocaleLowerCase().includes(q);
+    });
+
+    return (
+      <div className="collab-stack">
+        <div className="collab-field-head" style={{ flexWrap: "wrap", gap: "10px" }}>
+          <div className="collab-search-bar" style={{ flex: "1 1 200px" }}>
+            <Search aria-hidden="true" />
+            <input
+              aria-label="筛选角色"
+              placeholder="按名称或提示词搜索角色…"
+              value={roleQuery}
+              onChange={event => setRoleQuery(event.target.value)}
+            />
+          </div>
+          <div className="collab-segmented" role="group" aria-label="按状态筛选">
+            {([["all", "全部"], ["active", "可用"], ["paused", "已暂停"], ["archived", "已归档"]] as const).map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                aria-pressed={roleFilter === key}
+                onClick={() => setRoleFilter(key)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {agents.length === 0 ? (
+          <div className="collab-empty-box">
+            <Bot aria-hidden="true" />
+            <span>还没有协作角色。新建角色后可邀请到任意群聊或私聊。</span>
+          </div>
+        ) : filtered.length === 0 ? (
+          <div className="collab-empty-box">
+            <Search aria-hidden="true" />
+            <span>当前筛选条件下没有匹配的角色。</span>
+          </div>
+        ) : (
+          <div className="collab-list">
+            {filtered.map(agent => (
+              <div key={agent.agentId} className="collab-list-row">
+                <ParticipantAvatar
+                  id={agent.agentId}
+                  name={agent.name}
+                  kind="agent"
+                  avatarUrl={agent.avatarUrl}
+                  size="md"
+                  showKindBadge
+                />
+                <div className="collab-list-row-main">
+                  <div className="collab-list-row-title">
+                    <strong>{agent.name}</strong>
+                    <span className={`collab-badge ${agentStatusTone[agent.status]}`}>
+                      {agentStatusLabels[agent.status]}
+                    </span>
+                    <span className="collab-badge is-plain">v{agent.version}</span>
+                    {agent.mayDelegate && <span className="collab-badge is-info is-plain">可派子代理</span>}
+                  </div>
+                  <span className="collab-list-row-sub">
+                    {agent.modelSelection
+                      ? `${agent.modelSelection.gateway_id} / ${agent.modelSelection.model_id}${agent.modelSelection.reasoning_level ? ` · ${agent.modelSelection.reasoning_level}` : ""}`
+                      : "跟随账号默认模型"}
+                    {" · "}
+                    {agent.tools === null ? "继承来源工具" : agent.tools.length ? `限定 ${agent.tools.length} 项工具` : "禁用工具"}
+                  </span>
+                  <span className="collab-list-row-sub" style={{ opacity: 0.85 }}>
+                    {agent.rolePrompt}
+                  </span>
+                </div>
+                <div className="collab-list-row-end">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={!canWrite || busy}
+                    onClick={() => openRole(agent)}
+                  >
+                    配置
+                  </Button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    );
   }
 
   function renderRoleEditor(): ReactNode {
@@ -874,90 +1289,379 @@ export default function CollaborationConfiguration({
     const modelRemoved = !!draft.modelId && !selectedModel;
     const catalogNames = new Set(catalog.groups.flatMap(group => group.names));
     const extraTools = draft.tools.filter(name => !catalogNames.has(name));
-    return <div className="collaboration-fields">
-      <div>
-        <Label htmlFor="collaboration-role-name">角色名称</Label>
-        <Input id="collaboration-role-name" maxLength={128} value={draft.name} disabled={!canWrite || busy}
-          onChange={event => patch({ name: event.target.value })} />
+    const tq = toolQuery.trim().toLocaleLowerCase();
+
+    return (
+      <div className="collab-stack">
+        <div className="collab-role-banner">
+          <ParticipantAvatar
+            id={draft.agentId}
+            name={draft.name.trim() || "新角色"}
+            kind="agent"
+            avatarUrl={draft.avatarUrl}
+            size="lg"
+            showKindBadge
+          />
+          <div className="collab-role-banner-info">
+            <strong>{draft.name.trim() || "未命名角色"}</strong>
+            <span>
+              {draft.mode === "edit" && draft.original ? `当前版本 v${draft.original.version} · 保存后升至 v${draft.original.version + 1}` : "新建角色草稿 · 保存后创建 v1"}
+            </span>
+          </div>
+          <span className={`collab-badge ${agentStatusTone[draft.status]}`}>
+            {agentStatusLabels[draft.status]}
+          </span>
+        </div>
+
+        {roleTab === "basic" && (
+          <div className="collab-stack">
+            <div className={draft.mode === "edit" ? "collab-grid-2" : "collab-field"}>
+              <div className="collab-field">
+                <Label htmlFor="collaboration-role-name">角色名称</Label>
+                <Input
+                  id="collaboration-role-name"
+                  maxLength={128}
+                  value={draft.name}
+                  placeholder="例如：架构审阅员、发布助手"
+                  disabled={!canWrite || busy}
+                  onChange={event => patch({ name: event.target.value })}
+                />
+              </div>
+              {draft.mode === "edit" && (
+                <div className="collab-field">
+                  <span className="collab-field-label">角色状态</span>
+                  <div className="collab-segmented" role="group" aria-label="角色状态">
+                    {(["active", "paused", "archived"] as const).map(value => (
+                      <button
+                        key={value}
+                        type="button"
+                        disabled={!canWrite || busy}
+                        aria-pressed={draft.status === value}
+                        onClick={() => patch({ status: value })}
+                      >
+                        {agentStatusLabels[value]}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="collab-field">
+              <div className="collab-field-head">
+                <Label htmlFor="collaboration-role-avatar">角色头像</Label>
+                {draft.avatarUrl && (
+                  <button
+                    type="button"
+                    className="collab-inline-link"
+                    disabled={!canWrite || busy}
+                    onClick={() => patch({ avatarUrl: null })}
+                  >
+                    恢复默认首字母
+                  </button>
+                )}
+              </div>
+              <div className="collab-avatar-picker">
+                <ParticipantAvatar
+                  id={draft.agentId}
+                  name={draft.name.trim() || "新角色"}
+                  kind="agent"
+                  avatarUrl={draft.avatarUrl}
+                  size="lg"
+                />
+                <div className="collab-avatar-picker-body">
+                  <div className="collab-avatar-presets" role="group" aria-label="预设头像">
+                    {AGENT_AVATAR_PRESETS.map(preset => (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        className={`collab-avatar-preset-btn${draft.avatarUrl === preset.value ? " is-selected" : ""}`}
+                        aria-pressed={draft.avatarUrl === preset.value}
+                        disabled={!canWrite || busy}
+                        title={preset.label}
+                        onClick={() => patch({ avatarUrl: draft.avatarUrl === preset.value ? null : preset.value })}
+                      >
+                        <ParticipantAvatar
+                          id={preset.id}
+                          name={preset.label}
+                          kind="agent"
+                          avatarUrl={preset.value}
+                          size="xs"
+                        />
+                        <span>{preset.label}</span>
+                      </button>
+                    ))}
+                  </div>
+                  <Input
+                    id="collaboration-role-avatar"
+                    maxLength={2048}
+                    value={draft.avatarUrl?.startsWith("preset:") ? "" : (draft.avatarUrl ?? "")}
+                    placeholder="或粘贴图片 URL（https://...）"
+                    disabled={!canWrite || busy}
+                    onChange={event => patch({ avatarUrl: event.target.value || null })}
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div className="collab-field">
+              <div className="collab-field-head">
+                <Label htmlFor="collaboration-role-prompt">角色提示词</Label>
+                <span className="collab-counter">{Array.from(draft.prompt).length.toLocaleString("en-US")} / 262,144</span>
+              </div>
+              <Textarea
+                id="collaboration-role-prompt"
+                maxLength={262144}
+                rows={7}
+                placeholder="定义该角色的职责边界、回复风格与协作规则…"
+                value={draft.prompt}
+                disabled={!canWrite || busy}
+                onChange={event => patch({ prompt: event.target.value })}
+              />
+              <p className="collab-hint">提示词随版本冻结，仅对保存后的新运行生效，不改写历史执行记录。</p>
+            </div>
+          </div>
+        )}
+
+        {roleTab === "model" && (
+          <div className="collab-stack">
+            <div className="collab-field">
+              <Label htmlFor="collaboration-role-model">模型</Label>
+              <div className="collab-select-wrap">
+                <select
+                  id="collaboration-role-model"
+                  value={draft.modelId ?? ""}
+                  disabled={!canWrite || busy || modelsLoading}
+                  onChange={event => patch({ modelId: event.target.value || null, levelId: null })}
+                >
+                  <option value="">跟随账号默认模型</option>
+                  {modelRemoved && draft.modelId && <option value={draft.modelId}>已移除：{draft.modelId}</option>}
+                  {models.map(model => (
+                    <option key={model.id} value={model.id}>{model.displayName} · {model.gatewayId}</option>
+                  ))}
+                </select>
+                <ChevronDown aria-hidden="true" />
+              </div>
+              {modelRemoved && (
+                <div className="collab-callout is-danger" role="alert">
+                  <AlertCircle aria-hidden="true" />
+                  <span>原模型已不在账号网关配置中，保存前请重新选择或改为「跟随账号默认模型」。</span>
+                </div>
+              )}
+              {ownGatewayError && !gateway && (
+                <div className="collab-callout is-danger" role="alert">
+                  <AlertCircle aria-hidden="true" />
+                  <span>无法读取模型目录：{ownGatewayError}</span>
+                </div>
+              )}
+            </div>
+
+            <div className="collab-field">
+              <Label htmlFor="collaboration-role-level">思考档位</Label>
+              <div className="collab-select-wrap">
+                <select
+                  id="collaboration-role-level"
+                  value={draft.levelId ?? ""}
+                  disabled={!canWrite || busy || !selectedModel || selectedModel.levels.length <= 1}
+                  onChange={event => patch({ levelId: event.target.value || null })}
+                >
+                  <option value="">跟随模型默认</option>
+                  {(selectedModel?.levels ?? []).map(level => (
+                    <option key={level.id} value={level.id}>{level.label}</option>
+                  ))}
+                </select>
+                <ChevronDown aria-hidden="true" />
+              </div>
+              <p className="collab-hint">
+                {!selectedModel
+                  ? "选择具体模型后，可按需指定该模型的思考强度档位。"
+                  : selectedModel.levels.length <= 1
+                    ? "当前模型仅提供默认档位。"
+                    : "运行启动时会冻结所选模型与档位，保证同一次运行行为稳定。"}
+              </p>
+            </div>
+
+            <div className="collab-callout">
+              <ShieldCheck aria-hidden="true" />
+              <span>模型目录直接读取自账号网关配置记录；角色配置本身不保存任何 API 密钥。</span>
+            </div>
+          </div>
+        )}
+
+        {roleTab === "tools" && (
+          <div className="collab-stack">
+            <label className="collab-toggle-card">
+              <input
+                type="checkbox"
+                checked={draft.inheritTools}
+                disabled={!canWrite || busy}
+                onChange={event => patch({ inheritTools: event.target.checked })}
+              />
+              <span className="collab-toggle-card-body">
+                <strong>不额外收窄来源授权（继承默认上限）</strong>
+                <span>开启时按会话环境、来源与审批策略决定可用工具；关闭后仅允许下方显式勾选的工具。</span>
+              </span>
+            </label>
+
+            {!draft.inheritTools && draft.tools.length === 0 && (
+              <div className="collab-callout is-warn">
+                <AlertCircle aria-hidden="true" />
+                <span>当前处于显式白名单模式且未勾选任何工具，该角色运行时将禁止调用任何模型工具（零工具模式）。</span>
+              </div>
+            )}
+
+            <div className="collab-field">
+              <div className="collab-field-head">
+                <span className="collab-field-label">
+                  工具目录{!draft.inheritTools ? `（已勾选 ${draft.tools.length} 项）` : "（当前为继承模式）"}
+                </span>
+              </div>
+
+              {catalog.status === "loading" && <p className="collab-hint" role="status">正在读取工具目录…</p>}
+              {catalog.status === "error" && (
+                <div className="collab-callout is-danger" role="alert">
+                  <AlertCircle aria-hidden="true" />
+                  <span>无法读取工具目录：{catalog.error}</span>
+                </div>
+              )}
+
+              {catalog.status === "ready" && (
+                <>
+                  <div className="collab-search-bar">
+                    <Search aria-hidden="true" />
+                    <input
+                      aria-label="筛选工具"
+                      placeholder="按工具名搜索…"
+                      value={toolQuery}
+                      onChange={event => setToolQuery(event.target.value)}
+                    />
+                  </div>
+                  <div className="collab-tool-groups">
+                    {catalog.groups.map(group => {
+                      const names = tq ? group.names.filter(name => name.toLocaleLowerCase().includes(tq)) : group.names;
+                      if (!names.length) return null;
+                      const pickedCount = names.filter(name => draft.tools.includes(name)).length;
+                      return (
+                        <details key={group.label} className="collab-tool-group" open={!draft.inheritTools || Boolean(tq)}>
+                          <summary>
+                            <span>{group.label}</span>
+                            <small>
+                              {!draft.inheritTools ? `已选 ${pickedCount} / ${names.length}` : `${names.length} 项`}
+                            </small>
+                          </summary>
+                          <div className="collab-tool-grid">
+                            {names.map(name => {
+                              const disabled = !canWrite || busy || draft.inheritTools;
+                              return (
+                                <label key={name} className={`collab-tool-pill${disabled ? " is-disabled" : ""}`}>
+                                  <input
+                                    type="checkbox"
+                                    checked={draft.tools.includes(name)}
+                                    disabled={disabled}
+                                    onChange={() => toggleTool(name)}
+                                  />
+                                  <code title={name}>{name}</code>
+                                </label>
+                              );
+                            })}
+                          </div>
+                        </details>
+                      );
+                    })}
+                    {extraTools.length > 0 && (
+                      <details className="collab-tool-group" open>
+                        <summary>
+                          <span>当前配置中的其他工具</span>
+                          <small>{extraTools.length} 项</small>
+                        </summary>
+                        <div className="collab-tool-grid">
+                          {extraTools.map(name => {
+                            const disabled = !canWrite || busy || draft.inheritTools;
+                            return (
+                              <label key={name} className={`collab-tool-pill${disabled ? " is-disabled" : ""}`}>
+                                <input
+                                  type="checkbox"
+                                  checked={draft.tools.includes(name)}
+                                  disabled={disabled}
+                                  onChange={() => toggleTool(name)}
+                                />
+                                <code title={name}>{name}</code>
+                              </label>
+                            );
+                          })}
+                        </div>
+                      </details>
+                    )}
+                  </div>
+                </>
+              )}
+            </div>
+
+            <label className="collab-toggle-card">
+              <input
+                type="checkbox"
+                checked={draft.mayDelegate}
+                disabled={!canWrite || busy}
+                onChange={event => patch({ mayDelegate: event.target.checked })}
+              />
+              <span className="collab-toggle-card-body">
+                <strong>允许派生自己的子代理</strong>
+                <span>开启后，该角色可在独立作用域内拆分子任务并委派子代理并行执行。</span>
+              </span>
+            </label>
+
+            {draft.mayDelegate && subagentProfiles && (
+              <div className="collab-card">
+                <div className="collab-card-head">
+                  <h3><Sparkles aria-hidden="true" />宿主已注册的子代理 Profile</h3>
+                  <span className={`collab-badge ${subagentProfiles.enabled ? "is-ok" : "is-warn"}`}>
+                    {subagentProfiles.enabled ? `${subagentProfiles.items.length} 个可用` : "宿主未启用"}
+                  </span>
+                </div>
+                <div className="collab-card-body">
+                  {subagentProfiles.items.length === 0 ? (
+                    <p className="collab-hint">当前宿主尚未在 <code>krim.yaml</code> 中声明子代理 Profile；启用后角色运行时将通过 <code>spawn_agent(profile=...)</code> 按名选用。</p>
+                  ) : (
+                    <div className="collab-list">
+                      {subagentProfiles.items.map(profile => (
+                        <div key={profile.name} className="collab-list-row">
+                          <div className="collab-list-row-main">
+                            <div className="collab-list-row-title">
+                              <strong>{profile.name}</strong>
+                              {subagentProfiles.defaultProfile === profile.name && (
+                                <span className="collab-badge is-info">默认</span>
+                              )}
+                              <span className="collab-badge is-plain">
+                                {profile.workspace === "isolated_write" ? "隔离可写" : "共享只读"}
+                              </span>
+                            </div>
+                            <span className="collab-list-row-sub">
+                              模型路由：{profile.model} · 最大嵌套深度 {profile.max_depth}
+                              {profile.tools ? ` · ${profile.tools.length} 项工具` : " · 继承工具上限"}
+                            </span>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
       </div>
-      <div>
-        <Label htmlFor="collaboration-role-prompt">角色提示词</Label>
-        <Textarea id="collaboration-role-prompt" maxLength={262144} rows={6} value={draft.prompt}
-          disabled={!canWrite || busy} onChange={event => patch({ prompt: event.target.value })} />
-        <p>{Array.from(draft.prompt).length} / 262144 字符 · 保存用于之后的运行。</p>
-      </div>
-      <div>
-        <Label htmlFor="collaboration-role-model">模型</Label>
-        <select id="collaboration-role-model" value={draft.modelId ?? ""}
-          disabled={!canWrite || busy || modelsLoading}
-          onChange={event => patch({ modelId: event.target.value || null, levelId: null })}>
-          <option value="">跟随账号模型</option>
-          {modelRemoved && draft.modelId && <option value={draft.modelId}>已移除：{draft.modelId}</option>}
-          {models.map(model => <option key={model.id} value={model.id}>{model.displayName} · {model.gatewayId}</option>)}
-        </select>
-        {modelRemoved && <p role="alert">这个模型已不在账号网关配置中，保存前请重新选择或改为跟随账号模型。</p>}
-        {ownGatewayError && !gateway && <p role="alert">无法读取模型目录：{ownGatewayError}</p>}
-        <p>目录来自账号网关配置记录；角色不保存密钥。</p>
-      </div>
-      <div>
-        <Label htmlFor="collaboration-role-level">思考档位</Label>
-        <select id="collaboration-role-level" value={draft.levelId ?? ""}
-          disabled={!canWrite || busy || !selectedModel || selectedModel.levels.length <= 1}
-          onChange={event => patch({ levelId: event.target.value || null })}>
-          <option value="">跟随模型默认</option>
-          {(selectedModel?.levels ?? []).map(level => <option key={level.id} value={level.id}>{level.label}</option>)}
-        </select>
-      </div>
-      <section>
-        <h3>工具上限</h3>
-        <label>
-          <input type="checkbox" checked={draft.inheritTools} disabled={!canWrite || busy}
-            onChange={event => patch({ inheritTools: event.target.checked })} />
-          <span>不额外收窄来源授权</span>
-        </label>
-        <p>关闭继承且不勾选工具，表示不允许模型工具。实际工具仍由环境、来源与审批决定。</p>
-        {catalog.status === "loading" && <p role="status">正在读取工具目录…</p>}
-        {catalog.status === "error" && <p role="alert">无法读取工具目录：{catalog.error}</p>}
-        {catalog.status === "ready" && catalog.groups.map(group => <details key={group.label}>
-          <summary>{group.label} · {group.names.length} 项</summary>
-          {group.names.map(name => <label key={name}>
-            <input type="checkbox" checked={draft.tools.includes(name)}
-              disabled={!canWrite || busy || draft.inheritTools} onChange={() => toggleTool(name)} />
-            <code>{name}</code>
-          </label>)}
-        </details>)}
-        {extraTools.length > 0 && <details>
-          <summary>当前配置中的其他工具 · {extraTools.length} 项</summary>
-          {extraTools.map(name => <label key={name}>
-            <input type="checkbox" checked={draft.tools.includes(name)}
-              disabled={!canWrite || busy || draft.inheritTools} onChange={() => toggleTool(name)} />
-            <code>{name}</code>
-          </label>)}
-        </details>}
-      </section>
-      <label>
-        <input type="checkbox" checked={draft.mayDelegate} disabled={!canWrite || busy}
-          onChange={event => patch({ mayDelegate: event.target.checked })} />
-        <span>允许派生自己的子代理</span>
-      </label>
-      {draft.mode === "edit" && <div>
-        <Label htmlFor="collaboration-role-status">状态</Label>
-        <select id="collaboration-role-status" value={draft.status} disabled={!canWrite || busy}
-          onChange={event => patch({ status: agentStatus(event.target.value) })}>
-          <option value="active">可用</option>
-          <option value="paused">暂停</option>
-          <option value="archived">归档</option>
-        </select>
-      </div>}
-    </div>;
+    );
   }
 
   function renderProject(): ReactNode {
     if (!conversation) return null;
     if (!conversation.projectId) {
-      return <div className="collaboration-fields">
-        <p>这段会话没有关联项目。项目在创建会话时选择；已有会话不能追加项目关联。</p>
-      </div>;
+      return (
+        <div className="collab-callout">
+          <Info aria-hidden="true" />
+          <span>当前会话没有关联项目。项目需在创建会话时绑定，已有会话不支持事后追加项目关联。</span>
+        </div>
+      );
     }
     const projectTitle = projects.find(project => project.project_id === conversation.projectId)?.title ?? conversation.projectId;
     const resolved = environment?.resolved ?? null;
@@ -975,61 +1679,181 @@ export default function CollaborationConfiguration({
     if (resolved?.reason !== undefined && text(resolved.reason) && resolved.reason) {
       facts.push(["环境说明", resolved.reason]);
     }
-    return <div className="collaboration-fields">
-      <dl>
-        <div><dt>项目</dt><dd>{projectTitle}</dd></div>
-        <div><dt>项目 ID</dt><dd><code>{conversation.projectId}</code></dd></div>
-      </dl>
-      <div>
-        <Label htmlFor="collaboration-environment-mode">执行环境</Label>
-        <select id="collaboration-environment-mode" value={modeDraft} disabled={!canWrite || busy}
-          onChange={event => setModeDraft(environmentMode(event.target.value))}>
-          <option value="auto">自动（按项目准备情况）</option>
-          <option value="sandbox">脚本沙箱</option>
-          <option value="development">开发工作区</option>
-        </select>
-        <p>环境由项目与执行配置决定，不由角色名称或模型选择改变。</p>
+
+    const modeOptions: { id: EnvironmentMode; title: string; desc: string; icon: ReactNode }[] = [
+      { id: "auto", title: "自动匹配", desc: "按项目当前准备情况自动选用最佳环境", icon: <Sparkles aria-hidden="true" /> },
+      { id: "sandbox", title: "脚本沙箱", desc: "轻量受限沙箱，适合快速检索与脚本验证", icon: <Terminal aria-hidden="true" /> },
+      { id: "development", title: "开发工作区", desc: "完整代码仓库、构建工具与隔离副本审阅", icon: <Cpu aria-hidden="true" /> },
+    ];
+
+    return (
+      <div className="collab-stack">
+        <div className="collab-card">
+          <div className="collab-card-head">
+            <h3><FolderKanban aria-hidden="true" />{projectTitle}</h3>
+            {environment && <span className="collab-badge is-plain">修订 r{environment.revision}</span>}
+          </div>
+          <div className="collab-card-body">
+            <dl className="collab-kv">
+              <div className="collab-kv-row"><dt>项目 ID</dt><dd><code>{conversation.projectId}</code></dd></div>
+              {environment && <div className="collab-kv-row"><dt>当前偏好</dt><dd>{environmentModeLabels[environment.mode]}</dd></div>}
+              {facts.map(([name, value]) => (
+                <div className="collab-kv-row" key={name}><dt>{name}</dt><dd>{value}</dd></div>
+              ))}
+            </dl>
+            {environment?.unavailableReason && (
+              <div className="collab-callout is-warn">
+                <AlertCircle aria-hidden="true" />
+                <span>不可用原因：{reasonLabels[environment.unavailableReason] ?? environment.unavailableReason}</span>
+              </div>
+            )}
+          </div>
+        </div>
+
+        <div className="collab-field">
+          <span className="collab-field-label">执行环境偏好</span>
+          <div className="collab-choice-grid" role="group" aria-label="执行环境">
+            {modeOptions.map(option => (
+              <button
+                key={option.id}
+                type="button"
+                className={`collab-choice-card${modeDraft === option.id ? " is-selected" : ""}`}
+                aria-pressed={modeDraft === option.id}
+                disabled={!canWrite || busy}
+                onClick={() => setModeDraft(option.id)}
+              >
+                <span className="collab-choice-icon">{option.icon}</span>
+                <span className="collab-choice-body">
+                  <strong>{option.title}</strong>
+                  <span>{option.desc}</span>
+                </span>
+              </button>
+            ))}
+          </div>
+          <p className="collab-hint">保存仅更新此项目的默认偏好；已经开始的运行将继续沿用启动时冻结的环境配置。</p>
+        </div>
       </div>
-      {environment && <>
-        <dl>
-          <div><dt>当前偏好</dt><dd>{environmentModeLabels[environment.mode]}（修订 {environment.revision}）</dd></div>
-          {facts.map(([name, value]) => <div key={name}><dt>{name}</dt><dd>{value}</dd></div>)}
-          {environment.unavailableReason && <div>
-            <dt>不可用原因</dt>
-            <dd>{reasonLabels[environment.unavailableReason] ?? environment.unavailableReason}</dd>
-          </div>}
-        </dl>
-        <p>保存只改变这个项目的偏好；已经开始的运行保持原来的冻结配置。</p>
-      </>}
-    </div>;
+    );
   }
 
   function renderChannels(): ReactNode {
     if (!installations.length) {
-      return <div className="collaboration-fields">
-        <p>这个工作区还没有已注册的消息渠道。渠道安装由对应平台适配器完成；这里只显示已注册渠道的真实能力状态。</p>
-      </div>;
-    }
-    return <div className="collaboration-fields">
-      {installations.map(item => <section key={item.id}>
-        <div>
-          <strong>{item.provider}</strong>
-          <span>{item.active ? "已启用" : "已停用"}</span>
+      return (
+        <div className="collab-empty-box">
+          <Globe aria-hidden="true" />
+          <span>当前工作区还没有已注册的消息渠道。渠道安装由对应平台适配器完成后自动呈现在此。</span>
         </div>
-        <p>租户 {item.tenantId} · 账号 {item.accountId} · 修订 {item.revision}</p>
-        <Button type="button" size="sm" variant="ghost" disabled={!canWrite || busy}
-          onClick={() => { void toggleInstallation(item); }}>{item.active ? "停用渠道" : "启用渠道"}</Button>
-        <table>
-          <tbody>
-            {item.features.map(([feature, state]) => <tr key={feature}>
-              <td>{channelFeatureLabels[feature] ?? feature}</td>
-              <td>{capabilityStateLabels[state] ?? state}</td>
-            </tr>)}
-          </tbody>
-        </table>
-      </section>)}
-      <p>会话与平台端点的绑定由渠道适配器建立；外发结果以投递记录为准。</p>
-    </div>;
+      );
+    }
+    return (
+      <div className="collab-stack">
+        {installations.map(item => {
+          const platform = platformMeta(item.provider);
+          const inbound = item.features.filter(([feature]) => inboundFeatures.has(feature));
+          const outbound = item.features.filter(([feature]) => !inboundFeatures.has(feature));
+          return (
+            <section key={item.id} className="collab-card">
+              <div className="collab-card-head">
+                <div className="collab-dialog-header-row" style={{ gap: "10px" }}>
+                  <span
+                    className="collab-room-channel-tag"
+                    style={{ background: platform.color, height: "22px", lineHeight: "22px", padding: "0 7px", fontSize: "11px" }}
+                  >
+                    {platform.label}
+                  </span>
+                  <span className={`collab-badge ${item.active ? "is-ok" : ""}`}>
+                    {item.active ? "已启用" : "已停用"}
+                  </span>
+                </div>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={item.active ? "outline" : "default"}
+                  disabled={!canWrite || busy}
+                  onClick={() => { void toggleInstallation(item); }}
+                >
+                  {item.active ? "停用渠道" : "启用渠道"}
+                </Button>
+              </div>
+              <div className="collab-card-body">
+                <dl className="collab-kv">
+                  <div className="collab-kv-row"><dt>安装 ID</dt><dd><code>{item.id}</code></dd></div>
+                  <div className="collab-kv-row"><dt>租户 / 账号</dt><dd><code>{item.tenantId}</code> · <code>{item.accountId}</code>（修订 {item.revision}）</dd></div>
+                </dl>
+
+                {inbound.length > 0 && (
+                  <div className="collab-field">
+                    <span className="collab-hint">消息接收与同步</span>
+                    <div className="collab-channel-cap-grid">
+                      {inbound.map(([feature, state]) => (
+                        <div key={feature} className="collab-cap-chip">
+                          <span title={channelFeatureLabels[feature] ?? feature}>{channelFeatureLabels[feature] ?? feature}</span>
+                          <span className={`collab-cap-state is-${state}`}>{capabilityStateLabels[state] ?? state}</span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {outbound.length > 0 && (
+                  <div className="collab-field">
+                    <span className="collab-hint">外发与群组能力</span>
+                    <div className="collab-channel-cap-grid">
+                      {outbound.map(([feature, state]) => (
+                        <div key={feature} className="collab-cap-chip">
+                          <span title={channelFeatureLabels[feature] ?? feature}>{channelFeatureLabels[feature] ?? feature}</span>
+                          <span className={`collab-cap-state is-${state}`}>{capabilityStateLabels[state] ?? state}</span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {(() => {
+                  const itemBindings = bindings.filter(b => b.installationId === item.id);
+                  if (!itemBindings.length) return null;
+                  return (
+                    <div className="collab-field">
+                      <div className="collab-field-head">
+                        <span className="collab-hint">已绑定的外部群组 / 端点</span>
+                        <span className="collab-counter">{itemBindings.length} 项</span>
+                      </div>
+                      <div className="collab-list">
+                        {itemBindings.map(entry => (
+                          <div key={entry.id} className="collab-list-row">
+                            <div className="collab-list-row-main">
+                              <div className="collab-list-row-title">
+                                <strong>{entry.kind === "direct" ? "私聊" : "群聊"} · {entry.roomId}</strong>
+                                {entry.inbound && <span className="collab-badge is-ok">收消息</span>}
+                                {entry.outbound && <span className="collab-badge is-info">发消息</span>}
+                              </div>
+                              <span className="collab-list-row-sub">
+                                协作会话：<code>{entry.conversationId}</code>
+                                {entry.threadId ? ` · 话题 ${entry.threadId}` : ""}
+                              </span>
+                            </div>
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              disabled={!canWrite || busy}
+                              onClick={() => { void unbindEndpoint(entry); }}
+                            >
+                              解除绑定
+                            </Button>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                })()}
+              </div>
+            </section>
+          );
+        })}
+        <p className="collab-hint">会话与平台端点的绑定由渠道适配器建立；实际外发状态以消息投递回执为准。</p>
+      </div>
+    );
   }
 
   function renderBody(): ReactNode {
@@ -1041,41 +1865,131 @@ export default function CollaborationConfiguration({
     return renderChannels();
   }
 
-  return <Dialog open onOpenChange={next => { if (!next) onClose(); }}>
-    <DialogContent className="collaboration-dialog">
-      <DialogHeader>
-        <DialogTitle>{heading}</DialogTitle>
-        <DialogDescription>{description}</DialogDescription>
-      </DialogHeader>
-      <div className="collaboration-scroll">
-        {!canWrite && <p role="status">当前身份对该工作区只读，只能查看配置。</p>}
-        {loadError
-          ? <div>
-            <p role="alert">{loadError}</p>
-            <Button type="button" variant="ghost" onClick={() => setReload(value => value + 1)}>重新读取</Button>
+  const isWide = screen === "role" || mode === "roles" || mode === "channels";
+
+  return (
+    <Dialog open onOpenChange={next => { if (!next) onClose(); }}>
+      <DialogContent className={`collab-dialog${isWide ? " is-wide" : ""}`}>
+        <DialogHeader className="collab-dialog-header">
+          <div className="collab-dialog-header-row">
+            <span className="collab-dialog-header-icon">{headerIcon}</span>
+            <DialogTitle>{heading}</DialogTitle>
           </div>
-          : loading ? <p role="status">正在读取配置…</p> : renderBody()}
-        {actionError && <p role="alert">{actionError}</p>}
-      </div>
-      <DialogFooter>
-        <Button type="button" variant="ghost" disabled={busy}
-          onClick={screen === "role" ? backToMain : onClose}>
-          {screen === "role" ? "返回" : mode === "project" || mode === "channels" || mode === "roles" ? "关闭" : "取消"}
-        </Button>
-        {screen === "role" && draft && <Button type="button" disabled={!canWrite || busy} onClick={() => { void saveRole(); }}>
-          {busy ? "保存中…" : "保存角色"}
-        </Button>}
-        {screen === "main" && mode === "create" && <Button type="button" disabled={!canWrite || busy || loading}
-          onClick={() => { void createConversation(); }}>{busy ? "创建中…" : "创建会话"}</Button>}
-        {screen === "main" && mode === "invite" && conversation?.kind !== "direct"
-          && <Button type="button" disabled={!canWrite || busy || loading}
-            onClick={() => { void inviteMembers(); }}>{busy ? "邀请中…" : "邀请所选成员"}</Button>}
-        {screen === "main" && mode === "roles" && <Button type="button" disabled={!canWrite || busy}
-          onClick={openNewRole}>新建角色</Button>}
-        {screen === "main" && mode === "project" && <Button type="button"
-          disabled={!canWrite || busy || loading || !environment || modeDraft === environment.mode}
-          onClick={() => { void saveEnvironment(); }}>{busy ? "保存中…" : "保存环境"}</Button>}
-      </DialogFooter>
-    </DialogContent>
-  </Dialog>;
+          <DialogDescription>{description}</DialogDescription>
+        </DialogHeader>
+
+        {screen === "role" && draft && (
+          <div className="collab-tabs" role="tablist" aria-label="角色配置分区">
+            <button
+              type="button"
+              role="tab"
+              className="collab-tab-btn"
+              aria-selected={roleTab === "basic"}
+              onClick={() => setRoleTab("basic")}
+            >
+              <Bot size={13} aria-hidden="true" />
+              <span>基础与提示词</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              className="collab-tab-btn"
+              aria-selected={roleTab === "model"}
+              onClick={() => setRoleTab("model")}
+            >
+              <Cpu size={13} aria-hidden="true" />
+              <span>模型与推理</span>
+              <span className="collab-tab-pill">{draft.modelId ? "指定" : "默认"}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              className="collab-tab-btn"
+              aria-selected={roleTab === "tools"}
+              onClick={() => setRoleTab("tools")}
+            >
+              <Wrench size={13} aria-hidden="true" />
+              <span>工具与权限</span>
+              <span className="collab-tab-pill">
+                {draft.inheritTools ? "继承" : `${draft.tools.length} 项`}
+              </span>
+            </button>
+          </div>
+        )}
+
+        <div className="collab-dialog-body">
+          {!canWrite && (
+            <div className="collab-callout" role="status">
+              <Info aria-hidden="true" />
+              <span>当前身份对该工作区为只读权限，仅可查看配置。</span>
+            </div>
+          )}
+          {loadError ? (
+            <div className="collab-callout is-danger" role="alert">
+              <AlertCircle aria-hidden="true" />
+              <div style={{ display: "grid", gap: "8px", flex: 1 }}>
+                <span>{loadError}</span>
+                <div>
+                  <Button type="button" size="sm" variant="outline" onClick={() => setReload(value => value + 1)}>
+                    重新读取
+                  </Button>
+                </div>
+              </div>
+            </div>
+          ) : loading ? (
+            <p className="collab-hint" role="status">正在读取配置…</p>
+          ) : (
+            renderBody()
+          )}
+          {actionError && (
+            <div className="collab-callout is-danger" role="alert">
+              <AlertCircle aria-hidden="true" />
+              <span>{actionError}</span>
+            </div>
+          )}
+        </div>
+
+        <DialogFooter className="collab-dialog-footer">
+          <Button
+            type="button"
+            variant="ghost"
+            disabled={busy}
+            onClick={screen === "role" ? backToMain : onClose}
+          >
+            {screen === "role" ? "返回" : mode === "project" || mode === "channels" || mode === "roles" ? "关闭" : "取消"}
+          </Button>
+          {screen === "role" && draft && (
+            <Button type="button" disabled={!canWrite || busy} onClick={() => { void saveRole(); }}>
+              {busy ? "保存中…" : "保存角色"}
+            </Button>
+          )}
+          {screen === "main" && mode === "create" && (
+            <Button type="button" disabled={!canWrite || busy || loading} onClick={() => { void createConversation(); }}>
+              {busy ? "创建中…" : "创建会话"}
+            </Button>
+          )}
+          {screen === "main" && mode === "invite" && conversation?.kind !== "direct" && (
+            <Button type="button" disabled={!canWrite || busy || loading} onClick={() => { void inviteMembers(); }}>
+              {busy ? "邀请中…" : "邀请所选成员"}
+            </Button>
+          )}
+          {screen === "main" && mode === "roles" && (
+            <Button type="button" disabled={!canWrite || busy} onClick={openNewRole}>
+              <Plus aria-hidden="true" />
+              新建角色
+            </Button>
+          )}
+          {screen === "main" && mode === "project" && (
+            <Button
+              type="button"
+              disabled={!canWrite || busy || loading || !environment || modeDraft === environment.mode}
+              onClick={() => { void saveEnvironment(); }}
+            >
+              {busy ? "保存中…" : "保存环境"}
+            </Button>
+          )}
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
 }

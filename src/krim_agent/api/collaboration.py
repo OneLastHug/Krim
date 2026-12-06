@@ -227,6 +227,33 @@ def mount_collaboration(
             expected_version=body.expected_version,
         )
 
+    @router.get("/subagent-profiles")
+    async def list_subagent_profiles(request: Request, workspace_id: str) -> Any:
+        actor = principal(request)
+        actor.member(workspace_id)
+        application = getattr(request.app.state, "application", None)
+        subagents = getattr(application, "subagents", None)
+        config = getattr(subagents, "configuration", None)
+        if config is None:
+            return {"enabled": False, "default_profile": None, "items": []}
+        items = [
+            {
+                "name": name,
+                "model": profile.model,
+                "provider": profile.provider,
+                "workspace": profile.workspace,
+                "max_depth": profile.max_depth,
+                "tools": list(profile.tools) if profile.tools is not None else None,
+                "structured_output": profile.structured_output,
+            }
+            for name, profile in sorted(config.profiles.items())
+        ]
+        return {
+            "enabled": bool(config.enabled),
+            "default_profile": config.default_profile,
+            "items": items,
+        }
+
     @router.post("/conversations")
     async def create_conversation(
         request: Request,
@@ -251,11 +278,33 @@ def mount_collaboration(
             principal(request), workspace_id, after_id=after_id, limit=limit
         )
 
+    @router.get("/conversations/summaries")
+    async def list_conversation_summaries(
+        request: Request,
+        workspace_id: str,
+        after_id: str = "",
+        limit: int = Query(default=100, ge=1, le=200),
+    ) -> Any:
+        items = await current(request).conversations.summaries(
+            principal(request), workspace_id, after_id=after_id, limit=limit
+        )
+        return {"items": [item.model_dump(mode="json") for item in items]}
+
     @router.get("/conversations/{conversation_id}")
     async def get_conversation(request: Request, workspace_id: str, conversation_id: str) -> Any:
         return await current(request).conversations.get(
             principal(request), workspace_id, conversation_id
         )
+
+    @router.get("/conversations/{conversation_id}/profiles")
+    async def get_profiles(request: Request, workspace_id: str, conversation_id: str) -> Any:
+        items = await current(request).conversations.profiles(
+            principal(request), workspace_id, conversation_id
+        )
+        return {
+            "conversation_id": conversation_id,
+            "items": [item.model_dump(mode="json") for item in items],
+        }
 
     @router.get("/conversations/{conversation_id}/members")
     async def get_members(request: Request, workspace_id: str, conversation_id: str) -> Any:

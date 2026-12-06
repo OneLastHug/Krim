@@ -25,10 +25,12 @@ from pydantic import JsonValue, ValidationError
 from sqlalchemy import delete, func, insert, select, update
 from sqlalchemy.ext.asyncio import AsyncConnection
 
+from krim_agent.collaboration.contracts import validate_avatar_url
 from krim_agent.contracts import ServiceError, StrictModel, encoded, fingerprint
 from krim_agent.runtime.contracts import settled
 from krim_agent.security import AccessPolicy, Membership, PrincipalContext
 from krim_agent.storage.account_models import (
+    AVATARS_META_ID,
     IDENTITY_META_ID,
     access_keys,
     account_events,
@@ -566,6 +568,48 @@ class IdentityService:
 
     # ---- 读取接口 ----
 
+    async def _avatars_map(self, conn: AsyncConnection) -> dict[str, str]:
+        raw = await conn.scalar(
+            select(account_meta.c.body).where(account_meta.c.id == AVATARS_META_ID)
+        )
+        if not isinstance(raw, dict):
+            return {}
+        return {
+            str(key): str(val)
+            for key, val in raw.items()
+            if isinstance(key, str) and isinstance(val, str) and val
+        }
+
+    async def _set_avatar(
+        self, conn: AsyncConnection, principal_id: str, avatar_url: str | None
+    ) -> bool:
+        existing = await conn.scalar(
+            select(account_meta.c.body).where(account_meta.c.id == AVATARS_META_ID)
+        )
+        avatars = (
+            {
+                str(key): str(val)
+                for key, val in existing.items()
+                if isinstance(key, str) and isinstance(val, str) and val
+            }
+            if isinstance(existing, dict)
+            else {}
+        )
+        current = avatars.get(principal_id)
+        if current == avatar_url:
+            return False
+        if avatar_url is None:
+            avatars.pop(principal_id, None)
+        else:
+            avatars[principal_id] = avatar_url
+        if existing is None:
+            await conn.execute(insert(account_meta).values(id=AVATARS_META_ID, body=avatars))
+        else:
+            await conn.execute(
+                update(account_meta).where(account_meta.c.id == AVATARS_META_ID).values(body=avatars)
+            )
+        return True
+
     async def _account_view(self, conn: AsyncConnection, principal_id: str) -> AccountView:
         row = (
             (await conn.execute(select(accounts).where(accounts.c.principal_id == principal_id)))
@@ -587,9 +631,11 @@ class IdentityService:
         )
         active = [item for item in keys if item["status"] == "active"]
         current = active[-1] if active else (keys[-1] if keys else None)
+        avatar_url = (await self._avatars_map(conn)).get(principal_id)
         return AccountView(
             principal_id=row["principal_id"],
             display_name=row["display_name"],
+            avatar_url=avatar_url,
             status=row["status"],
             platform_role=row["platform_role"],
             generation=row["authorization_generation"],
@@ -629,6 +675,7 @@ class IdentityService:
             return ProfileView(
                 principal_id=view.principal_id,
                 display_name=view.display_name,
+                avatar_url=view.avatar_url,
                 status=view.status,
                 platform_role=view.platform_role,
                 generation=view.generation,
@@ -920,6 +967,13 @@ class IdentityService:
         ):
             raise ServiceError("permission_denied", 403)
         display = None if body.display_name is None else _display_name(body.display_name)
+        avatar_requested = body.avatar_url is not None
+        avatar_value: str | None = None
+        if avatar_requested:
+            try:
+                avatar_value = validate_avatar_url(body.avatar_url)
+            except ValueError:
+                raise ServiceError("invalid_input", 422) from None
         target_state = self._accounts.get(principal_id)
         if target_state is None:
             invalidate, mutation_action = True, "update"
@@ -961,7 +1015,12 @@ class IdentityService:
                 changes["status"] = body.status
             if body.platform_role is not None and body.platform_role != row["platform_role"]:
                 changes["platform_role"] = body.platform_role
-            if changes:
+            avatar_changed = (
+                await self._set_avatar(conn, principal_id, avatar_value)
+                if avatar_requested
+                else False
+            )
+            if changes or avatar_changed:
                 admin_loginable = (
                     row["platform_role"] == "platform_admin" and row["status"] == "active"
                 )
@@ -1000,16 +1059,19 @@ class IdentityService:
                 conn, state.principal_id, generation=actor.generation, admin=admin_check
             )
 
+        update_extras: dict[str, JsonValue] = {
+            "display_name": display,
+            "status": body.status,
+            "platform_role": body.platform_role,
+            "expected_revision": body.expected_revision,
+        }
+        if avatar_requested:
+            update_extras["avatar_url"] = avatar_value
         result = await self._submit(
             action="update",
             actor_id=state.principal_id,
             target=principal_id,
-            extras={
-                "display_name": display,
-                "status": body.status,
-                "platform_role": body.platform_role,
-                "expected_revision": body.expected_revision,
-            },
+            extras=update_extras,
             request_key=_request_key(request_key),
             perform=perform,
             rebuild=rebuild,
