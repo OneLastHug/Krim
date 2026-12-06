@@ -1,6 +1,6 @@
 // peer workspace 合同测试：覆盖 review/artifact/action/file 解析的身份校验、
 // patch/outcome 结构解析、nullable 骨架与客户端真实 HTTP 路径、请求体透传与本地拒绝。
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   parsePeerWorkspaceAction,
   parsePeerWorkspaceArtifactDetail,
@@ -8,6 +8,7 @@ import {
   parsePeerWorkspaceReview,
 } from "../src/lib/peer-workspace-contracts";
 import {
+  readPeerWorkspaceReview,
   readPeerWorkspaceFile,
   requestPeerWorkspaceAction,
   selectPeerWorkspace,
@@ -20,6 +21,8 @@ vi.mock("../src/api", async (importOriginal) => ({
 }));
 
 const HEX = "ab".repeat(32);
+
+beforeEach(() => requestMock.mockReset());
 
 function patchFixture(): Record<string, unknown> {
   return {
@@ -112,6 +115,39 @@ function filePageFixture(): Record<string, unknown> {
 const REVIEW_EXPECTED = { conversationId: "conv-1", agentId: "agent-1", deliveryId: "delivery-1" };
 
 describe("peer workspace 合同", () => {
+  it.each([
+    "00000000-0000-4000-8000-000000000001",
+    "agent-00000000-0000-4000-8000-000000000001",
+    "role-00000000-0000-4000-8000-000000000001",
+    "a".repeat(128),
+  ])("工作区读取和模式选择接受合法角色标识 %s", async agentId => {
+    const fixture = reviewFixture();
+    const selection = fixture.selection as Record<string, unknown>;
+    selection.agent_id = agentId;
+    requestMock.mockResolvedValueOnce(fixture);
+    await readPeerWorkspaceReview("key-1", "ws-1", "conv-1", agentId, "delivery-1");
+    expect(requestMock).toHaveBeenLastCalledWith(
+      `/v2/workspaces/ws-1/collaboration/conversations/conv-1/agents/${agentId}/workspace-review?delivery_id=delivery-1`,
+      "key-1", undefined, undefined,
+    );
+    const body = { request_key: "rk-select", expected_revision: 2, mode: "auto" as const, reason: "核对角色标识" };
+    requestMock.mockResolvedValueOnce(selection);
+    await selectPeerWorkspace("key-1", "ws-1", "conv-1", agentId, body);
+    expect(requestMock).toHaveBeenLastCalledWith(
+      `/v2/workspaces/ws-1/collaboration/conversations/conv-1/agents/${agentId}/workspace`,
+      "key-1", body, undefined, "PUT",
+    );
+  });
+
+  it("角色标识超过后端长度上限时不发送工作区请求", async () => {
+    const agentId = "a".repeat(129);
+    await expect(readPeerWorkspaceReview("key-1", "ws-1", "conv-1", agentId)).rejects.toThrow();
+    await expect(selectPeerWorkspace("key-1", "ws-1", "conv-1", agentId, {
+      request_key: "rk-select", expected_revision: 0, mode: "auto", reason: "核对上限",
+    })).rejects.toThrow();
+    expect(requestMock).not.toHaveBeenCalled();
+  });
+
   it("review 解析保留能力、preparation 与 action 绑定", () => {
     const review = parsePeerWorkspaceReview(reviewFixture(), REVIEW_EXPECTED);
     expect(review.delivery_id).toBe("delivery-1");

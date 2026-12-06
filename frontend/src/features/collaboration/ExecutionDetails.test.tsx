@@ -197,6 +197,49 @@ test("run_id 为 null 时先经 turn 解析，能力请求携带解析出的运�
   expect(body().textContent).not.toContain("dev_shell");
 });
 
+test("网页创建的角色能够读取工作区并启用当前运行的审批与停止", async () => {
+  const agentId = "agent-00000000-0000-4000-8000-000000000001";
+  const original = mockFetch();
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input instanceof Request ? input.url : input);
+    if (url.includes("/deliveries?")) return { ok: true, status: 200, json: async () => [
+      capturedDelivery("d-live", agentId, "running", "sess-live", "turn-live"),
+    ] };
+    return original(input, init);
+  }));
+  await render({ memberId: agentId });
+  expect(urls(`/agents/${agentId}/workspace-review`)).toHaveLength(1);
+  const buttons = Array.from(body().querySelectorAll("button"));
+  expect(buttons.find(button => button.textContent?.trim() === "允许一次")?.disabled).toBe(false);
+  expect(buttons.find(button => button.textContent?.trim() === "停止执行")?.disabled).toBe(false);
+});
+
+test("网页创建但尚未执行的角色仍可读取工作区和选择工作模式", async () => {
+  const agentId = "agent-00000000-0000-4000-8000-000000000001";
+  const original = mockFetch();
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input instanceof Request ? input.url : input);
+    if (url.includes("/deliveries?")) return { ok: true, status: 200, json: async () => [] };
+    if (url.includes("/workspace-review")) {
+      const response = await original(input, init);
+      const payload = await response.json() as Record<string, unknown>;
+      return { ...response, json: async () => ({
+        ...payload, project_access: "write",
+        capabilities: { ...(payload.capabilities as Record<string, unknown>), can_select: true },
+      }) };
+    }
+    return original(input, init);
+  }));
+  await render({ memberId: agentId });
+  expect(urls(`/agents/${agentId}/workspace-review`)).toHaveLength(1);
+  expect(body().textContent).toContain("该成员还没有已启动的执行记录。");
+  expect(body().textContent).not.toContain("读取失败，请刷新");
+  const modeButton = Array.from(body().querySelectorAll("button"))
+    .find(button => button.textContent?.trim() === "工作模式");
+  expect(modeButton?.disabled).toBe(false);
+  expect(calls.some(call => call.url.includes("/execution-environment"))).toBe(false);
+});
+
 test("多条执行记录可切换且只取所选投递的 turn 与运行", async () => {
   await render();
   const select = body().querySelector<HTMLSelectElement>("#collab-execution-select");

@@ -65,7 +65,7 @@ export async function readPeerWorkspaceReview(
   signal?: AbortSignal,
 ): Promise<PeerWorkspaceReview> {
   const path = collaborationBase(workspaceId, conversationId)
-    + "/agents/" + pathId(agentId, 36) + "/workspace-review";
+    + "/agents/" + pathId(agentId, 128) + "/workspace-review";
   const suffix = deliveryId === undefined ? "" : "?delivery_id=" + pathId(deliveryId, 256);
   return parsePeerWorkspaceReview(await request(path + suffix, apiKey, undefined, signal), {
     conversationId, agentId, deliveryId: deliveryId ?? null,
@@ -140,7 +140,7 @@ export async function selectPeerWorkspace(
     invalid("peer workspace 来源消息无效");
   }
   const path = collaborationBase(workspaceId, conversationId)
-    + "/agents/" + pathId(agentId, 36) + "/workspace";
+    + "/agents/" + pathId(agentId, 128) + "/workspace";
   return parsePeerWorkspaceSelection(await request(path, apiKey, body, undefined, "PUT"), { conversationId, agentId });
 }
 
