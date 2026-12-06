@@ -80,10 +80,11 @@ const lastSegment = (path: string) => path.split("/").at(-1) ?? path;
 
 const EMPTY_TABS: WorkTab[] = [];
 
-export function DevelopmentPanel({ chat, apiKey, active, fence, development, dark, context, subagents, onContextTrace, onMaximizedChange }: {
+export function DevelopmentPanel({ chat, apiKey, active, fence, development, dark, context, subagents, onContextTrace, onMaximizedChange, onChooseProject }: {
   chat: SessionState; apiKey: string; active: boolean; fence: { current: number };
   subagents?: SubagentsState;
   development?: DevelopmentState; dark?: boolean; context?: SessionContextState; onContextTrace?: () => void; onMaximizedChange?: (maximized: boolean) => void;
+  onChooseProject?: (projectId: string) => void;
 }) {
   const fallbackDev = useDevelopment(chat, apiKey, active && !development, fence);
   const dev = development ?? fallbackDev;
@@ -139,7 +140,7 @@ export function DevelopmentPanel({ chat, apiKey, active, fence, development, dar
     setSlots([EMPTY_TABS, EMPTY_TABS]); setActiveTabs([null, null]); setSplit(false); setActiveSlot(0);
     setDialog(null); setAddMenuSlot(null);
   }, [identity]);
-  const projectId = dev.binding?.project_id ?? null;
+  const projectId = dev.projectId;
 
   const filesTab = useCallback((): WorkTab => ({ id: "project-files", type: "document", title: "项目文件", path: null }), []);
   function addTab(tab: WorkTab, slot = activeSlot) {
@@ -391,7 +392,7 @@ export function DevelopmentPanel({ chat, apiKey, active, fence, development, dar
         if (chat.session) addTab({ id: "aux:" + chat.session.id, type: "aux", title: chat.session.title, sessionId: chat.session.id }, target);
       }}>辅助会话</button>
     </PopoverMenu>
-    <DevelopmentDialogs dialog={dialog} onClose={() => setDialog(null)} dev={dev} chat={chat} apiKey={apiKey}
+    <DevelopmentDialogs dialog={dialog} onClose={() => setDialog(null)} onSelectProject={() => setDialog({ kind: "project" })} onChooseProject={onChooseProject} dev={dev} chat={chat} apiKey={apiKey}
       projectId={projectId} project={dev.project} environmentState={environmentState} onInspectConnection={connection => setDialog({ kind: "connection", connection })} />
   </div>;
 }
@@ -704,8 +705,9 @@ function AuxView({ chat, apiKey, sessionId, onComing }: {
   </article>;
 }
 
-function DevelopmentDialogs({ dialog, onClose, dev, chat, apiKey, projectId, project, environmentState, onInspectConnection }: {
+function DevelopmentDialogs({ dialog, onClose, onSelectProject, onChooseProject, dev, chat, apiKey, projectId, project, environmentState, onInspectConnection }: {
   dialog: PanelDialog | null; onClose: () => void; dev: DevelopmentState;
+  onSelectProject: () => void; onChooseProject?: (projectId: string) => void;
   chat: SessionState; apiKey: string; projectId: string | null; project: SandboxProject | null;
   environmentState: EnvironmentState | null; onInspectConnection: (connection: McpConnection) => void;
 }) {
@@ -716,8 +718,8 @@ function DevelopmentDialogs({ dialog, onClose, dev, chat, apiKey, projectId, pro
         <p className="g-answer">{dialog.label}暂未开放。</p>
         <div className="dev-dialog-footer"><DialogClose render={<Button variant="ghost" size="sm" />}>知道了</DialogClose></div>
       </>}
-      {dialog?.kind === "environment" && <EnvironmentDialogBody dev={dev} project={project} projectId={projectId} environmentState={environmentState} onClose={onClose} />}
-      {dialog?.kind === "project" && <ProjectDialogBody dev={dev} apiKey={apiKey} projectId={projectId} workspace={chat.workspace} onClose={onClose} />}
+      {dialog?.kind === "environment" && <EnvironmentDialogBody dev={dev} project={project} projectId={projectId} environmentState={environmentState} onClose={onClose} onSelectProject={onSelectProject} />}
+      {dialog?.kind === "project" && <ProjectDialogBody dev={dev} apiKey={apiKey} projectId={projectId} workspace={chat.workspace} onClose={onClose} onChoose={onChooseProject} />}
       {dialog?.kind === "secrets" && <SecretsDialogBody dev={dev} projectId={projectId} />}
       {dialog?.kind === "context" && <ContextDialogBody chat={chat} />}
       {dialog?.kind === "tool" && <ToolDialogBody tool={dialog.tool} />}
@@ -727,9 +729,9 @@ function DevelopmentDialogs({ dialog, onClose, dev, chat, apiKey, projectId, pro
   </Dialog>;
 }
 
-function EnvironmentDialogBody({ dev, project, environmentState, onClose }: {
+function EnvironmentDialogBody({ dev, project, environmentState, onClose, onSelectProject }: {
   dev: DevelopmentState; project: SandboxProject | null; projectId: string | null;
-  environmentState: EnvironmentState | null; onClose: () => void;
+  environmentState: EnvironmentState | null; onClose: () => void; onSelectProject: () => void;
 }) {
   const [confirmStop, setConfirmStop] = useState(false);
   const busy = dev.preparing || dev.stopping;
@@ -739,6 +741,7 @@ function EnvironmentDialogBody({ dev, project, environmentState, onClose }: {
       <DialogTitle>项目环境</DialogTitle>
       <DialogDescription>{project ? project.title : "请先绑定项目。"}</DialogDescription>
     </DialogHeader>
+    {dev.notice && <p className="g-error" role="status">{dev.notice}</p>}
     {project ? <>
       <dl className="g-description-list">
         <dt>状态</dt><dd>{environmentRowLabel(environmentState)}</dd>
@@ -756,6 +759,7 @@ function EnvironmentDialogBody({ dev, project, environmentState, onClose }: {
     </> : <p className="g-empty">绑定项目后即可准备开发环境。</p>}
     <div className="dev-dialog-footer">
       <Button variant="ghost" size="sm" onClick={onClose}>关闭</Button>
+      {!project && <Button size="sm" disabled={!dev.canWrite} onClick={onSelectProject}>选择项目</Button>}
       {project && dev.canWrite && !confirmStop && (environmentState === "ready"
         ? <Button variant="outline" size="sm" disabled={busy} onClick={() => setConfirmStop(true)}>停止环境</Button>
         : transitional
@@ -824,6 +828,9 @@ export function ProjectDialogBody({ dev, apiKey, projectId, workspace, onClose, 
       <DialogDescription>{onChoose ? "选择新会话使用的开发项目。" : "为这段会话绑定开发项目。"}</DialogDescription>
     </DialogHeader>
     {error && <p className="g-error" role="status">{error}</p>}
+    {!onChoose && dev.notice && <p className="g-error" role="status">{dev.notice}</p>}
+    {!onChoose && !dev.canWrite && <p className="g-empty" role="status">{dev.ready ? "此会话当前只读，请恢复会话或新建任务后绑定项目。" : "请先连接账号，再为新任务选择项目。"}</p>}
+    {!onChoose && projectId && selected === projectId && <p className="g-empty" role="status">当前会话已绑定此项目；准备环境请打开“Linux 容器”。</p>}
     <div className="g-project-options question-options" role="radiogroup" aria-label="选择项目">
       {(page ?? []).map(item => <label className="g-project-option question-option" key={item.project_id}>
         <input type="radio" name="dev-project" value={item.project_id} checked={selected === item.project_id}
@@ -848,7 +855,7 @@ export function ProjectDialogBody({ dev, apiKey, projectId, workspace, onClose, 
       <Button variant="ghost" size="sm" onClick={onClose}>关闭</Button>
       <Button size="sm" disabled={dev.busy || (onChoose ? !selected || !canCreate : selected === projectId || !dev.canWrite)} onClick={() => {
         if (onChoose && selected) { onChoose(selected); onClose(); }
-        else void dev.bindProject(selected).then(onClose);
+        else void dev.bindProject(selected).then(bound => { if (bound) onClose(); });
       }}>{onChoose ? "使用项目" : "绑定项目"}</Button>
     </div>
   </>;

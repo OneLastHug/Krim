@@ -6,6 +6,7 @@ import Configuration from "./Configuration";
 let root: Root, host: HTMLDivElement;
 let room: { id: string; kind: string; title: string; revision: number; project_id: string | null };
 let failure: "unknown" | "busy" | null;
+let environmentReady: boolean;
 const writes: { path: string; body: Record<string, unknown> }[] = [];
 const changed = vi.fn();
 const reply = (body: unknown, status = 200) => new Response(JSON.stringify(body), {
@@ -16,7 +17,7 @@ const project = { project_id: "project", environment_id: "environment", principa
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   room = { id: "room", kind: "group", title: "Team", revision: 1, project_id: null };
-  failure = null; writes.length = 0; changed.mockReset();
+  failure = null; environmentReady = false; writes.length = 0; changed.mockReset();
   host = document.createElement("div"); document.body.append(host); root = createRoot(host);
   vi.stubGlobal("fetch", vi.fn(async (input: string | URL | Request, options: RequestInit = {}) => {
     const path = String(input);
@@ -26,10 +27,10 @@ beforeEach(() => {
       if (failure === "busy") return reply({ error: { code: "workspace_busy" } }, 409);
       room = { ...room, project_id: String(body.project_id), revision: 2 }; return reply(room);
     }
-    if (options.method === "POST") { writes.push({ path, body: JSON.parse(String(options.body)) }); return reply({ state: "ready" }); }
+    if (options.method === "POST") { writes.push({ path, body: JSON.parse(String(options.body)) }); environmentReady = true; return reply({ state: "ready" }); }
     if (path.endsWith("/conversations/room")) return reply(room);
     if (path.startsWith("/v2/me/sandbox/projects?")) return reply({ items: [project], total: 1, offset: 0, limit: 100 });
-    if (path.endsWith("/execution-environment")) return reply({ project_id: "project", mode: "sandbox", revision: 0, resolved: null, unavailable_reason: "environment_project_not_ready" });
+    if (path.endsWith("/execution-environment")) return reply({ project_id: "project", mode: "sandbox", revision: 0, resolved: environmentReady ? { kind: "sandbox", mode: "sandbox", selection_source: "project", reason: "脚本沙箱" } : null, unavailable_reason: environmentReady ? null : "environment_project_not_ready" });
     return reply({ error: { code: "not_found" } }, 404);
   }));
 });
@@ -71,4 +72,7 @@ test("环境准备使用原有项目接口，不创建 Code 会话", async () =>
   expect(writes).toHaveLength(1);
   expect(writes[0]!.path).toBe("/v2/me/sandbox/projects/project/provision");
   expect(writes.some(write => write.path.endsWith("/sessions"))).toBe(false);
+  expect(changed).toHaveBeenCalledWith();
+  expect(document.body.textContent).toContain("项目执行环境已就绪");
+  expect(document.body.textContent).toContain("当前群聊已绑定此项目");
 });

@@ -95,7 +95,7 @@ function noticeFor(error: unknown): string {
     ? error.message : "读取失败，请刷新";
 }
 
-export function useDevelopment(chat: SessionState, apiKey: string, active: boolean, fence: { current: number }) {
+export function useDevelopment(chat: SessionState, apiKey: string, active: boolean, fence: { current: number }, draftProjectId: string | null = null) {
   const [binding, setBinding] = useState<SessionBinding | null>(null);
   const [project, setProject] = useState<SandboxProject | null>(null);
   const [environment, setEnvironment] = useState<EnvironmentView | null>(null);
@@ -116,7 +116,7 @@ export function useDevelopment(chat: SessionState, apiKey: string, active: boole
   };
   const identity = JSON.stringify([
     chat.actor?.principal_id ?? null, chat.actor?.generation ?? null, chat.workspace, chat.id,
-    chat.session?.target_key ?? null, apiKey, active, fence.current,
+    chat.session?.target_key ?? null, chat.id ? null : draftProjectId, apiKey, active, fence.current,
   ]);
   const identityRef = useRef(identity); identityRef.current = identity;
   const chatRef = useRef(chat); chatRef.current = chat;
@@ -145,32 +145,37 @@ export function useDevelopment(chat: SessionState, apiKey: string, active: boole
     secretRevisions.current.clear();
     const current = capture();
     // 鉴权以 chat.ready/actor 为准（legacy/local 可用空密钥），不以字符串非空为准。
-    if (!active || !chat.actor || !chat.id) return () => controller.abort();
+    if (!active || !chat.ready || !chat.actor || (!chat.id && !draftProjectId)) return () => controller.abort();
     const reloadWrites = () => {
       try {
         return readDevWrites(localStorage).filter(item =>
           item.principal_id === chat.actor!.principal_id && item.generation === chat.actor!.generation
-          && item.workspace_id === chat.workspace && item.session_id === chat.id);
+          && item.workspace_id === chat.workspace && item.session_id === chat.id
+          && (chat.id !== "" || item.project_id === draftProjectId));
       } catch { setNotice("无法读取未确认请求"); return []; }
     };
     setWrites(reloadWrites());
     // 绑定/项目/环境、工具目录、账号连接三条链路独立加载；任一失败不影响其余。
     async function loadProject() {
-      const rawBinding = parseBinding(await request(
-        `/v2/me/sandbox/sessions/${encodeURIComponent(chat.id)}/project`, apiKey, undefined, controller.signal));
-      if (!current()) return;
-      if (rawBinding.session_id !== chat.id || rawBinding.workspace_id !== chat.workspace) throw new Error("绑定身份不匹配");
-      setBinding(rawBinding);
-      if (!rawBinding.project_id) return;
+      let projectId = draftProjectId;
+      if (chat.id) {
+        const rawBinding = parseBinding(await request(
+          `/v2/me/sandbox/sessions/${encodeURIComponent(chat.id)}/project`, apiKey, undefined, controller.signal));
+        if (!current()) return;
+        if (rawBinding.session_id !== chat.id || rawBinding.workspace_id !== chat.workspace) throw new Error("绑定身份不匹配");
+        setBinding(rawBinding);
+        projectId = rawBinding.project_id;
+      }
+      if (!projectId) return;
       const rawProject = parseProject(await request(
-        `/v2/me/sandbox/projects/${encodeURIComponent(rawBinding.project_id)}`, apiKey, undefined, controller.signal));
+        `/v2/me/sandbox/projects/${encodeURIComponent(projectId)}`, apiKey, undefined, controller.signal));
       if (!current()) return;
-      if (rawProject.project_id !== rawBinding.project_id) throw new Error("项目身份不匹配");
+      if (rawProject.project_id !== projectId || rawProject.workspace_id !== chat.workspace) throw new Error("项目身份不匹配");
       setProject(rawProject);
       try {
-        const rawEnvironment = parseEnvironment(await request(ENVIRONMENT_PATH(rawBinding.project_id), apiKey, undefined, controller.signal));
+        const rawEnvironment = parseEnvironment(await request(ENVIRONMENT_PATH(projectId), apiKey, undefined, controller.signal));
         if (!current()) return;
-        if (rawEnvironment.project_id !== rawBinding.project_id) throw new Error("环境身份不匹配");
+        if (rawEnvironment.project_id !== projectId) throw new Error("环境身份不匹配");
         setEnvironment(rawEnvironment);
       } catch (error) {
         if (!current()) return;
@@ -232,31 +237,32 @@ export function useDevelopment(chat: SessionState, apiKey: string, active: boole
     return !!value.ready && !!value.actor
       && intent.principal_id === value.actor.principal_id
       && intent.generation === value.actor.generation
-      && intent.workspace_id === value.workspace && intent.session_id === value.id;
+      && intent.workspace_id === value.workspace && intent.session_id === value.id
+      && (value.id !== "" || intent.project_id === draftProjectId);
   }
   // 绑定项目：已有同 scope 未确认记录时先查回执而非用新键重复提交；提交前账本先行。
-  async function bindProject(projectId: string | null) {
+  async function bindProject(projectId: string | null): Promise<boolean> {
     const value = chatRef.current;
-    if (!value.ready || !value.actor || !value.id || !value.session) return;
-    if (!value.canWrite || value.session.status !== "open") { setNotice("当前身份无权执行此操作"); return; }
+    if (!value.ready || !value.actor || !value.id || !value.session) return false;
+    if (!value.canWrite || value.session.status !== "open") { setNotice("当前身份无权执行此操作"); return false; }
     const marker = "bind:" + value.actor.principal_id + ":" + value.id;
-    if (flights.current.has(marker)) return;
+    if (flights.current.has(marker)) return false;
     try {
       const pending = findPendingWrite(readDevWrites(localStorage), "bind-project", {
         principal_id: value.actor.principal_id, generation: value.actor.generation,
         workspace_id: value.workspace, session_id: value.id,
       });
-      if (pending) { void recoverPending(pending); setNotice("上一次绑定结果未确认，正在查找"); return; }
-    } catch (error) { setNotice(noticeFor(error)); return; }
+      if (pending) { void recoverPending(pending); setNotice("上一次绑定结果未确认，正在查找"); return false; }
+    } catch (error) { setNotice(noticeFor(error)); return false; }
     const current = capture();
     let attemptedKey: string | null = null;
     flight(marker, true);
     try {
       const fresh = parseBinding(await request(
         `/v2/me/sandbox/sessions/${encodeURIComponent(value.id)}/project`, apiKey));
-      if (!current()) return;
+      if (!current()) return false;
       if (fresh.session_id !== value.id || fresh.workspace_id !== value.workspace) throw new Error("绑定身份不匹配");
-      if (fresh.project_id === projectId) { setBinding(fresh); return; }
+      if (fresh.project_id === projectId) { setBinding(fresh); return true; }
       const requestKey = crypto.randomUUID();
       const target = `/v2/me/sandbox/sessions/${encodeURIComponent(value.id)}/project`;
       const body = {
@@ -274,7 +280,7 @@ export function useDevelopment(chat: SessionState, apiKey: string, active: boole
       persistWrites(ledger);
       attemptedKey = requestKey;
       const raw = parseBinding(await request(target, apiKey, body, undefined, "PUT"));
-      if (!current()) return;
+      if (!current()) return false;
       if (raw.session_id !== value.id || raw.workspace_id !== value.workspace) throw new Error("绑定身份不匹配");
       persistWrites(readDevWrites(localStorage).filter(item => item.request_key !== requestKey));
       setBinding(raw);
@@ -282,20 +288,22 @@ export function useDevelopment(chat: SessionState, apiKey: string, active: boole
       window.dispatchEvent(new CustomEvent("krim:sidebar-changed", { detail: { principal: value.actor.principal_id, workspace: value.workspace } }));
       reload();
       value.refresh();
+      return true;
     } catch (error) {
-      if (!current()) return;
+      if (!current()) return false;
       if (attemptedKey && bindingRejected(error)) {
         try { persistWrites(readDevWrites(localStorage).filter(item => item.request_key !== attemptedKey)); }
-        catch { setNotice("无法清理已拒绝请求，请检查本机存储后重新读取"); return; }
+        catch { setNotice("无法清理已拒绝请求，请检查本机存储后重新读取"); return false; }
       }
       if (error instanceof TypeError) setNotice("绑定结果未知；已保留请求记录，可在信息栏查找结果");
       else setNotice(noticeFor(error));
+      return false;
     } finally { flight(marker, false); }
   }
   // 准备环境：已有同 scope 未确认记录时先查回执；request_key 先入账本。返回是否已确认提交成功。
   async function prepareEnvironment(): Promise<boolean> {
     const value = chatRef.current;
-    const projectId = binding?.project_id;
+    const projectId = value.id ? binding?.project_id : draftProjectId;
     if (!value.ready || !value.actor || !projectId) return false;
     if (!value.canWrite) { setNotice("当前身份无权执行此操作"); return false; }
     const marker = "prepare:" + value.actor.principal_id + ":" + projectId;
@@ -349,7 +357,7 @@ export function useDevelopment(chat: SessionState, apiKey: string, active: boole
   }
   async function stopEnvironment() {
     const value = chatRef.current;
-    const projectId = binding?.project_id;
+    const projectId = value.id ? binding?.project_id : draftProjectId;
     if (!value.ready || !value.actor || !projectId) return;
     if (!value.canWrite) { setNotice("当前身份无权执行此操作"); return; }
     const marker = "stop:" + value.actor.principal_id + ":" + projectId;
@@ -514,17 +522,18 @@ export function useDevelopment(chat: SessionState, apiKey: string, active: boole
     try { persistWrites(readDevWrites(localStorage).filter(item => item.request_key !== intent.request_key)); }
     catch (error) { setNotice(noticeFor(error)); }
   }
-  const ready = !!chat.ready && chat.id !== "";
-  const canWrite = !!chat.canWrite && !!chat.session && chat.session.status === "open";
+  const projectId = chat.id ? binding?.project_id ?? null : draftProjectId;
+  const ready = !!chat.ready && (chat.id !== "" || projectId !== null);
+  const canWrite = !!chat.ready && !!chat.canWrite && (!chat.id || !!chat.session && chat.session.status === "open");
   const canApprove = !!chat.canApprove && canWrite;
   const actorKey = chat.actor?.principal_id ?? "";
   return {
-    binding, project, environment, tools, connections, notice, writes, secretRefs, ready,
+    binding, projectId, project, environment, tools, connections, notice, writes, secretRefs, ready,
     canWrite, canApprove,
     busy: flightCount > 0,
     pendingBind: flights.current.has("bind:" + actorKey + ":" + chat.id),
-    preparing: !!binding?.project_id && flights.current.has("prepare:" + actorKey + ":" + binding.project_id),
-    stopping: !!binding?.project_id && flights.current.has("stop:" + actorKey + ":" + binding.project_id),
+    preparing: !!projectId && flights.current.has("prepare:" + actorKey + ":" + projectId),
+    stopping: !!projectId && flights.current.has("stop:" + actorKey + ":" + projectId),
     reload, dismissNotice: () => setNotice(null),
     bindProject, prepareEnvironment, stopEnvironment, writeSecret,
     recoverPending, discardPending,

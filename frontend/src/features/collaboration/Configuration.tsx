@@ -870,7 +870,7 @@ export default function CollaborationConfiguration({
       const base = executionMode === "development" ? "/v2/me/development/projects" : "/v2/me/sandbox/projects";
       await request(`${base}/${encodeURIComponent(boundProject)}/${executionMode === "development" ? "prepare" : "provision"}`, apiKey, body);
       if (!mounted()) return;
-      preparation.current = null; setReload(value => value + 1); onChanged(conversation.id);
+      preparation.current = null; setReload(value => value + 1); onChanged();
     });
   }
   async function saveProject() {
@@ -1697,6 +1697,7 @@ export default function CollaborationConfiguration({
         <ChevronDown aria-hidden="true" />
       </div>
       <p className="collab-hint">仅管理者可在群聊空闲时绑定或切换。历史执行保留原项目，后续任务使用新项目。</p>
+      {conversation.projectId && projectId === conversation.projectId && <p className="collab-hint">当前群聊已绑定此项目，无需重复绑定；请在下方查看或准备执行环境。</p>}
       <Button variant="outline" disabled={!canWrite || busy || !projectId || projectId === conversation.projectId} onClick={() => void saveProject()}>{busy ? "正在保存…" : conversation.projectId ? "切换项目" : "绑定项目"}</Button>
     </div> : null;
     if (!conversation.projectId) {
@@ -1753,6 +1754,7 @@ export default function CollaborationConfiguration({
                 <Button variant="outline" disabled={!canWrite || busy} onClick={() => void prepareProjectEnvironment()}>{busy ? "正在准备…" : "准备项目环境"}</Button>
               </div>
             )}
+            {resolved && !environment?.unavailableReason && <p className="collab-hint" role="status">项目执行环境已就绪。后续新任务使用就绪环境，历史运行保留原有配置。</p>}
           </div>
         </div>
 

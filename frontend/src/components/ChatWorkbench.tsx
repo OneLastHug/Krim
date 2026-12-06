@@ -35,7 +35,8 @@ const chatPath = (workspace: string, sessionId: string) => "/v2/workspaces/" + e
 export function ChatWorkbench({ theme, apiKey, active, fence, onLegacy, onConnect, onIdentity, onChatState, onTrace, onSelection }: { theme?: DisplayTheme; apiKey: string; active: boolean; fence: { current: number }; onLegacy: (value: boolean) => void; onConnect: () => void; onIdentity?: (actor: Actor | null, error: string, sourceKey: string) => void; onChatState?: (chat: SessionState, sourceKey: string) => void; onTrace?: (workspace: string, sessionId: string, turnId: string, page?: "runs" | "context") => void; onSelection?: (sessionId: string) => void }) {
   const chat = useSession(apiKey, active, fence, onLegacy);
   const context = useSessionContext(chat, apiKey, active);
-  const development = useDevelopment(chat, apiKey, active, fence);
+  const [projects, setProjects] = useState<SandboxProject[]>([]), [newProject, setNewProject] = useState("");
+  const development = useDevelopment(chat, apiKey, active, fence, newProject || null);
   const subagents = useSubagents({ chat, apiKey, active, fence });
   const navigationSessions = chat.ready ? chat.list : EMPTY_SESSION_LIST;
   const navigationControls = chat.pendingControls.map(value => `${value.body.request_key}:${value.rejected}`).join("|");
@@ -52,7 +53,7 @@ export function ChatWorkbench({ theme, apiKey, active, fence, onLegacy, onConnec
   const gateways = useModelGateways();
   // 新会话模型覆盖：null 表示跟随账号默认；显式 GatewaySelection 随 create 冻结。
   const [newSelection, setNewSelection] = useState<GatewaySelection | null>(null);
-  const [projects, setProjects] = useState<SandboxProject[]>([]), [newProject, setNewProject] = useState(""), [group, setGroup] = useState<string>();
+  const [group, setGroup] = useState<string>();
   const [startNotice, setStartNotice] = useState("");
   const canDevelop = chat.actor?.target_keys?.includes("target-development") === true;
   const accountScope = JSON.stringify([apiKey, chat.actor?.principal_id, chat.actor?.generation, chat.workspace]);
@@ -81,6 +82,12 @@ export function ChatWorkbench({ theme, apiKey, active, fence, onLegacy, onConnec
     window.addEventListener("krim:new-session", onNew);
     return () => window.removeEventListener("krim:new-session", onNew);
   }, [chat.actor?.principal_id, chat.actor?.generation, chat.workspace]);
+  function chooseProject(projectId: string) {
+    setNewProject(projectId); setGroup(undefined);
+    void fetchProjectsPage(apiKey).then(value => {
+      if (liveScope.current === accountScope) setProjects(value.items.filter(project => project.workspace_id === chat.workspace));
+    }).catch(error => { if (liveScope.current === accountScope) setStartNotice(chatReason(error)); });
+  }
   function leavePendingTask() {
     if (!chat.ready || !chat.actor) return;
     const identity = chat.actor;
@@ -212,8 +219,8 @@ export function ChatWorkbench({ theme, apiKey, active, fence, onLegacy, onConnec
         <DialogHeader><DialogTitle>移除这条待确认记录？</DialogTitle><DialogDescription>只删除本机的待确认记录，不会取消服务端可能已经接收的任务。移除后，这条记录将不再提供原请求找回入口。</DialogDescription></DialogHeader>
         <DialogFooter><Button variant="outline" onClick={() => setDiscarding(null)}>保留记录</Button><Button variant="destructive" disabled={!chat.ready || !!discarding && chat.posting(discarding)} onClick={confirmDiscard}>确认移除</Button></DialogFooter>
       </DialogContent></Dialog>
-      <Dialog open={projectPickerOpen} onOpenChange={setProjectPickerOpen}><DialogContent className="new-session-project-dialog" aria-label="选择新会话项目" aria-describedby={undefined}><ProjectDialogBody key={accountScope} dev={development} apiKey={apiKey} projectId={newProject || null} workspace={chat.workspace} canCreate={chat.canWrite} onClose={() => setProjectPickerOpen(false)} onChoose={id => { setNewProject(id); setGroup(undefined); void fetchProjectsPage(apiKey).then(value => { if (liveScope.current === accountScope) setProjects(value.items.filter(project => project.workspace_id === chat.workspace)); }).catch(error => { if (liveScope.current === accountScope) setStartNotice(chatReason(error)); }); }}/></DialogContent></Dialog>
+      <Dialog open={projectPickerOpen} onOpenChange={setProjectPickerOpen}><DialogContent className="new-session-project-dialog" aria-label="选择新会话项目" aria-describedby={undefined}><ProjectDialogBody key={accountScope} dev={development} apiKey={apiKey} projectId={newProject || null} workspace={chat.workspace} canCreate={chat.canWrite} onClose={() => setProjectPickerOpen(false)} onChoose={chooseProject}/></DialogContent></Dialog>
     </section>
-    <DevelopmentPanel key={JSON.stringify([chat.actor?.principal_id, chat.actor?.generation, chat.workspace, chat.id])} chat={chat} apiKey={apiKey} active={active} fence={fence} development={development} subagents={subagents} onMaximizedChange={setWorkMaximized} dark={theme === "dark"} context={context} onContextTrace={() => { if (context.turnId && chat.id) onTrace?.(chat.workspace, chat.id, context.turnId, "context"); }}/>
+    <DevelopmentPanel key={JSON.stringify([chat.actor?.principal_id, chat.actor?.generation, chat.workspace, chat.id])} chat={chat} apiKey={apiKey} active={active} fence={fence} development={development} onChooseProject={!chat.id && canDevelop ? chooseProject : undefined} subagents={subagents} onMaximizedChange={setWorkMaximized} dark={theme === "dark"} context={context} onContextTrace={() => { if (context.turnId && chat.id) onTrace?.(chat.workspace, chat.id, context.turnId, "context"); }}/>
   </section>;
 }

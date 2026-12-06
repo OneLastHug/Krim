@@ -47,6 +47,44 @@ async function openMorePopover() { await act(async () => (document.querySelector
 // 连接入口在侧栏账号菜单：账号菜单 → 「切换账号」→ Dialog（登录先 GET /v2/me 验证再应用）。
 async function openAccountMenu() { await act(async () => (document.querySelector('[aria-label="账号菜单"]') as HTMLButtonElement).click()); await until(() => expect(document.querySelector(".popover-menu[aria-label='账号菜单']")).toBeTruthy()); }
 
+test.each(["右侧信息栏", "消息栏", "新任务卡片"])("%s 可在创建会话前选择项目并准备环境，三个入口共享真实状态", async entry => {
+  const previousWidth = window.innerWidth;
+  window.innerWidth = 1440;
+  const project = { project_id: "draft-project", environment_id: "sandbox-env", principal_id: "local", workspace_id: "local", title: "草稿图床项目", generation: 0, status: "unprovisioned", created_at: 1, updated_at: 1 };
+  const environment = { owner_id: "local", project_id: project.project_id, environment_id: "draft-env", generation: 1, state: "ready" };
+  let prepared = false;
+  override = (path, options) => {
+    if (path === "/v2/me") return json({ principal_id: "local", generation: 1, legacy: true, target_keys: ["target-development"], workspaces: [{ workspace_id: "local", role: "admin", approve: true }] });
+    if (path === "/v2/me/sandbox/projects?offset=0&limit=100") return json({ items: [project], total: 1, offset: 0, limit: 100 });
+    if (path === "/v2/me/sandbox/projects/draft-project") return json(project);
+    if (path === "/v2/me/development/projects/draft-project/environment") return prepared ? json(environment) : json({ error: { code: "not_found" } }, 404);
+    if (path === "/v2/me/development/projects/draft-project/prepare" && options.method === "POST") { prepared = true; return json(environment); }
+    return undefined;
+  };
+  try {
+    await act(async () => root.render(<StrictMode><App /></StrictMode>));
+    await until(() => expect((container.querySelector('.empty-setup-card[data-kind="project"]') as HTMLButtonElement)?.disabled).toBe(false));
+    const selector = entry === "右侧信息栏" ? '.g-info [title="项目"]' : '.empty-setup-card[data-kind="project"]';
+    await act(async () => (entry === "消息栏" ? button("选择项目") : container.querySelector<HTMLButtonElement>(selector)!).click());
+    await until(() => expect(document.querySelector('input[name="dev-project"][value="draft-project"]')).toBeTruthy());
+    await act(async () => (document.querySelector('input[name="dev-project"][value="draft-project"]') as HTMLInputElement).click());
+    expect(button("使用项目").disabled).toBe(false);
+    await act(async () => button("使用项目").click());
+    await until(() => expect(container.querySelector(`.g-info [title="${project.title}"]`)?.textContent).toContain(project.title));
+    expect(container.querySelector('.empty-setup-card[data-kind="project"]')?.textContent).toContain(project.title);
+    expect(calls.filter(call => call.method !== "GET")).toEqual([]);
+    expect(calls.some(call => call.path.includes("/sandbox/sessions/"))).toBe(false);
+    await act(async () => container.querySelector<HTMLButtonElement>('.g-info [title="Linux 容器"]')!.click());
+    await until(() => expect(button("准备环境").disabled).toBe(false));
+    await act(async () => button("准备环境").click());
+    await until(() => expect(document.querySelector('[role="dialog"]')?.textContent).toContain("已就绪"));
+    expect(container.querySelector('.g-info [title="Linux 容器"]')?.textContent).toContain("已就绪");
+    expect(calls.filter(call => call.method !== "GET").map(call => call.path)).toEqual(["/v2/me/development/projects/draft-project/prepare"]);
+    expect(new URL(location.href).searchParams.has("session")).toBe(false);
+    expect(localStorage.getItem("krim.development.writes/1")).toBe("[]");
+  } finally { window.innerWidth = previousWidth; }
+});
+
 test("侧栏会话只展示标题，不再渲染或朗读创建时间", async () => {
   history.replaceState({}, "", "/ui/?view=chat&workspace=local&session=A");
   override = path => path === "/v2/workspaces/local/sessions?limit=50" ? json([session()]) : undefined;
