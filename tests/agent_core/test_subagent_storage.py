@@ -23,6 +23,7 @@ from krim_agent.storage.interaction_models import CHILD_INTERACTION_TABLE_NAMES
 from krim_agent.storage.model_gateway_models import MODEL_GATEWAY_TABLE_NAMES
 from krim_agent.storage.models import metadata, sessions
 from krim_agent.storage.peer_workspace_models import PEER_WORKSPACE_TABLE_NAMES
+from krim_agent.storage.session_origins import ORIGIN_TABLE_NAMES
 from krim_agent.storage.sqlite import SCHEMA_VERSION, SQLiteStore
 from krim_agent.storage.subagent_budget_models import BUDGET_TABLE_NAMES
 from krim_agent.storage.subagent_models import SUBAGENT_TABLE_NAMES
@@ -84,6 +85,7 @@ def downgrade_to_19(path):
             | RESOURCE_HOST_TABLE_NAMES | EXECUTION_TABLE_NAMES
             | EXECUTION_ENVIRONMENT_TABLE_NAMES | PEER_WORKSPACE_TABLE_NAMES
             | CHILD_INTERACTION_TABLE_NAMES
+            | ORIGIN_TABLE_NAMES
         ):
             conn.execute(f'DROP TABLE "{name}"')
         # schema22 增量：模型网关配置域三表；回降 <=21 必须先删除。

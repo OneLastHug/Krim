@@ -17,14 +17,18 @@ from krim_agent.storage.collaboration_resource_models import COLLABORATION_RESOU
 from krim_agent.storage.execution_environment_models import (
     EXECUTION_ENVIRONMENT_TABLE_NAMES,
 )
+from krim_agent.storage.interaction_models import CHILD_INTERACTION_TABLE_NAMES
 from krim_agent.storage.models import metadata, sessions
 from krim_agent.storage.observation_outbox import create_schema
+from krim_agent.storage.peer_workspace_models import PEER_WORKSPACE_TABLE_NAMES
+from krim_agent.storage.session_origins import ORIGIN_TABLE_NAMES
 from krim_agent.storage.sqlite import APPLICATION_ID, SCHEMA_VERSION, SQLiteStore
 
 NEW_TABLES = (
     COLLABORATION_TABLE_NAMES | COLLABORATION_RESOURCE_TABLE_NAMES | CHANNEL_TABLE_NAMES
     | RESOURCE_HOST_TABLE_NAMES | EXECUTION_TABLE_NAMES
     | EXECUTION_ENVIRONMENT_TABLE_NAMES
+    | PEER_WORKSPACE_TABLE_NAMES | CHILD_INTERACTION_TABLE_NAMES | ORIGIN_TABLE_NAMES
 )
 
 
@@ -94,7 +98,9 @@ async def test_schema23_24_readonly_and_upgrade_keep_original_runs(tmp_path: Pat
     run, _ = await store.begin(RunRequest(text="preserve", request_key="legacy23"), {})
     await store.close()
     with sqlite3.connect(path) as conn:
-        for name in sorted(EXECUTION_TABLE_NAMES | EXECUTION_ENVIRONMENT_TABLE_NAMES):
+        for name in sorted(EXECUTION_TABLE_NAMES | EXECUTION_ENVIRONMENT_TABLE_NAMES
+                           | PEER_WORKSPACE_TABLE_NAMES | CHILD_INTERACTION_TABLE_NAMES
+                           | ORIGIN_TABLE_NAMES):
             conn.execute(f'DROP TABLE "{name}"')
         if version == 23:
             conn.execute("DROP TABLE collaboration_resource_stop_proofs")

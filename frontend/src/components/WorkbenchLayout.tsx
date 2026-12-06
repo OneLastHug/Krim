@@ -91,7 +91,7 @@ export function WorkbenchLayout({ collaboration, collaborationTitle, collaborati
   }, [snapshotScope, chat?.ready]);
   function openCreate(groupId?: string) {
     if (collaboration) { if (collaboration.canCreate) { collaboration.create(); setNavOpen(false); } return; }
-    if (!chat?.ready || !chat.canWrite || chat.creating || chat.newPending) return;
+    if (!chat?.ready || !chat.canWrite) return;
     beforeSessionSelect?.(chat.workspace, "");
     chat.select(chat.workspace, "");
     window.dispatchEvent(new CustomEvent("krim:new-session", { detail: { principal: chat.actor?.principal_id, generation: chat.actor?.generation, workspace: chat.workspace, group: groupId } }));

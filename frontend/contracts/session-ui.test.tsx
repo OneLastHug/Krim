@@ -76,6 +76,32 @@ test("真实App StrictMode对话入口零自动POST，新建仅由显式操作",
   await until(() => expect(new URL(location.href).searchParams.get("session")).toBe("A"));
 });
 
+test("旧创建结果未知不锁新建入口，新草稿使用独立请求键且保留旧请求", async () => {
+  const base = "/v2/workspaces/local/sessions";
+  let attempts = 0;
+  override = (path, options) => {
+    if (path === base && options.method === "POST" && ++attempts === 1) return Promise.reject(new TypeError("response lost"));
+    return undefined;
+  };
+  await act(async () => root.render(<App />));
+  await until(() => expect(createButton().disabled).toBe(false));
+  await act(async () => createButton().click());
+  const firstDraft = new URL(location.href).searchParams.get("draft");
+  await type("chat-prompt", "旧任务");
+  await act(async () => button("发送").click());
+  await until(() => expect(readIntents(localStorage)).toHaveLength(1));
+  const original = readIntents(localStorage)[0]!;
+  await act(async () => createButton().click());
+  expect(new URL(location.href).searchParams.get("draft")).not.toBe(firstDraft);
+  expect((document.getElementById("chat-prompt") as HTMLTextAreaElement).value).toBe("");
+  await type("chat-prompt", "新任务");
+  await act(async () => button("发送").click());
+  await until(() => expect(calls.filter(call => call.path === base && call.method === "POST")).toHaveLength(2));
+  const creations = calls.filter(call => call.path === base && call.method === "POST");
+  expect((creations[0]!.body as { request_key: string }).request_key).not.toBe((creations[1]!.body as { request_key: string }).request_key);
+  expect(readIntents(localStorage)).toContainEqual(original);
+});
+
 test("会话响应兼容null消息上限和旧整数，并拒绝无效值", () => {
   for (const max_messages of [null, 2, 256]) {
     const value = session();

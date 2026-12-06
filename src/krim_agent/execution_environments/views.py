@@ -208,7 +208,12 @@ async def session_capabilities(app: Any, principal: Any, workspace: str, session
             supported_project.append(spec.name)
             if facts["project_id"] is None:
                 reason = "project_not_associated"
+            elif frozen is not None and frozen.get("identity", {}).get("discussion_only") is True:
+                reason = frozen.get("unavailable") or "environment_not_ready"
         reason = reason or ceiling_reason(spec, agent, grant)
+        if (frozen is not None and frozen.get("identity", {}).get("discussion_only") is True
+                and spec.name in {"spawn_agent", "send_message"}):
+            reason = frozen.get("unavailable") or "environment_not_ready"
         if spec.name.startswith("memory_") and not facts["memory_enabled"]:
             reason = reason or "feature_not_enabled"
         if spec.name == "view_image" and not (

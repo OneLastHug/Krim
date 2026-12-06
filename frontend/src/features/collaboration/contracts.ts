@@ -76,6 +76,7 @@ export type Delivery = {
   target: { agent_id: string };
   status: string;
   reply_message_id: string | null;
+  code?: string | null;
 };
 
 export type MessageOrigin = {

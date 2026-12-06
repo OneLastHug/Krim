@@ -25,6 +25,7 @@ from .account_models import IDENTITY_META_ID, account_meta, account_workspaces, 
 from .models import sessions
 from .project_membership_models import project_memberships
 from .sandbox_models import sandbox_projects, sandbox_session_bindings
+from .session_origins import code_sessions
 from .sessions import read
 from .sidebar_models import session_sidebars
 
@@ -148,6 +149,7 @@ async def _project_facts(
     conn: AsyncConnection,
     workspace: str,
     principal_id: str,
+    schema_version: int,
 ) -> tuple[dict[str, str], dict[str, str | None]]:
     """Read authoritative bindings and ACLs in the same snapshot as the layout."""
     project_rows = (
@@ -176,6 +178,7 @@ async def _project_facts(
     )
     # Match the session list's schema19+ owner scope, including administrators.
     query = query.where(sessions.c.owner_id == principal_id)
+    query = query.where(code_sessions(schema_version))
     rows = (await conn.execute(query.order_by(sessions.c.created_at, sessions.c.id))).all()
     actual = dict(rows)
     # A bound session may never be rendered as unbound because its project was hidden.
@@ -379,6 +382,7 @@ async def get(
                 conn,
                 workspace,
                 principal.principal_id,
+                store.schema_version,
             )
             return _project_document(stored, projects, actual)
         # 读路径按当前角色筛选失效/不可见引用（降权后旧布局仍可读、可改存）：
@@ -460,6 +464,7 @@ async def put(
                 conn,
                 workspace,
                 principal.principal_id,
+                store.schema_version,
             )
             if any(group.id not in projects for group in body.groups):
                 raise ServiceError("not_found", 404)

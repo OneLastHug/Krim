@@ -7,13 +7,13 @@ from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import Field, field_validator, model_validator
-from sqlalchemy import func, insert, select, tuple_, update
+from sqlalchemy import func, insert, or_, select, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from krim_agent.collaboration.agents import ActorValidator
 from krim_agent.collaboration.contracts import Key, ParticipantRef
 from krim_agent.collaboration.repository import CollaborationRepository, new_id, participant_key
-from krim_agent.contracts import ServiceError, StrictModel
+from krim_agent.contracts import ServiceError, StrictModel, fingerprint
 from krim_agent.security import PrincipalContext
 from krim_agent.storage.account_models import AVATARS_META_ID, account_meta, accounts
 from krim_agent.storage.channel_models import (
@@ -551,6 +551,140 @@ class ConversationService:
                     return conversation_view(conv)
                 return None
 
+            return await self.store.work_read(read)
+
+        return await self.store.work_write(operation, confirm)
+
+    async def set_project(
+        self, actor: PrincipalContext, workspace_id: str, conversation_id: str,
+        project_id: str, *, expected_revision: int, request_key: str,
+    ) -> ConversationView:
+        from krim_agent.storage.collaboration_execution_models import (
+            execution_deliveries,
+            execution_segments,
+            execution_threads,
+        )
+        from krim_agent.storage.collaboration_resource_models import collaboration_resource_requests
+        from krim_agent.storage.models import turns
+        from krim_agent.storage.peer_workspace_models import (
+            peer_workspace_actions,
+            peer_workspace_preparations,
+        )
+        from krim_agent.storage.session_origins import collab_project_changes
+        from krim_agent.storage.subagent_models import (
+            subagent_child_runs,
+            subagent_tasks,
+            subagent_trees,
+        )
+        from krim_agent.subagents.types import ACTIVE_TASK_STATUS
+
+        if self.store.schema_version < 29:
+            raise ServiceError("schema_upgrade_required")
+        digest = fingerprint({"project_id": project_id, "expected_revision": expected_revision})
+
+        async def replay(conn: AsyncConnection, conv: Any) -> ConversationView | None:
+            saved = (await conn.execute(select(collab_project_changes).where(
+                collab_project_changes.c.conversation_id == conversation_id,
+                collab_project_changes.c.request_key == request_key,
+            ))).mappings().first()
+            if saved is None:
+                return None
+            if saved["principal_id"] != actor.principal_id or saved["request_hash"] != digest:
+                raise ServiceError("key_conflict")
+            return ConversationView.model_validate(saved["result"])
+
+        async def operation(conn: AsyncConnection) -> ConversationView:
+            conv = await self._authorized(conn, actor, workspace_id, conversation_id, manage=True)
+            if self.validate_project is None:
+                raise ServiceError("permission_denied", 403)
+            await self.validate_project(conn, actor, project_id, workspace_id)
+            previous = await replay(conn, conv)
+            if previous is not None:
+                return previous
+            if conv["kind"] != "group":
+                raise ServiceError("invalid_input", 422)
+            if conv["revision"] != expected_revision:
+                raise ServiceError("revision_conflict", 409)
+            linked_segments = select(execution_segments.c.id).join(
+                execution_threads, execution_threads.c.id == execution_segments.c.thread_id,
+            ).where(execution_threads.c.conversation_id == conversation_id)
+            linked_sessions = select(execution_segments.c.session_id).where(
+                execution_segments.c.id.in_(linked_segments),
+            )
+            linked_runs = select(turns.c.run_id).where(
+                turns.c.session_id.in_(linked_sessions),
+            ).union(select(subagent_child_runs.c.run_id).where(
+                subagent_child_runs.c.owner_session_id.in_(linked_sessions),
+            ))
+            checks = [
+                select(collaboration_resource_requests.c.id).where(
+                    collaboration_resource_requests.c.owner_run_id.in_(linked_runs),
+                    collaboration_resource_requests.c.status.not_in(("released", "cancelled")),
+                ),
+                select(collab_deliveries.c.id).where(
+                    collab_deliveries.c.conversation_id == conversation_id,
+                    collab_deliveries.c.status.not_in(("completed", "failed", "cancelled")),
+                ),
+                select(execution_deliveries.c.delivery_id).where(
+                    execution_deliveries.c.segment_id.in_(linked_segments),
+                    execution_deliveries.c.status == "active",
+                ),
+                select(execution_threads.c.id).where(
+                    execution_threads.c.conversation_id == conversation_id,
+                    execution_threads.c.preparing_until > time.time(),
+                ),
+                select(turns.c.id).where(
+                    turns.c.session_id.in_(select(execution_segments.c.session_id).where(
+                        execution_segments.c.id.in_(linked_segments),
+                    )), turns.c.status.in_(("queued", "running")),
+                ),
+                select(peer_workspace_preparations.c.id).where(
+                    peer_workspace_preparations.c.segment_id.in_(linked_segments),
+                    or_(peer_workspace_preparations.c.state.in_(("pending", "unknown")),
+                        peer_workspace_preparations.c.active_action_id.is_not(None)),
+                ),
+                select(subagent_tasks.c.id).join(
+                    subagent_trees, subagent_trees.c.id == subagent_tasks.c.tree_id,
+                ).where(
+                    subagent_trees.c.session_id.in_(select(execution_segments.c.session_id).where(
+                        execution_segments.c.id.in_(linked_segments),
+                    )), subagent_tasks.c.status.in_(ACTIVE_TASK_STATUS),
+                ),
+                select(peer_workspace_actions.c.id).where(
+                    peer_workspace_actions.c.preparation_id.in_(
+                        select(peer_workspace_preparations.c.id).where(
+                            peer_workspace_preparations.c.segment_id.in_(linked_segments),
+                        ),
+                    ), peer_workspace_actions.c.state.in_(("accepted", "unknown")),
+                ),
+            ]
+            if conv["project_id"] != project_id:
+                for check in checks:
+                    if await conn.scalar(check.exists().select()):
+                        raise ServiceError("workspace_busy", 409)
+                await conn.execute(update(collab_conversations).where(
+                    collab_conversations.c.id == conversation_id,
+                ).values(project_id=project_id, revision=conv["revision"] + 1))
+                await self.repository.event_in_transaction(
+                    conn, conversation_id, "project.changed", {"project_id": project_id},
+                )
+            result = conversation_view(await self.repository.conversation_in_transaction(
+                conn, conversation_id,
+            ))
+            await conn.execute(insert(collab_project_changes).values(
+                conversation_id=conversation_id, request_key=request_key,
+                principal_id=actor.principal_id, request_hash=digest,
+                project_id=project_id, result=result.model_dump(mode="json"),
+                created_at=time.time(),
+            ))
+            return result
+
+        async def confirm() -> ConversationView | None:
+            async def read(conn: AsyncConnection) -> ConversationView | None:
+                conv = await self._authorized(
+                    conn, actor, workspace_id, conversation_id, manage=True,
+                )
+                return await replay(conn, conv)
             return await self.store.work_read(read)
 
         return await self.store.work_write(operation, confirm)

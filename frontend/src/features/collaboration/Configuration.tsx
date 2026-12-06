@@ -369,6 +369,7 @@ const reasonLabels: Record<string, string> = {
   permission_denied: "当前身份无权执行此操作",
   revision_conflict: "记录已被更新，请重新读取后再试",
   key_conflict: "原请求内容冲突，请查找原请求",
+  workspace_busy: "群聊仍有待处理或运行中的任务，请结束任务后再切换项目",
   invalid_input: "输入不符合接口要求",
   not_found: "未找到记录",
 };
@@ -513,18 +514,20 @@ export default function CollaborationConfiguration({
           if (!current()) return;
           setAgents(agentList);
         } else if (mode === "project") {
-          const room = parseConversation(await get(roomPath(workspace, roomId)));
+          const [roomRaw, projectPage] = await Promise.all([
+            get(roomPath(workspace, roomId)),
+            get("/v2/me/sandbox/projects?offset=0&limit=100"),
+          ]);
+          const room = parseConversation(roomRaw);
           if (!current()) return;
           setConversation(room);
+          setProjectId(room.projectId ?? "");
+          setProjects(parseProjectsPage(projectPage).items.filter(project => project.workspace_id === workspace));
           if (room.projectId) {
             const base = `/v2/workspaces/${encodeURIComponent(workspace)}/projects/${encodeURIComponent(room.projectId)}`;
-            const [environmentRaw, projectPage] = await Promise.all([
-              get(`${base}/execution-environment`),
-              get("/v2/me/sandbox/projects?offset=0&limit=100"),
-            ]);
+            const environmentRaw = await get(`${base}/execution-environment`);
             if (!current()) return;
             setEnvironment(parseEnvironment(environmentRaw));
-            setProjects(parseProjectsPage(projectPage).items);
           }
         } else {
           const [raw, bindingsRaw] = await Promise.all([
@@ -851,6 +854,35 @@ export default function CollaborationConfiguration({
       if (!mounted()) return;
       setEnvironment(refreshed);
       onChanged();
+    });
+  }
+
+  const projectChange = useRef<{ identity: string; body: { project_id: string; expected_revision: number; request_key: string } } | null>(null);
+  const preparation = useRef<{ identity: string; request_key: string } | null>(null);
+  async function prepareProjectEnvironment() {
+    if (!canWrite || !conversation?.projectId || !environment || busy) return;
+    const boundProject = conversation.projectId;
+    const executionMode = environment.mode === "development" ? "development" : "sandbox";
+    const identity = JSON.stringify([scope, boundProject, executionMode]);
+    if (preparation.current?.identity !== identity) preparation.current = { identity, request_key: crypto.randomUUID() };
+    const body = { request_key: preparation.current.request_key };
+    await run(async () => {
+      const base = executionMode === "development" ? "/v2/me/development/projects" : "/v2/me/sandbox/projects";
+      await request(`${base}/${encodeURIComponent(boundProject)}/${executionMode === "development" ? "prepare" : "provision"}`, apiKey, body);
+      if (!mounted()) return;
+      preparation.current = null; setReload(value => value + 1); onChanged(conversation.id);
+    });
+  }
+  async function saveProject() {
+    if (!canWrite || !conversation || conversation.kind !== "group" || !projectId || busy) return;
+    await run(async () => {
+      const identity = JSON.stringify([scope, projectId, conversation.revision]);
+      if (projectChange.current?.identity !== identity) projectChange.current = { identity, body: {
+        project_id: projectId, expected_revision: conversation.revision, request_key: crypto.randomUUID(),
+      } };
+      const room = parseConversation(await request(`${roomPath(workspace, roomId)}/project`, apiKey, projectChange.current.body, undefined, "PUT"));
+      if (!mounted()) return;
+      projectChange.current = null; setConversation(room); setReload(value => value + 1); onChanged(room.id);
     });
   }
 
@@ -1655,12 +1687,24 @@ export default function CollaborationConfiguration({
 
   function renderProject(): ReactNode {
     if (!conversation) return null;
+    const picker = conversation.kind === "group" ? <div className="collab-field">
+      <Label htmlFor="collaboration-project-binding">群聊绑定项目</Label>
+      <div className="collab-select-wrap">
+        <select id="collaboration-project-binding" value={projectId} disabled={!canWrite || busy} onChange={event => setProjectId(event.target.value)}>
+          <option value="" disabled>选择项目</option>
+          {projects.map(project => <option key={project.project_id} value={project.project_id}>{project.title}</option>)}
+        </select>
+        <ChevronDown aria-hidden="true" />
+      </div>
+      <p className="collab-hint">仅管理者可在群聊空闲时绑定或切换。历史执行保留原项目，后续任务使用新项目。</p>
+      <Button variant="outline" disabled={!canWrite || busy || !projectId || projectId === conversation.projectId} onClick={() => void saveProject()}>{busy ? "正在保存…" : conversation.projectId ? "切换项目" : "绑定项目"}</Button>
+    </div> : null;
     if (!conversation.projectId) {
       return (
-        <div className="collab-callout">
+        <div className="collab-stack">{picker}<div className="collab-callout">
           <Info aria-hidden="true" />
-          <span>当前会话没有关联项目。项目需在创建会话时绑定，已有会话不支持事后追加项目关联。</span>
-        </div>
+          <span>当前会话没有关联项目，可以讨论；读写项目和运行命令前需要绑定项目并准备环境。</span>
+        </div></div>
       );
     }
     const projectTitle = projects.find(project => project.project_id === conversation.projectId)?.title ?? conversation.projectId;
@@ -1688,6 +1732,7 @@ export default function CollaborationConfiguration({
 
     return (
       <div className="collab-stack">
+        {picker}
         <div className="collab-card">
           <div className="collab-card-head">
             <h3><FolderKanban aria-hidden="true" />{projectTitle}</h3>
@@ -1705,6 +1750,7 @@ export default function CollaborationConfiguration({
               <div className="collab-callout is-warn">
                 <AlertCircle aria-hidden="true" />
                 <span>不可用原因：{reasonLabels[environment.unavailableReason] ?? environment.unavailableReason}</span>
+                <Button variant="outline" disabled={!canWrite || busy} onClick={() => void prepareProjectEnvironment()}>{busy ? "正在准备…" : "准备项目环境"}</Button>
               </div>
             )}
           </div>

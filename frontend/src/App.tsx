@@ -418,7 +418,7 @@ export function App() {
       collaborationActions={agentReady && <>
         {identity && identity.workspaces.length > 1 && <select className="workbench-workspace-select" aria-label="协作工作区" value={agentWorkspace} onChange={event => navigateAgent(event.target.value)}>{identity.workspaces.map(item => <option key={item.workspace_id} value={item.workspace_id}>{workspaceNames[item.workspace_id] ?? item.workspace_id}</option>)}</select>}
         <Button variant="ghost" className="icon-button" aria-label="新建协作会话" title="新建协作会话" disabled={!agentCanWrite} onClick={() => setAgentDialog("create")}><SquarePlus aria-hidden="true"/></Button>
-        {agentRoom?.project_id && <Button variant="ghost" className="icon-button" aria-label="项目执行环境" title="项目执行环境" onClick={() => setAgentDialog("project")}><Folder aria-hidden="true"/></Button>}
+        {agentRoom && <Button variant="ghost" className="icon-button" aria-label="项目执行环境" title={agentRoom.project_id ? "项目执行环境" : "绑定项目"} onClick={() => setAgentDialog("project")}><Folder aria-hidden="true"/></Button>}
         {agentRoom && <Button variant="ghost" className="icon-button" aria-label="查看渠道" title="消息渠道" onClick={() => setAgentDialog("channels")}><Globe aria-hidden="true"/></Button>}
       </>}
       view={mode}

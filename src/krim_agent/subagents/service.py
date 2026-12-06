@@ -1981,7 +1981,16 @@ class SubagentService:
             )
 
         task_id = await self.store.work_read(read)
-        if task_id is None or await self.repository.result(task_id) is not None:
+        if task_id is None:
+            return
+        previous = await self.repository.result(task_id)
+        if previous is not None:
+            settled = await self.repository.settle_result(SettleResult(
+                task_id=task_id, run_id=run_id,
+                stop_reason=previous["stop_reason"], code=previous["code"],
+                output=previous["output"], diagnostics=previous["diagnostics"],
+            ))
+            await self._publish_settled_result(member, task_id, settled)
             return
         saved = await self.store.read_checkpoint(run_id)
         text = ""
@@ -2044,6 +2053,11 @@ class SubagentService:
                 await self.wakeups.close()
                 await self.requests.close()
             raise
+        await self._publish_settled_result(member, task_id, settled)
+
+    async def _publish_settled_result(
+        self, member: dict[str, Any], task_id: str, settled: dict[str, Any],
+    ) -> None:
         settled_task = await self.repository.task(task_id)
         lease_key = settled_task["input"].get("budget_key")
         if isinstance(lease_key, str):

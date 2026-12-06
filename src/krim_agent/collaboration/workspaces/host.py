@@ -791,6 +791,7 @@ class PeerWorkspaceHost:
                 environment="development", model_selection=None,
             ),
             use_default_project=False, resolved_environment=environment,
+            origin="collaboration",
         )
         await self.authorizer.recheck(grant)
 

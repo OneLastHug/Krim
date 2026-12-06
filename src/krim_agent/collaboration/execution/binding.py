@@ -97,9 +97,27 @@ class BindingMixin(AuthorityMixin):
                 raise ServiceError("facts_corrupt")
             # 环境与来源授权在同一事务内解析：项目默认/宿主规则决定，角色名称
             # 与产品入口都不参与。环境身份随后进入分段键，变化即新上下文段。
-            environment = await self.collaboration.environments.decide_in_transaction(
-                conn, principal=actor, project_id=grant.project_id, requested=None,
-            )
+            try:
+                environment = await self.collaboration.environments.decide_in_transaction(
+                    conn, principal=actor, project_id=grant.project_id, requested=None,
+                )
+            except ServiceError as error:
+                if grant.project_id is None or continuation or error.code not in {
+                    "environment_project_not_ready", "environment_not_prepared",
+                    "environment_not_ready", "environment_not_configured",
+                }:
+                    raise
+                environment = await self.collaboration.environments.discussion_in_transaction(
+                    conn, principal=actor, project_id=grant.project_id, unavailable=error.code,
+                )
+            if (environment.kind == "none" and environment.unavailable is not None
+                    and grant.project_id is not None
+                    and environment.identity.get("discussion_only") is not True):
+                environment = await self.collaboration.environments.discussion_in_transaction(
+                    conn, principal=actor, project_id=grant.project_id,
+                    unavailable=environment.unavailable,
+                )
+            discussion_only = environment.identity.get("discussion_only") is True
             body = await conn.scalar(select(collab_agent_versions.c.body).where(
                 collab_agent_versions.c.agent_id == claim.delivery.target.agent_id,
                 collab_agent_versions.c.version == claim.delivery.target.version,
@@ -115,17 +133,20 @@ class BindingMixin(AuthorityMixin):
             selection = await self._workspace_lifecycle().selection(
                 conn, grant, claim.delivery.conversation_id, version.agent.agent_id,
             )
+            if discussion_only:
+                selection = None
             initial_mode = getattr(self, "initial_work_mode_in_transaction", None)
-            if not continuation and initial_mode is not None:
+            if not continuation and initial_mode is not None and not discussion_only:
                 selection = await initial_mode(conn, claim, selection)
             requested_mode = (selection.request.mode if selection is not None
                               else self.collaboration.configuration.default_work_mode)
-            planning = (not continuation and grant.project_id is not None
+            planning = (not discussion_only and not continuation and grant.project_id is not None
                         and grant.requester.kind == "human" and requested_mode == "auto")
-            if (grant.project_id is not None and grant.requester.kind != "human"
+            if (not discussion_only and grant.project_id is not None
+                    and grant.requester.kind != "human"
                     and requested_mode == "auto"):
                 raise ServiceError("workspace_contract_required")
-            effective_mode = ("shared" if planning else
+            effective_mode = ("shared" if planning or discussion_only else
                               selection.request.effective_mode if selection is not None else
                               "isolated" if requested_mode == "isolated" else "shared")
             if effective_mode == "isolated" and (
@@ -374,7 +395,8 @@ class BindingMixin(AuthorityMixin):
             else:
                 intent = record.intent
                 workspace = record.binding
-        elif grant.project_id is not None:
+        elif (grant.project_id is not None
+              and environment.identity.get("discussion_only") is not True):
             decision = await self.collaboration.workspaces.select(
                 WorkspaceRequest(
                     request_key="peer-" + segment_id, project_id=grant.project_id,
@@ -397,6 +419,7 @@ class BindingMixin(AuthorityMixin):
                 title=version.name,
                 project_id=grant.project_id, model_selection=version.model_selection,
             ), use_default_project=False, resolved_environment=environment,
+            origin="collaboration",
         )
         if (self.application.settings.max_input_bytes is not None
                 and len(projection.text.encode()) > self.application.settings.max_input_bytes):
@@ -423,7 +446,8 @@ class BindingMixin(AuthorityMixin):
             selected_now = await self._workspace_lifecycle().selection(
                 conn, grant, claim.delivery.conversation_id, version.agent.agent_id,
             )
-            if selected_now != selection:
+            if (environment.identity.get("discussion_only") is not True
+                    and selected_now != selection):
                 raise ServiceError("revision_conflict")
             if intent is not None and prepared["record"] is None:
                 await self._workspace_lifecycle().create_preparation(

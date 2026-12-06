@@ -10,6 +10,7 @@ from krim_agent.storage.collaboration_execution_models import execution_continua
 from krim_agent.storage.execution_environment_models import EXECUTION_ENVIRONMENT_TABLES
 from krim_agent.storage.interaction_models import CHILD_INTERACTION_TABLES
 from krim_agent.storage.peer_workspace_models import PEER_WORKSPACE_TABLES
+from krim_agent.storage.session_origins import ORIGIN_TABLES
 from krim_agent.storage.sqlite import SCHEMA_VERSION, SQLiteStore
 
 
@@ -29,6 +30,7 @@ async def test_schema25_readonly_then_upgrade_preserves_run_and_starts_with_no_e
         for table in reversed((
             *EXECUTION_ENVIRONMENT_TABLES, *PEER_WORKSPACE_TABLES, *CHILD_INTERACTION_TABLES,
             execution_continuations,
+            *ORIGIN_TABLES,
         )):
             connection.execute('DROP TABLE "' + table.name + '"')
         connection.execute("PRAGMA user_version=25")

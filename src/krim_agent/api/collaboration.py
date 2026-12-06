@@ -72,6 +72,12 @@ class MemberBody(StrictModel):
     status: Literal["active", "paused", "left"] = "active"
 
 
+class ConversationProjectBody(StrictModel):
+    project_id: Key
+    expected_revision: int = Field(ge=1)
+    request_key: Key
+
+
 class TopicBody(StrictModel):
     title: str = Field(min_length=1, max_length=256)
     topic_id: Key | None = None
@@ -305,6 +311,16 @@ def mount_collaboration(
             "conversation_id": conversation_id,
             "items": [item.model_dump(mode="json") for item in items],
         }
+
+    @router.put("/conversations/{conversation_id}/project")
+    async def set_conversation_project(
+        request: Request, workspace_id: str, conversation_id: str,
+        body: ConversationProjectBody,
+    ) -> Any:
+        return await current(request).conversations.set_project(
+            principal(request), workspace_id, conversation_id, body.project_id,
+            expected_revision=body.expected_revision, request_key=body.request_key,
+        )
 
     @router.get("/conversations/{conversation_id}/members")
     async def get_members(request: Request, workspace_id: str, conversation_id: str) -> Any:

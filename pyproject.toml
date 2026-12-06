@@ -99,6 +99,7 @@ only-include = [
   "src/krim_agent/api/session_sidebar.py",
   "src/krim_agent/storage/session_sidebar.py",
   "src/krim_agent/storage/sidebar_models.py",
+  "src/krim_agent/storage/session_origins.py",
   "src/krim_agent/storage/execution_policy_models.py",
   "src/krim_agent/storage/execution_policy.py",
   "src/krim_agent/storage/project_membership_models.py",

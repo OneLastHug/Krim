@@ -72,7 +72,7 @@ export function ChatWorkbench({ theme, apiKey, active, fence, onLegacy, onConnec
         const nextGroup = typeof detail.group === "string" ? detail.group : undefined;
         setGroup(nextGroup);
         // 从某个项目分组新建时，项目选择同步为该组（项目）。
-        if (nextGroup) setNewProject(nextGroup);
+        setNewProject(nextGroup ?? ""); setStarting(null); setStartNotice("");
       }
     };
     window.addEventListener("krim:new-session", onNew);
@@ -153,19 +153,20 @@ export function ChatWorkbench({ theme, apiKey, active, fence, onLegacy, onConnec
     setProjects(previous => [project, ...previous.filter(item => item.project_id !== project.project_id)]);
   }, [accountScope, chat.id, chat.session?.id, development.project?.project_id, development.project?.title, development.binding?.session_id, development.binding?.project_id]);
   const selectedProject = projects.find(project => project.project_id === newProject);
-  const emptyGuide = !chat.session && chat.ready ? <div className="chat-empty-guide">
+  const emptyGuide = !chat.session && chat.ready && !chat.id ? <div className="chat-empty-guide">
     <div><h2>{selectedProject ? `在 ${selectedProject.title} 中开始新任务` : "开始一个新任务"}</h2><p>{canDevelop ? "确认绑定项目与容器状态后直接输入任务，发送首条消息自动创建会话。" : "直接输入任务开始对话；当前接入未开放开发项目。"}</p></div>
     <div className="empty-setup-grid">
       <button type="button" className="empty-setup-card" data-kind="project" disabled={!chat.canWrite || !canDevelop} onClick={() => setProjectPickerOpen(true)}><span className="empty-setup-icon"><Folder aria-hidden="true"/></span><span className="empty-setup-body"><span>绑定项目（点击切换或新建）</span><strong>{selectedProject?.title ?? "选择或新建项目"}</strong><small>{selectedProject ? "发送首条任务后绑定此项目" : "选择当前任务使用的开发项目"}</small></span></button>
       <button type="button" className="empty-setup-card" data-kind="environment" disabled={!chat.ready || !canDevelop} onClick={() => openDevelopmentPanel(chat, "environment")}><span className="empty-setup-icon"><Terminal aria-hidden="true"/></span><span className="empty-setup-body"><span>沙箱与工具就绪状态</span><strong>Linux 容器{development.environment ? ` · ${development.environment.state === "ready" ? "运行中" : "未就绪"}` : ""}</strong><small>会话创建后载入项目环境与可用工具</small></span></button>
     </div>
     <div className="empty-quick-prompts">{[["排查深色主题对比度", "检查 frontend/src 下深色主题对比度不足的状态徽标并给出修复补丁"], ["运行前端契约测试", "运行前端契约测试并汇总失败用例原因"], ["梳理 Trace 返回路由", "梳理 Observability 模块深链返回对话的路由参数"]].map(([label, text]) => <button type="button" className="empty-prompt-pill" key={label} disabled={!chat.canWrite} onClick={() => { chat.edit(text!); document.getElementById("chat-prompt")?.focus(); }}>{label}</button>)}</div>
-  </div> : undefined;
+  </div> : chat.ready && chat.id && !chat.session && !chat.reading ? <div className="chat-empty-guide"><h2>无法打开这条对话</h2><p>请确认当前身份，或返回会话列表选择其他对话。</p><Button variant="outline" onClick={() => chat.select(chat.workspace, "")}>返回新任务</Button><Button variant="outline" onClick={chat.refresh}>重新读取</Button></div> : undefined;
   return <section hidden={!active} className="chat-workbench chat-subagents" aria-label="对话工作台">
     <section className={`chat-main${workMaximized ? " is-hidden-by-max" : ""}`} aria-label="对话">
-      {(chat.notice || startNotice || chat.pending.length > 0 || chat.pendingControls.length > 0) && <div className="chat-feedback-region">
+      {(chat.notice || startNotice || chat.pending.length > 0 || (chat.otherPending?.length ?? 0) > 0 || chat.pendingControls.length > 0) && <div className="chat-feedback-region">
         {(chat.notice || startNotice) && <div className="chat-notice"><p role="status">{chat.notice || startNotice}</p>{!chat.session && <Button variant="outline" aria-label="刷新对话" onClick={chat.refresh}><RefreshCw aria-hidden="true" />刷新</Button>}{chat.notice?.includes("连接") && <Button variant="outline" onClick={onConnect}>连接</Button>}</div>}
         {chat.pending.length > 0 && <div className="chat-pending" role="status"><strong>{chat.pending.every(chat.posting) ? "提交中" : c.unknown}</strong>{chat.pending.map(intent => <div key={intent.id}><span data-ui-data>{intent.kind === "session" ? intent.body.title : chat.list.find(value => value.id === intent.session_id)?.title ?? (intent.session_id ?? "").slice(0, 8)}</span><Button variant="outline" disabled={chat.posting(intent)} onClick={() => void chat.recover(intent)}>{c.find}</Button></div>)}</div>}
+        {(chat.otherPending?.length ?? 0) > 0 && <details className="chat-pending"><summary>其他任务有 {chat.otherPending.length} 个待确认请求</summary><p>另建任务不会撤销旧请求；请查询原请求确认结果。</p>{chat.otherPending.map(intent => <div key={intent.id}><span>{intent.body.title ?? "消息提交"}</span><Button variant="outline" disabled={chat.posting(intent)} onClick={() => void chat.recover(intent)}>{c.find}</Button></div>)}</details>}
         {chat.pendingControls.map(value => <div className="chat-pending" key={String(value.body.request_key)}><span>操作结果未确认</span><Button variant="outline" disabled={value.rejected && (value.target.includes("/approvals/") ? !chat.canApprove : !chat.canWrite)} onClick={() => void chat.recoverControl(value)}>{value.rejected ? "重试原操作" : "查找操作结果"}</Button></div>)}
       </div>}
       <ChatHistory chat={chat} onOpenSubagent={agentId => openDevelopmentPanel(chat, "subagents", agentId)} onTrace={turnId => { if (active && chat.session?.id) onTrace?.(chat.workspace, chat.session.id, turnId); }} empty={emptyGuide}>

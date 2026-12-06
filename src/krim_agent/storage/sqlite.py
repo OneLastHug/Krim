@@ -97,6 +97,7 @@ from .session_lifecycle_models import (
     SESSION_LIFECYCLE_TABLE_NAMES,
     SESSION_LIFECYCLE_TABLES,
 )
+from .session_origins import ORIGIN_TABLE_NAMES, ORIGIN_TABLES, migrate_origins
 from .sidebar_models import SIDEBAR_TABLE_NAMES, SIDEBAR_TABLES
 from .subagent_budget_models import BUDGET_TABLE_NAMES, BUDGET_TABLES
 from .subagent_models import SUBAGENT_TABLE_NAMES, SUBAGENT_TABLES
@@ -116,8 +117,8 @@ APPLICATION_ID = 0x4B4C4331
 # 25: peer execution threads, authority segments, deliveries and publication proofs.
 # 26: 项目级默认执行环境偏好（脚本沙箱/开发工作区）；只存偏好，不创建环境。
 # 27: peer 副本选择、准备回执、不可变产物与显式处置动作。
-# 28: child Run 独立规划模式；原会话问题与回执表保持不变。
-SCHEMA_VERSION = 28
+# 28: child Run 独立规划模式；29：协作会话来源与群聊项目变更回执。
+SCHEMA_VERSION = 29
 GENERAL_TABLE_NAMES = (
     PLANNING_TABLE_NAMES | INTERACTION_TABLE_NAMES | CONTEXT_TABLE_NAMES | GOAL_TABLE_NAMES
 )
@@ -267,6 +268,7 @@ class SQLiteStore:
                     *EXECUTION_TABLES,
                     *EXECUTION_ENVIRONMENT_TABLES,
                     *PEER_WORKSPACE_TABLES,
+                    *ORIGIN_TABLES,
                 ],
             )
         )
@@ -275,6 +277,7 @@ class SQLiteStore:
         await create_schema(conn)
         await migrate_resource_host(conn)
         await migrate_collaboration_execution(conn)
+        await migrate_origins(conn)
         await migrate_memory_scopes(conn)
         from krim_agent.project_access.policy import migrate_project_access
 
@@ -367,7 +370,8 @@ class SQLiteStore:
                     await conn.exec_driver_sql(f"PRAGMA user_version={SCHEMA_VERSION}")
                 else:
                     current_tables = set(metadata.tables) | set(TABLES)
-                    schema28 = current_tables
+                    schema29 = current_tables
+                    schema28 = schema29 - ORIGIN_TABLE_NAMES
                     schema27 = schema28 - CHILD_INTERACTION_TABLE_NAMES - CONTINUATION_TABLE_NAMES
                     schema26 = schema27 - PEER_WORKSPACE_TABLE_NAMES
                     schema25 = schema26 - EXECUTION_ENVIRONMENT_TABLE_NAMES
@@ -443,6 +447,7 @@ class SQLiteStore:
                         26: schema26,
                         27: schema27,
                         28: schema28,
+                        29: schema29,
                     }.get(version, set())
                     if (
                         application != APPLICATION_ID

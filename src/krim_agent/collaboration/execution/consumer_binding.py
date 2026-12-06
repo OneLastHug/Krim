@@ -121,6 +121,7 @@ async def bind_workspace_consumer(execution: Any, claim: DeliveryClaim) -> TurnL
             request_key="collab-segment-" + segment_id, title=prepared["version"].name,
             project_id=grant.project_id, model_selection=prepared["version"].model_selection,
         ), use_default_project=False, resolved_environment=prepared["environment"],
+        origin="collaboration",
     )
 
     async def admit(conn: AsyncConnection) -> TurnLaunch:

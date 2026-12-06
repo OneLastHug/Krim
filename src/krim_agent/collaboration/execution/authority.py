@@ -266,6 +266,19 @@ class AuthorityMixin(WorkspaceMixin):
         if authority is None:
             return
         agent, claim = authority
+        resolver = self.application.environments
+        if resolver is not None:
+            decision = await resolver.check_session(conn, scope.actor, scope.session_id)
+            if decision is not None and decision.identity.get("discussion_only") is True:
+                from krim_agent.execution_environments.resolver import project_tool
+
+                discussion_spec: ToolSpec | None = spec
+                blocked = project_tool(spec)
+                while discussion_spec is not None and not blocked:
+                    blocked = blocked or discussion_spec.name in {"spawn_agent", "send_message"}
+                    discussion_spec = discussion_spec.binding_target
+                if blocked:
+                    raise ServiceError(decision.unavailable or "environment_not_ready", 409)
         execution = await self._execution_for_run(conn, scope.run_id)
         planning_tool_gate = getattr(self, "work_mode_planning_tool_in_transaction", None)
         if planning_tool_gate is not None:
@@ -420,6 +433,15 @@ class AuthorityMixin(WorkspaceMixin):
         if execution is None:
             return None
         _segment, agent, _claim = await self._authority(conn, execution)
+        resolver = self.application.environments
+        if resolver is not None:
+            actor = self.collaboration.resolve_principal(_claim.delivery.grant.owner_id)
+            decision = await resolver.check_session(conn, actor, _segment["session_id"])
+            if decision is not None and decision.identity.get("discussion_only") is True:
+                return agent.role_prompt + "\nHost execution boundary: " + decision.reason + (
+                    ". Explain the preparation requirement. Do not claim files were changed "
+                    "or tests were run. After preparation a new execution context is required."
+                )
         return agent.role_prompt
 
     def _host_producer_fence(self, run_id: str) -> None:

@@ -353,6 +353,7 @@ class SessionService:
         self, principal: PrincipalContext, workspace: str, request: SessionCreate,
         *, use_default_project: bool = True,
         resolved_environment: EnvironmentDecision | None = None,
+        origin: Literal["code", "collaboration"] = "code",
     ) -> SessionView:
         self._admitting()
         principal = self._live_principal(principal)
@@ -373,6 +374,7 @@ class SessionService:
             return await sql.create_session(
                 self.store, workspace, principal.principal_id, body, {}, ContextPolicy(),
                 self.settings, principal=principal, use_default_project=use_default_project,
+                origin=origin,
             )
         decision = resolved_environment
         if body.target_key in {"target-http", "target-development"}:
@@ -451,6 +453,7 @@ class SessionService:
             use_default_project=use_default_project,
             environment=decision,
             environment_resolver=self.environments,
+            origin=origin,
         )
 
     async def submit(

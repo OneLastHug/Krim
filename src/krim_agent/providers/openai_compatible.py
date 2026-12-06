@@ -910,7 +910,7 @@ class OpenAICompatibleProvider:
         ):
             code = "provider_protocol"
         if code:
-            boundary.error = ProviderError(code)
+            boundary.error = ProviderError(code, response.status_code)
             await settled(response.aclose())
             raise boundary.error
         response.stream = _GuardedStream(response, boundary)

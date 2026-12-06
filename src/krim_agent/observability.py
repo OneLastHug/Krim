@@ -42,7 +42,7 @@ def project_trace(snapshot: RunSnapshot) -> TraceView:
             parent = None if kind == "run" else run.root_span_id
             attributes: dict[str, JsonValue] = {}
             provider = snapshot.target.get("provider")
-            if kind == "run" and isinstance(provider, dict):
+            if kind in {"run", "model"} and isinstance(provider, dict):
                 identity = provider.get("config")
                 if isinstance(identity, dict) and isinstance(identity.get("model"), str):
                     if provider.get("behavior_version") == "http-sse/1":
@@ -90,7 +90,8 @@ def project_trace(snapshot: RunSnapshot) -> TraceView:
             original = spans[span_id]
             status = (
                 "ok"
-                if event.kind == "model_end" or data.get("status") in {"completed", "ok"}
+                if event.kind == "model_end" and data.get("status") != "failed"
+                or data.get("status") in {"completed", "ok"}
                 else "error"
             )
             if data.get("status") in {"aborted", "cancelled"}:
@@ -98,6 +99,8 @@ def project_trace(snapshot: RunSnapshot) -> TraceView:
             if data.get("status") == "interrupted":
                 status = "interrupted"
             attrs = dict(original.attributes)
+            if event.kind == "model_end" and type(data.get("http_status")) is int:
+                attrs["http_status"] = data["http_status"]
             if event.kind == "tool_end":
                 attrs["executor_started"] = data.get("executor_started")
                 attrs["result_available"] = data.get("result_available")

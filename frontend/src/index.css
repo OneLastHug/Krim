@@ -962,10 +962,12 @@ input[data-slot="input"], textarea[data-slot="textarea"], .evaluation-workbench 
 }
 
 .session-search-dialog { width: min(520px,calc(100vw - 24px)); }
-.session-search-results { display: grid; gap: 2px; max-height: min(340px,50dvh); overflow: auto; }
-.session-search-results > button { justify-content: flex-start; min-width: 0; white-space: normal; overflow-wrap: anywhere; text-align: left; font-size: 13px; font-weight: 400; }
+.session-search-results { display: flex; flex-direction: column; gap: 2px; max-height: min(340px,50dvh); overflow: auto; }
+.session-search-results > button { justify-content: flex-start; align-items: start; height: auto; min-height: 52px; padding: 8px 10px; min-width: 0; white-space: normal; overflow-wrap: anywhere; text-align: left; font-size: 13px; font-weight: 400; }
 .session-search-results > button.is-highlighted { background: var(--muted); }
-.session-search-results > button > span { margin-left: auto; color: var(--muted-foreground); font-size: 11px; }
+.session-search-results > button > .search-result-main { flex: 1; min-width: 0; margin: 0; }
+.session-search-results > button > .search-result-main > strong { display: block; color: var(--foreground); font-size: 13px; }
+.session-search-results > button > span:not(.search-result-main) { flex: none; margin-left: auto; color: var(--muted-foreground); font-size: 11px; }
 .session-search-results p, .session-search-scope { margin: 0; color: var(--muted-foreground); font-size: 12px; }
 
 /* 原 Trace 分区内的观测子页导航。 */

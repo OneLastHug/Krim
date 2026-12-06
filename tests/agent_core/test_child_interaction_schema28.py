@@ -10,6 +10,7 @@ from sqlalchemy import func, select
 from krim_agent.contracts import RunRequest, ServiceError
 from krim_agent.storage.collaboration_execution_models import execution_continuations
 from krim_agent.storage.interaction_models import child_interaction_modes
+from krim_agent.storage.session_origins import ORIGIN_TABLES
 from krim_agent.storage.sqlite import SCHEMA_VERSION, SQLiteStore
 
 
@@ -20,6 +21,8 @@ async def test_schema27_readonly_upgrade_and_reopen_preserve_frozen_run(tmp_path
     original = await store.snapshot(run.id)
     await store.close()
     with sqlite3.connect(path) as conn:
+        for table in ORIGIN_TABLES:
+            conn.execute('DROP TABLE "' + table.name + '"')
         conn.execute("DROP TABLE child_interaction_modes")
         conn.execute('DROP TABLE "' + execution_continuations.name + '"')
         conn.execute("PRAGMA user_version=27")
@@ -32,7 +35,7 @@ async def test_schema27_readonly_upgrade_and_reopen_preserve_frozen_run(tmp_path
     for _ in range(2):
         current = await SQLiteStore.open(path)
         try:
-            assert current.schema_version == SCHEMA_VERSION == 28
+            assert current.schema_version == SCHEMA_VERSION
             actual = await current.snapshot(run.id)
             assert actual.request == original.request and actual.run == original.run
 

@@ -319,6 +319,17 @@ class ModelStep:
                     except (ValidationError, ValueError):
                         raise ServiceError("provider_event") from None
                     check_delta()
+            except Exception as error:
+                failure: dict[str, JsonValue] = {
+                    "span_id": span, "step_index": index, "status": "failed",
+                    "code": error.code if isinstance(error, ServiceError) else "execution_error",
+                    "tool_calls": [], "elapsed_ms": max(0.0, (clock() - started_at) * 1000),
+                    **extra,
+                }
+                if isinstance(error, ServiceError) and error.code == "provider_http_error":
+                    failure["http_status"] = error.status
+                await self.emit("model_end", failure)
+                raise
             finally:
                 close = getattr(stream, "aclose", None)
                 if close is not None:

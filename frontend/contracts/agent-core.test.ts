@@ -33,6 +33,15 @@ try {
   const sessionIntent = prepareIntent(store, { ...scope, session_id: null }, "session", { title: "新开发会话", target_key: "target-development", project_id: "P1" });
   assert.equal(sessionIntent.first, true); assert.equal(sessionIntent.intent.body.project_id, "P1");
   assert.equal(readIntents(store).at(-1)!.body.project_id, "P1"); checks++;
+  const independent = new Memory();
+  const firstDraftScope = { ...scope, session_id: null, draft_id: "first-draft" };
+  const firstDraft = prepareIntent(independent, firstDraftScope, "session", { title: "first", target_key: "target-http" });
+  const anotherTab = prepareIntent(new Memory(), firstDraftScope, "session", { title: "first", target_key: "target-http" });
+  assert.equal(firstDraft.intent.body.request_key, anotherTab.intent.body.request_key);
+  const nextDraft = prepareIntent(independent, { ...firstDraftScope, draft_id: "next-draft" }, "session", { title: "next", target_key: "target-http" });
+  assert.equal(nextDraft.first, true);
+  assert.notEqual(nextDraft.intent.body.request_key, firstDraft.intent.body.request_key);
+  assert.equal(readIntents(independent).length, 2); checks++;
   const malformed = JSON.parse(JSON.stringify(sessionIntent.intent)) as { id: string; body: { project_id: unknown } };
   malformed.id = "other"; malformed.body.project_id = 7;
   store.setItem(INTENTS, JSON.stringify([malformed]));

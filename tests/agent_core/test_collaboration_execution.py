@@ -721,7 +721,10 @@ async def test_peer_uses_real_s2_shared_project_binding_and_acl_revision(tmp_pat
     await identities.close()
     await store.close()
     app = await open_application(
-        database, provider=FakeProvider(), sandbox_configuration=SandboxConfiguration(),
+        database, provider=FakeProvider(),
+        sandbox_configuration=SandboxConfiguration(
+            broker_socket=tmp_path / "fixture.sock", command_image="sha256:" + "a" * 64,
+        ),
         collaboration_configuration=CollaborationConfiguration(enabled=True),
     )
     service = await install(app)

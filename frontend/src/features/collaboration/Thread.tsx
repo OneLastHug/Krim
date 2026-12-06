@@ -482,6 +482,13 @@ export default function CollaborationThread({
                         </p>
                       )}
 
+                      {deliveries.filter(delivery => delivery.message_id === message.id && ["failed", "cancelled"].includes(delivery.status)).map(delivery => (
+                        <p className="collab-rejected-note" role="status" key={delivery.id}>
+                          {roleName(delivery.target.agent_id)}：{deliveryLabels[delivery.status] ?? delivery.status}{delivery.code ? `（${delivery.code}）` : ""}
+                          <button type="button" className="collab-msg-action-btn" onClick={() => setMemberId(delivery.target.agent_id)}>查看执行详情</button>
+                        </p>
+                      ))}
+
                       <div className="collab-msg-footer">
                         <button
                           type="button"
