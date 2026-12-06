@@ -3,7 +3,7 @@ import { object, request, RequestError } from "../api";
 import { chatReason } from "../lib/copy";
 import type { WireSelection } from "../lib/model-gateways";
 import { parseActor, parseSession, parseTurn, sessionPath, turnPath, type Actor, type Session, type Turn } from "../lib/session-contracts";
-import { CURRENT, performIntent, prepareIntent, readDraft, readIntents, saveDraft, saveSelection, type Intent, type Scope } from "../lib/session-requests";
+import { CURRENT, discardIntent, performIntent, prepareIntent, readDraft, readIntents, saveDraft, saveSelection, type Intent, type Scope } from "../lib/session-requests";
 import { readTurnStream, StreamProtocolError, StreamUnavailableError, type RunStreamEvent } from "../lib/session-stream";
 import { useExecutionPolicy } from "./use-execution-policy";
 import type { ApprovalScope } from "../lib/execution-policy";
@@ -553,6 +553,16 @@ export function useSession(apiKey: string, active: boolean, fence: { current: nu
     } catch (error) { if (current()) setNotice(chatReason(error)); }
     finally { flight(marker, false); refreshPending(); }
   }
+  function discardPending(intent: Intent): boolean {
+    try {
+      const identity = scope();
+      if (intent.principal_id !== identity.principal_id) throw new Error("请连接原身份");
+      if (!actorRef.current?.value.workspaces.some(value => value.workspace_id === intent.workspace_id)) throw new Error("没有可用工作区");
+      if (posting(intent) || flights.current.has("find:" + intent.id)) return false;
+      discardIntent(localStorage, intent); refreshPending(); setNotice(null);
+      return true;
+    } catch (error) { setNotice(chatReason(error)); return false; }
+  }
   async function control(turn: Turn | null, action: "cancel" | "close" | "resume" | "approval" | "rename", approval?: Record<string, unknown>, allow?: boolean, title?: string, target?: Session, approvalScope: ApprovalScope = "once") {
     const who = actorRef.current, member = who?.value.workspaces.find(w => w.workspace_id === workspace);
     const controlled = target ?? session;
@@ -690,6 +700,6 @@ export function useSession(apiKey: string, active: boolean, fence: { current: nu
     enabled: active && ready && session?.id === id && session.workspace_id === workspace && !session.deleted_at,
     running: history.some(turn => turn.status === "queued" || turn.status === "running"), fence,
   }, () => setVersion(value => value + 1));
-  return { execution, actor: ready ? actor.value : null, workspace, id, list: ready ? list : [], listView, setSessionListView, lifecycle, session: ready && session?.id === id ? session : null, history: ready ? history : [], details: ready ? details : {}, turnEvents: ready ? turnEvents : {}, turnFacts: ready ? turnFacts : {}, approvals: ready ? approvals : [], events: ready ? events : [], currentTurn: ready ? currentTurn : null, draft, notice: notice ?? (pendingState.error || null), reading, ready, canWrite: !!membership && membership.role !== "viewer", canApprove: !!membership && membership.role !== "viewer" && membership.approve, pending: currentPending, otherPending, pendingControls, turnPending, newPending, sending: ready && flights.current.has("post:" + JSON.stringify(scope(id))), creating: ready && flights.current.has("post:" + JSON.stringify(scope(null))), busy: flights.current.size > 0, controlling, posting, edit, create, createAndSubmit, submit, recover, recoverControl, control, rename, loadDetails, select, refresh: () => { invalidate(); setIdentityVersion(v => v + 1); setVersion(v => v + 1); refreshPending(); } };
+  return { execution, actor: ready ? actor.value : null, workspace, id, list: ready ? list : [], listView, setSessionListView, lifecycle, session: ready && session?.id === id ? session : null, history: ready ? history : [], details: ready ? details : {}, turnEvents: ready ? turnEvents : {}, turnFacts: ready ? turnFacts : {}, approvals: ready ? approvals : [], events: ready ? events : [], currentTurn: ready ? currentTurn : null, draft, notice: notice ?? (pendingState.error || null), reading, ready, canWrite: !!membership && membership.role !== "viewer", canApprove: !!membership && membership.role !== "viewer" && membership.approve, pending: currentPending, otherPending, pendingControls, turnPending, newPending, sending: ready && flights.current.has("post:" + JSON.stringify(scope(id))), creating: ready && flights.current.has("post:" + JSON.stringify(scope(null))), busy: flights.current.size > 0, controlling, posting, edit, create, createAndSubmit, submit, recover, discardPending, recoverControl, control, rename, loadDetails, select, refresh: () => { invalidate(); setIdentityVersion(v => v + 1); setVersion(v => v + 1); refreshPending(); } };
 }
 export type SessionState = ReturnType<typeof useSession>;

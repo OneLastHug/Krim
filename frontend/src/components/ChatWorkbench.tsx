@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { ChevronDown, Folder, RefreshCw, Terminal } from "lucide-react";
 import type { DisplayTheme } from "../lib/use-display-theme";
 import type { Actor, Session } from "../lib/session-contracts";
+import type { Intent } from "../lib/session-requests";
 import type { SandboxProject } from "../lib/development-contracts";
 import type { SessionState } from "../hooks/use-session";
 import { useSession } from "../hooks/use-session";
@@ -20,7 +21,7 @@ import { ChatComposer } from "./ChatComposer";
 import { Button } from "./ui/button";
 import { chatCopy as c, chatReason } from "../lib/copy";
 import { WorkspacePanel } from "./WorkspacePanel";
-import { Dialog, DialogContent } from "./ui/dialog";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "./ui/dialog";
 import { PopoverMenu } from "./popover-menu";
 import { contextCount } from "./ContextSummary";
 import { defaultFormalTarget } from "../lib/run-requests";
@@ -46,6 +47,7 @@ export function ChatWorkbench({ theme, apiKey, active, fence, onLegacy, onConnec
   const modelRef = useRef<HTMLButtonElement>(null), extraRef = useRef<HTMLButtonElement>(null);
   const [projectPickerOpen, setProjectPickerOpen] = useState(false);
   const [workMaximized, setWorkMaximized] = useState(false);
+  const [discarding, setDiscarding] = useState<Intent | null>(null);
   const [info, setInfo] = useState<"model" | "extra" | null>(null);
   const gateways = useModelGateways();
   // 新会话模型覆盖：null 表示跟随账号默认；显式 GatewaySelection 随 create 冻结。
@@ -54,6 +56,7 @@ export function ChatWorkbench({ theme, apiKey, active, fence, onLegacy, onConnec
   const [startNotice, setStartNotice] = useState("");
   const canDevelop = chat.actor?.target_keys?.includes("target-development") === true;
   const accountScope = JSON.stringify([apiKey, chat.actor?.principal_id, chat.actor?.generation, chat.workspace]);
+  useEffect(() => { setDiscarding(null); }, [accountScope, active]);
   useEffect(() => { setNewSelection(null); }, [accountScope]);
   const liveScope = useRef(accountScope); liveScope.current = accountScope;
   const [starting, setStarting] = useState<{ id: string; project: string; text: string; scope: string; stage: "bind" | "prepare" | "wait" | "failed" } | null>(null);
@@ -78,6 +81,21 @@ export function ChatWorkbench({ theme, apiKey, active, fence, onLegacy, onConnec
     window.addEventListener("krim:new-session", onNew);
     return () => window.removeEventListener("krim:new-session", onNew);
   }, [chat.actor?.principal_id, chat.actor?.generation, chat.workspace]);
+  function leavePendingTask() {
+    if (!chat.ready || !chat.actor) return;
+    const identity = chat.actor;
+    chat.select(chat.workspace, "");
+    window.dispatchEvent(new CustomEvent("krim:new-session", { detail: {
+      principal: identity.principal_id, generation: identity.generation, workspace: chat.workspace,
+    } }));
+  }
+  function confirmDiscard() {
+    if (!discarding) return;
+    const wasCurrent = chat.pending.some(intent => intent.id === discarding.id);
+    if (!chat.discardPending(discarding)) return;
+    setDiscarding(null);
+    if (wasCurrent) leavePendingTask();
+  }
   async function start() {
     const target = defaultFormalTarget(chat.actor?.target_keys);
     if (!target) { setStartNotice("当前账号未配置正式运行目标，无法创建新对话。"); return; }
@@ -165,8 +183,8 @@ export function ChatWorkbench({ theme, apiKey, active, fence, onLegacy, onConnec
     <section className={`chat-main${workMaximized ? " is-hidden-by-max" : ""}`} aria-label="对话">
       {(chat.notice || startNotice || chat.pending.length > 0 || (chat.otherPending?.length ?? 0) > 0 || chat.pendingControls.length > 0) && <div className="chat-feedback-region">
         {(chat.notice || startNotice) && <div className="chat-notice"><p role="status">{chat.notice || startNotice}</p>{!chat.session && <Button variant="outline" aria-label="刷新对话" onClick={chat.refresh}><RefreshCw aria-hidden="true" />刷新</Button>}{chat.notice?.includes("连接") && <Button variant="outline" onClick={onConnect}>连接</Button>}</div>}
-        {chat.pending.length > 0 && <div className="chat-pending" role="status"><strong>{chat.pending.every(chat.posting) ? "提交中" : c.unknown}</strong>{chat.pending.map(intent => <div key={intent.id}><span data-ui-data>{intent.kind === "session" ? intent.body.title : chat.list.find(value => value.id === intent.session_id)?.title ?? (intent.session_id ?? "").slice(0, 8)}</span><Button variant="outline" disabled={chat.posting(intent)} onClick={() => void chat.recover(intent)}>{c.find}</Button></div>)}</div>}
-        {(chat.otherPending?.length ?? 0) > 0 && <details className="chat-pending"><summary>其他任务有 {chat.otherPending.length} 个待确认请求</summary><p>另建任务不会撤销旧请求；请查询原请求确认结果。</p>{chat.otherPending.map(intent => <div key={intent.id}><span>{intent.body.title ?? "消息提交"}</span><Button variant="outline" disabled={chat.posting(intent)} onClick={() => void chat.recover(intent)}>{c.find}</Button></div>)}</details>}
+        {chat.pending.length > 0 && <div className="chat-pending" role="status"><strong>{chat.pending.every(chat.posting) ? "提交中" : c.unknown}</strong>{chat.pending.map(intent => <div key={intent.id}><span data-ui-data>{intent.kind === "session" ? intent.body.title : chat.list.find(value => value.id === intent.session_id)?.title ?? (intent.session_id ?? "").slice(0, 8)}</span><Button variant="outline" disabled={chat.posting(intent)} onClick={() => void chat.recover(intent)}>{c.find}</Button><Button variant="ghost" disabled={chat.posting(intent)} onClick={() => setDiscarding(intent)}>移除本机记录</Button></div>)}<p>无需等待即可开始其他任务；移出不会取消服务端可能已接收的任务。</p><Button variant="outline" disabled={!chat.ready} onClick={leavePendingTask}>移出并开始新任务</Button></div>}
+        {(chat.otherPending?.length ?? 0) > 0 && <details className="chat-pending"><summary>其他任务有 {chat.otherPending.length} 个待确认请求</summary><p>这些记录不占用当前任务。你可以查回原请求，也可以移除本机记录；两者都不会自动重新提交。</p>{chat.otherPending.map(intent => <div key={intent.id}><span>{intent.body.title ?? "消息提交"}</span><Button variant="outline" disabled={chat.posting(intent)} onClick={() => void chat.recover(intent)}>{c.find}</Button><Button variant="ghost" disabled={chat.posting(intent)} onClick={() => setDiscarding(intent)}>移除本机记录</Button></div>)}</details>}
         {chat.pendingControls.map(value => <div className="chat-pending" key={String(value.body.request_key)}><span>操作结果未确认</span><Button variant="outline" disabled={value.rejected && (value.target.includes("/approvals/") ? !chat.canApprove : !chat.canWrite)} onClick={() => void chat.recoverControl(value)}>{value.rejected ? "重试原操作" : "查找操作结果"}</Button></div>)}
       </div>}
       <ChatHistory chat={chat} onOpenSubagent={agentId => openDevelopmentPanel(chat, "subagents", agentId)} onTrace={turnId => { if (active && chat.session?.id) onTrace?.(chat.workspace, chat.session.id, turnId); }} empty={emptyGuide}>
@@ -190,6 +208,10 @@ export function ChatWorkbench({ theme, apiKey, active, fence, onLegacy, onConnec
       <PopoverMenu open={info !== null} anchor={info === "model" ? modelRef.current : extraRef.current} placement="above" onClose={() => setInfo(null)} label={info === "model" ? "模型信息" : "运行配置"}>
         <p className="control-info-content">{info === "model" ? context.data?.configuration?.model ? `当前运行模型：${model}` : context.turnId ? "本轮未提供模型名称。模型接入在账号配置中管理。" : "完成首轮运行后显示实际模型配置。模型接入在账号配置中管理。" : `推理强度：${context.data?.configuration?.reasoning_effort ?? "未提供"}；思考配置：${context.data?.configuration?.thinking ?? "未提供"}`}</p>
       </PopoverMenu>
+      <Dialog open={discarding !== null} onOpenChange={open => { if (!open) setDiscarding(null); }}><DialogContent aria-label="移除本机未确认记录">
+        <DialogHeader><DialogTitle>移除这条待确认记录？</DialogTitle><DialogDescription>只删除本机的待确认记录，不会取消服务端可能已经接收的任务。移除后，这条记录将不再提供原请求找回入口。</DialogDescription></DialogHeader>
+        <DialogFooter><Button variant="outline" onClick={() => setDiscarding(null)}>保留记录</Button><Button variant="destructive" disabled={!chat.ready || !!discarding && chat.posting(discarding)} onClick={confirmDiscard}>确认移除</Button></DialogFooter>
+      </DialogContent></Dialog>
       <Dialog open={projectPickerOpen} onOpenChange={setProjectPickerOpen}><DialogContent className="new-session-project-dialog" aria-label="选择新会话项目" aria-describedby={undefined}><ProjectDialogBody key={accountScope} dev={development} apiKey={apiKey} projectId={newProject || null} workspace={chat.workspace} canCreate={chat.canWrite} onClose={() => setProjectPickerOpen(false)} onChoose={id => { setNewProject(id); setGroup(undefined); void fetchProjectsPage(apiKey).then(value => { if (liveScope.current === accountScope) setProjects(value.items.filter(project => project.workspace_id === chat.workspace)); }).catch(error => { if (liveScope.current === accountScope) setStartNotice(chatReason(error)); }); }}/></DialogContent></Dialog>
     </section>
     <DevelopmentPanel key={JSON.stringify([chat.actor?.principal_id, chat.actor?.generation, chat.workspace, chat.id])} chat={chat} apiKey={apiKey} active={active} fence={fence} development={development} subagents={subagents} onMaximizedChange={setWorkMaximized} dark={theme === "dark"} context={context} onContextTrace={() => { if (context.turnId && chat.id) onTrace?.(chat.workspace, chat.id, context.turnId, "context"); }}/>

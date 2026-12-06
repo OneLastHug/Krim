@@ -3,7 +3,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { StrictMode } from "react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { App } from "../src/App";
-import { CURRENT, INTENTS, KNOWN, readIntents } from "../src/lib/session-requests";
+import { CURRENT, INTENTS, KNOWN, prepareIntent, readDraft, readIntents, saveDraft } from "../src/lib/session-requests";
 import { parseSession } from "../src/lib/session-contracts";
 import { navigationObservation, navigationObservationPage } from "./observability-navigation-fixture";
 
@@ -113,6 +113,75 @@ test("会话响应兼容null消息上限和旧整数，并拒绝无效值", () =
     const raw = JSON.parse(JSON.stringify({ ...value, context_policy: { ...value.context_policy, max_messages } }));
     expect(() => parseSession(raw)).toThrow();
   }
+});
+
+function seedLegacyUnknownRequest() {
+  const requestScope = { principal_id: "local", generation: 1, workspace_id: "local", session_id: null };
+  const { intent } = prepareIntent(localStorage, requestScope, "session", {
+    title: "你可以管理自己的子代理使用什么模型吗", target_key: "target-http",
+  });
+  saveDraft(localStorage, requestScope, "原始草稿不要删除");
+  override = path => path.includes("/sessions/by-key/") ? json({ error: { code: "not_found" } }, 404) : undefined;
+  return { intent, requestScope };
+}
+
+test("旧请求查找404后可移出当前任务，刷新后不再锁定新草稿", async () => {
+  const original = seedLegacyUnknownRequest();
+  await act(async () => root.render(<App />));
+  await until(() => expect(button("查找原请求")).toBeTruthy());
+  await act(async () => button("查找原请求").click());
+  await until(() => expect(container.textContent).toContain("未找到记录"));
+  expect((document.getElementById("chat-prompt") as HTMLTextAreaElement).disabled).toBe(true);
+  await act(async () => button("移出并开始新任务").click());
+  await until(() => expect((document.getElementById("chat-prompt") as HTMLTextAreaElement).disabled).toBe(false));
+  expect(container.textContent).not.toContain("未找到记录");
+  expect(readIntents(localStorage)).toEqual([original.intent]);
+  expect(readDraft(localStorage, original.requestScope)).toBe("原始草稿不要删除");
+  const freshDraft = new URL(location.href).searchParams.get("draft");
+  expect(freshDraft).toBeTruthy();
+  await type("chat-prompt", "独立的新草稿");
+  await act(async () => root.unmount()); root = createRoot(container);
+  await act(async () => root.render(<App />));
+  await until(() => expect((document.getElementById("chat-prompt") as HTMLTextAreaElement).disabled).toBe(false));
+  expect((document.getElementById("chat-prompt") as HTMLTextAreaElement).value).toBe("独立的新草稿");
+  expect(new URL(location.href).searchParams.get("draft")).toBe(freshDraft);
+  expect(calls.filter(call => call.method !== "GET")).toEqual([]);
+});
+
+test("本机未知记录可明确移除，保留按钮不删除且不会取消服务端任务", async () => {
+  const original = seedLegacyUnknownRequest();
+  await act(async () => root.render(<App />));
+  await until(() => expect(button("移除本机记录")).toBeTruthy());
+  await act(async () => button("移除本机记录").click());
+  await until(() => expect(document.querySelector('[role="dialog"][aria-label="移除本机未确认记录"]')).toBeTruthy());
+  expect(document.body.textContent).toContain("不会取消服务端可能已经接收的任务");
+  expect(readIntents(localStorage)).toEqual([original.intent]);
+  await act(async () => button("保留记录").click());
+  expect(readIntents(localStorage)).toEqual([original.intent]);
+  await act(async () => button("移除本机记录").click());
+  await act(async () => button("确认移除").click());
+  await until(() => expect(readIntents(localStorage)).toEqual([]));
+  await until(() => expect((document.getElementById("chat-prompt") as HTMLTextAreaElement).disabled).toBe(false));
+  expect(container.textContent).not.toContain("提交结果未知");
+  expect(readDraft(localStorage, original.requestScope)).toBe("原始草稿不要删除");
+  expect(calls.filter(call => call.method !== "GET")).toEqual([]);
+});
+
+test("移除其他任务的未知记录不切换或覆盖正在编辑的新草稿", async () => {
+  seedLegacyUnknownRequest();
+  await act(async () => root.render(<App />));
+  await until(() => expect(button("移出并开始新任务")).toBeTruthy());
+  await act(async () => button("移出并开始新任务").click());
+  await type("chat-prompt", "当前草稿必须保留");
+  const route = location.href;
+  const recovery = document.querySelector<HTMLDetailsElement>("details.chat-pending")!;
+  await act(async () => { recovery.open = true; });
+  await act(async () => button("移除本机记录").click());
+  await act(async () => button("确认移除").click());
+  await until(() => expect(readIntents(localStorage)).toEqual([]));
+  expect(location.href).toBe(route);
+  expect((document.getElementById("chat-prompt") as HTMLTextAreaElement).value).toBe("当前草稿必须保留");
+  expect(calls.filter(call => call.method !== "GET")).toEqual([]);
 });
 
 test("真实App创建并重读默认null消息上限的会话", async () => {

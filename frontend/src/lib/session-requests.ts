@@ -34,6 +34,11 @@ export function prepareIntent(storage: Storage, scope: Scope, kind: Intent["kind
   save(storage, INTENTS, [...values, intent]); return { intent, first: true };
 }
 function remove(storage: Storage, intent: Intent) { save(storage, INTENTS, readIntents(storage).filter(i => !(i.id === intent.id && JSON.stringify(i) === JSON.stringify(intent)))); }
+export function discardIntent(storage: Storage, intent: Intent) {
+  const existing = readIntents(storage).find(value => value.id === intent.id);
+  if (existing && JSON.stringify(existing) !== JSON.stringify(intent)) throw new Error("原请求内容不匹配");
+  remove(storage, intent);
+}
 export function remember(storage: Storage, intent: Intent, value: Session | Turn) {
   const raw = storage.getItem(KNOWN), values = raw ? JSON.parse(raw) as Record<string, unknown> : {};
   values[intent.id] = { principal_id: intent.principal_id, generation: intent.generation, workspace_id: intent.workspace_id, session_id: intent.kind === "session" ? value.id : intent.session_id, turn_id: intent.kind === "turn" ? value.id : null, request_key: intent.body.request_key };

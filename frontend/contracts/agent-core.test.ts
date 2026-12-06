@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { RequestError } from "../src/api.ts";
 import { parseTurn } from "../src/lib/session-contracts.ts";
-import { INTENTS, KNOWN, performIntent, prepareIntent, readIntents } from "../src/lib/session-requests.ts";
+import { INTENTS, KNOWN, discardIntent, performIntent, prepareIntent, readIntents, readDraft, saveDraft } from "../src/lib/session-requests.ts";
 
 class Memory implements Storage {
   values = new Map<string, string>();
@@ -42,6 +42,14 @@ try {
   assert.equal(nextDraft.first, true);
   assert.notEqual(nextDraft.intent.body.request_key, firstDraft.intent.body.request_key);
   assert.equal(readIntents(independent).length, 2); checks++;
+  saveDraft(independent, firstDraftScope, "保留原始草稿");
+  discardIntent(independent, firstDraft.intent);
+  assert.deepEqual(readIntents(independent), [nextDraft.intent]);
+  assert.equal(readDraft(independent, firstDraftScope), "保留原始草稿");
+  assert.throws(() => discardIntent(independent, { ...nextDraft.intent, body: { ...nextDraft.intent.body, title: "已漂移" } }));
+  assert.deepEqual(readIntents(independent), [nextDraft.intent]);
+  discardIntent(independent, firstDraft.intent);
+  assert.equal(independent.getItem(KNOWN), null); checks++;
   const malformed = JSON.parse(JSON.stringify(sessionIntent.intent)) as { id: string; body: { project_id: unknown } };
   malformed.id = "other"; malformed.body.project_id = 7;
   store.setItem(INTENTS, JSON.stringify([malformed]));
