@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 from krim_agent.collaboration.contracts import (
     AcceptedMessage,
     AgentRef,
+    AgentVersion,
     AudienceSnapshot,
     ContentBlock,
     ConversationEvent,
@@ -28,10 +29,12 @@ from krim_agent.collaboration.ports import CollaborationAuthorizer, MessagePubli
 from krim_agent.collaboration.repository import CollaborationRepository, new_id, participant_key
 from krim_agent.contracts import ServiceError, StrictModel, fingerprint
 from krim_agent.storage.collaboration_models import (
+    collab_agent_versions,
     collab_agents,
     collab_conversations,
     collab_deliveries,
     collab_events,
+    collab_grants,
     collab_members,
     collab_message_revisions,
     collab_messages,
@@ -127,6 +130,61 @@ class MessageService:
         if conversation_id != grant.output_audience.conversation_id:
             raise ServiceError("permission_denied", 403)
         return await self.repository.conversation_in_transaction(conn, conversation_id)
+
+    async def members(
+        self, grant: GrantContext, *, conversation_id: str,
+        after_agent_id: str = "", limit: int = 100,
+    ) -> dict[str, Any]:
+        if not 1 <= limit <= 200:
+            raise ServiceError("invalid_input", 422)
+
+        async def read(conn: AsyncConnection) -> dict[str, Any]:
+            conversation = await self._scope(conn, grant, conversation_id)
+            allowed = await conn.scalar(select(collab_grants.c.allowed_agent_ids).where(
+                collab_grants.c.id == grant.grant_id,
+            ))
+            query = select(
+                collab_agent_versions.c.body,
+                collab_agents.c.status.label("agent_status"),
+                collab_members.c.status.label("membership_status"),
+            ).select_from(collab_members.join(
+                collab_agents, (collab_members.c.participant_id == collab_agents.c.id)
+                & (collab_members.c.kind == "agent"),
+            ).join(
+                collab_agent_versions,
+                (collab_agent_versions.c.agent_id == collab_agents.c.id)
+                & (collab_agent_versions.c.version == collab_agents.c.current_version),
+            )).where(
+                collab_members.c.conversation_id == conversation_id,
+                collab_members.c.status != "left",
+                collab_agents.c.workspace_id == grant.workspace_id,
+                collab_agents.c.id > after_agent_id,
+            )
+            if allowed is not None:
+                permitted = list(allowed)
+                if grant.requester.kind == "agent":
+                    permitted.append(grant.requester.id)
+                query = query.where(collab_agents.c.id.in_(permitted))
+            rows = (await conn.execute(
+                query.order_by(collab_agents.c.id).limit(limit + 1),
+            )).mappings().all()
+            members = []
+            for row in rows[:limit]:
+                agent = AgentVersion.model_validate(row["body"])
+                members.append({
+                    "agent_id": agent.agent.agent_id, "version": agent.agent.version,
+                    "name": agent.name, "membership_status": row["membership_status"],
+                    "agent_status": row["agent_status"],
+                    "is_self": grant.requester.kind == "agent"
+                    and grant.requester.id == agent.agent.agent_id,
+                })
+            return {
+                "conversation_id": conversation_id, "conversation_kind": conversation["kind"],
+                "membership_revision": conversation["membership_revision"], "members": members,
+                "next_after_agent_id": members[-1]["agent_id"] if len(rows) > limit else None,
+            }
+
+        return await self.store.work_read(read)
 
     async def _readable(
         self,

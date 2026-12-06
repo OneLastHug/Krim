@@ -73,6 +73,7 @@ class SendMessage(StrictModel):
 class Status(StrictModel):
     conversation_id: Key
     after_id: str = ""
+    members_after_id: str = ""
     limit: int = Field(default=100, ge=1, le=200)
 
 
@@ -135,7 +136,12 @@ def bundle(execution: Any, resolve: SessionScopeResolver) -> ToolBundle:
          "Send a message. Only the explicit audience wakes peers; ordinary replies and textual @ "
          "do not. Reuse the same request key and content after an uncertain response."),
         ("collab_status", Status,
-         "Read authorized delivery status and Session/Turn/Run trace links."),
+         "List authorized conversation peers in members (agent IDs, names and status), plus "
+         "delivery status and Session/Turn/Run trace links. Pass next_after_agent_id as "
+         "members_after_id for the next member page. Group peers are independent of the "
+         "list_agents subagent tree. "
+         "Coordinate with existing peers using collab_send and explicit audience agent_ids; "
+         "this does not require creating a subagent."),
         ("collab_stop", Stop,
          "Stop your own peer delivery and its descendants. Other peers are unaffected."),
         ("collab_workspace_status", WorkspaceStatus,
@@ -310,11 +316,15 @@ def bundle(execution: Any, resolve: SessionScopeResolver) -> ToolBundle:
                 )
                 return {"messages": [row.model_dump(mode="json") for row in rows]}
             if isinstance(parsed, Status):
+                members = await collaboration.messages.members(
+                    grant, conversation_id=parsed.conversation_id,
+                    after_agent_id=parsed.members_after_id, limit=parsed.limit,
+                )
                 rows = await collaboration.deliveries.list(
                     grant, conversation_id=parsed.conversation_id,
                     after_id=parsed.after_id, limit=parsed.limit,
                 )
-                return cast(JsonValue, {"deliveries": list(rows)})
+                return cast(JsonValue, {**members, "deliveries": list(rows)})
             if isinstance(parsed, Stop):
                 if peer:
                     async def own(conn: Any) -> bool:

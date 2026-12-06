@@ -36,12 +36,17 @@ async def project(
         after = page[-1].seq
     if not any(item.id == claim.delivery.message_id for item in history):
         raise ServiceError("permission_denied", 403)
+    members = await messages.members(grant, conversation_id=claim.delivery.conversation_id)
+    for member in members["members"]:
+        member["is_self"] = member["agent_id"] == claim.delivery.target.agent_id
     payload = {
         "conversation_id": claim.delivery.conversation_id,
         "topic_id": claim.delivery.topic_id,
         "delivery_id": claim.delivery.id,
         "addressed_message_id": claim.delivery.message_id,
         "through_seq": cutoff_seq,
+        "self": claim.delivery.target.model_dump(mode="json"),
+        "conversation_members": members,
         "messages": [item.model_dump(mode="json") for item in history],
     }
     # The envelope preserves typed senders and explicit audiences. It is data,
