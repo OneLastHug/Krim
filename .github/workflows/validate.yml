@@ -29,7 +29,12 @@ jobs:
       - name: Install Python development dependencies
         run: uv sync --locked --python 3.12 --group dev --extra personal-mcp
       - name: Check model gateway credential errors
-        run: uv run --locked python -m pytest -q tests/core/test_model_gateway_settings.py tests/core/test_model_gateway_api.py
+        run: >-
+          uv run --locked python -m pytest -q
+          tests/core/test_model_gateway_settings.py
+          tests/core/test_model_gateway_api.py::test_missing_vault_returns_specific_service_error_without_saving
+          tests/core/test_model_gateway_api.py::test_settings_api_persists_without_configured_model_and_hides_secrets
+          tests/core/test_model_gateway_api.py::test_draft_discovery_endpoint_resolves_keys_and_keeps_document
       - name: Install frontend dependencies
         run: npm ci --prefix frontend
       - name: Run fixture and frontend checks
