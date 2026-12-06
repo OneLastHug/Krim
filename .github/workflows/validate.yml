@@ -28,6 +28,8 @@ jobs:
           enable-cache: true
       - name: Install Python development dependencies
         run: uv sync --locked --python 3.12 --group dev --extra personal-mcp
+      - name: Check model gateway credential errors
+        run: uv run --locked python -m pytest -q tests/core/test_model_gateway_settings.py tests/core/test_model_gateway_api.py
       - name: Install frontend dependencies
         run: npm ci --prefix frontend
       - name: Run fixture and frontend checks

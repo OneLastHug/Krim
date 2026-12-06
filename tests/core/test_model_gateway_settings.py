@@ -223,7 +223,8 @@ async def test_plaintext_key_requires_vault_and_env_reference_works(tmp_path, mo
             await service.update(
                 "alice", _update(key="r1", gateway=_gateway(api_key="sk-reject-33333333"))
             )
-        assert rejected.value.code == "provider_config"
+        assert rejected.value.code == "secret_vault_unconfigured"
+        assert rejected.value.status == 503
         assert (await service.get("alice")).revision == 0
 
         monkeypatch.setenv("KRIM_TEST_GATEWAY_KEY", "sk-env-77777777")
@@ -243,6 +244,75 @@ async def test_plaintext_key_requires_vault_and_env_reference_works(tmp_path, mo
                 "alice", GatewaySelection(gateway_id="gw", model_id="m1"), None
             )
         assert missing_env.value.code == "provider_config"
+    finally:
+        await store.close()
+
+
+@pytest.mark.asyncio
+async def test_saved_credentials_require_vault_when_reading(tmp_path):
+    store, service = await _open(tmp_path, FakeVault())
+    try:
+        await service.update(
+            "alice", _update(gateway=_gateway(api_key="vault-read-test-credential"))
+        )
+        without_vault = ModelGatewayService(store)
+        with pytest.raises(ServiceError) as rejected:
+            await without_vault.resolve(
+                "alice", GatewaySelection(gateway_id="gw", model_id="m1"), None
+            )
+        assert rejected.value.code == "secret_vault_unconfigured"
+        assert rejected.value.status == 503
+        assert (await service.get("alice")).revision == 1
+    finally:
+        await store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["raise", "empty", "wrong_type"])
+async def test_vault_encryption_failure_is_service_error_and_does_not_save(tmp_path, failure):
+    class BrokenVault(FakeVault):
+        def encrypt(self, context, plaintext):
+            if failure == "raise":
+                raise RuntimeError("private-encryption-backend-detail")
+            return "" if failure == "empty" else b"invalid-ciphertext"
+
+    store, service = await _open(tmp_path, BrokenVault())
+    try:
+        with pytest.raises(ServiceError) as rejected:
+            await service.update(
+                "alice", _update(gateway=_gateway(api_key="vault-write-test-credential"))
+            )
+        assert rejected.value.code == "secret_vault_unavailable"
+        assert rejected.value.status == 503
+        assert "private-encryption-backend-detail" not in str(rejected.value)
+        assert (await service.get("alice")).revision == 0
+    finally:
+        await store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["raise", "wrong_type", "invalid_utf8"])
+async def test_vault_decryption_failure_is_service_error_without_private_details(tmp_path, failure):
+    class BrokenVault(FakeVault):
+        def decrypt(self, context, ciphertext):
+            if failure == "raise":
+                raise RuntimeError("private-decryption-backend-detail")
+            return "invalid-plaintext" if failure == "wrong_type" else b"\xff"
+
+    store, service = await _open(tmp_path, FakeVault())
+    try:
+        await service.update(
+            "alice", _update(gateway=_gateway(api_key="vault-read-test-credential"))
+        )
+        broken = ModelGatewayService(store, BrokenVault())
+        with pytest.raises(ServiceError) as rejected:
+            await broken.resolve(
+                "alice", GatewaySelection(gateway_id="gw", model_id="m1"), None
+            )
+        assert rejected.value.code == "secret_vault_unavailable"
+        assert rejected.value.status == 503
+        assert "private-decryption-backend-detail" not in str(rejected.value)
+        assert (await service.get("alice")).revision == 1
     finally:
         await store.close()
 

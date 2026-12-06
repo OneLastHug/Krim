@@ -85,6 +85,8 @@ export function gatewayDiscoveryError(error: unknown): string {
       provider_protocol: "端点返回的模型列表格式无效，可手动添加模型。",
       provider_response_limit: "端点模型列表超过大小限制，请手动添加所需模型。",
       provider_config: "接入配置不可用，请检查地址、密钥或环境变量引用。",
+      secret_vault_unconfigured: "服务端未配置密钥保险库，无法安全保存或使用 API Key。请联系管理员启用后重试。",
+      secret_vault_unavailable: "服务端密钥保险库不可用，无法加密或解密 API Key。请联系管理员检查主密钥和加密组件。",
       not_found: "供应商已被移除，请重新读取配置。",
       invalid_input: "请检查 API 基础地址、协议和密钥设置。",
     };
@@ -113,7 +115,9 @@ export function gatewayUpdate(document: GatewayDocument, requestKey: string, cre
 export function gatewayError(error: unknown): string {
   if (!(error instanceof RequestError)) return error instanceof Error && !/fetch|network|load|json/i.test(error.message) ? error.message : "无法确认保存结果，请重新读取配置后核对。";
   const copy: Record<string, string> = {
-    revision_conflict: "配置已被其他操作更新，请重新读取后再保存。", session_busy: "会话仍在运行或排队，完成后才能切换模型。", session_closed: "会话已关闭，无法切换模型。", permission_denied: "当前账号没有修改权限。", unauthorized: "登录已失效，请重新登录。", provider_config: "模型接入配置不可用。请检查 API 地址、协议、密钥及服务端密钥保险库。", provider_not_configured: "尚未配置可用模型，请先添加供应商与模型。", target_binding_changed: "会话运行配置已变化，请重新读取会话。", invalid_input: "配置无效，请检查地址、模型 ID 和推理参数。", key_conflict: "请求标识冲突，请重新读取配置。", facts_corrupt: "保存的模型配置无法读取，请检查服务端数据。",
+    revision_conflict: "配置已被其他操作更新，请重新读取后再保存。", session_busy: "会话仍在运行或排队，完成后才能切换模型。", session_closed: "会话已关闭，无法切换模型。", permission_denied: "当前账号没有修改权限。", unauthorized: "登录已失效，请重新登录。", provider_config: "模型接入配置不可用。请检查 API 地址、协议、密钥或服务器环境变量引用。", provider_not_configured: "尚未配置可用模型，请先添加供应商与模型。", target_binding_changed: "会话运行配置已变化，请重新读取会话。", invalid_input: "配置无效，请检查地址、模型 ID 和推理参数。", key_conflict: "请求标识冲突，请重新读取配置。", facts_corrupt: "保存的模型配置无法读取，请检查服务端数据。",
+    secret_vault_unconfigured: "服务端未配置密钥保险库，无法安全保存或使用 API Key。请联系管理员启用后重试。",
+    secret_vault_unavailable: "服务端密钥保险库不可用，无法加密或解密 API Key。请联系管理员检查主密钥和加密组件。",
   };
   return copy[error.code] ?? (error.status >= 500 ? "服务暂不可用，无法确认保存结果，请重新读取后核对。" : "操作未完成，请重新读取配置后重试。");
 }

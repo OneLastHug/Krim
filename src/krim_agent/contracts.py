@@ -116,6 +116,8 @@ ERROR_CODES = frozenset(
         "tool_binding_changed",
         "provider_event",
         "provider_config",
+        "secret_vault_unconfigured",
+        "secret_vault_unavailable",
         "provider_not_configured",
         "provider_request_limit",
         "provider_response_limit",
