@@ -156,3 +156,30 @@ async def test_missing_unique_constraint_still_rejects_database(tmp_path: Path):
         await engine.dispose()
     with pytest.raises(ServiceError, match="database_invalid"):
         await SQLiteStore.open(path)
+
+
+async def test_notice_protocol_upgrade_preserves_data_and_blocks_old_program(tmp_path, monkeypatch):
+    import sqlite3
+
+    from krim_agent.storage import sqlite as storage
+
+    path = tmp_path / "version29.sqlite"
+    await legacy22(path)
+    store = await SQLiteStore.open(path)
+    await store.close()
+    with sqlite3.connect(path) as conn:
+        conn.execute("PRAGMA user_version=29")
+        before = conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    upgraded = await SQLiteStore.open(path)
+    assert upgraded.schema_version == 30
+    assert await upgraded.work_read(lambda conn: conn.scalar(select(sessions.c.title).where(
+        sessions.c.id == "legacy-session",
+    ))) == "Preserved"
+    await upgraded.close()
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 30
+        after = conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        assert after == before
+    monkeypatch.setattr(storage, "SCHEMA_VERSION", 29)
+    with pytest.raises(ServiceError, match="database_invalid"):
+        await SQLiteStore.open(path)

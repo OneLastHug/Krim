@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Check, Copy, CornerDownLeft, FileText, Plus, SlidersHorizontal, UserPlus, Users } from "lucide-react";
-import { RequestError, request } from "../../api";
+import { object, RequestError, request } from "../../api";
 import { chatReason } from "../../lib/copy";
 import { Button } from "../../components/ui/button";
 import { Textarea } from "../../components/ui/textarea";
@@ -17,6 +17,7 @@ import {
   platformMeta,
   roomPath,
   type Destination,
+  type Delivery,
   type Mention,
   type Message,
 } from "./contracts";
@@ -49,6 +50,7 @@ function presenceTone(memberStatus: string | undefined, deliveryStatus: string |
 
 function sameSender(a: Message | undefined, b: Message): boolean {
   if (!a) return false;
+  if (b.sender.kind === "agent") return false;
   if (a.sender.kind !== b.sender.kind || a.sender.id !== b.sender.id) return false;
   if ((a.sender.installation_id ?? null) !== (b.sender.installation_id ?? null)) return false;
   if (typeof a.created_at === "number" && typeof b.created_at === "number") {
@@ -79,6 +81,9 @@ export default function CollaborationThread({
   const [pending, setPending] = useState<ReturnType<typeof messageIntent> | null>(null);
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState("");
+  const [retrying, setRetrying] = useState<string[]>([]);
+  const [retried, setRetried] = useState<string[]>([]);
+  const retryFlights = useRef(new Set<string>());
   const [copiedId, setCopiedId] = useState("");
   const mounted = useRef(false), inFlight = useRef(false), composing = useRef(false);
   const input = useRef<HTMLTextAreaElement>(null), scroll = useRef<HTMLDivElement>(null);
@@ -215,6 +220,42 @@ export default function CollaborationThread({
     }
   }
 
+  async function retryDelivery(message: Message, delivery: Delivery) {
+    if (!canWrite || delivery.id.startsWith("peer-notice-") || retryFlights.current.has(delivery.id) || retried.includes(delivery.id)) return;
+    retryFlights.current.add(delivery.id); setRetrying(value => [...value, delivery.id]); setSendError("");
+    const prefix = `retry.${delivery.id}.`;
+    const rejectedAttempt = currentUserId ? [...messages].reverse().find(item =>
+      item.sender.kind === "human" && item.sender.id === currentUserId && item.request_key?.startsWith(prefix)
+      && item.audience.rejected.some(value => value.agent_id === delivery.target.agent_id)) : undefined;
+    try {
+      const accepted = object(await request(`${roomPath(workspace, roomId)}/messages`, apiKey, {
+        request_key: prefix + (rejectedAttempt?.id ?? "first"),
+        topic_id: message.topic_id ?? null,
+        content: [
+          { kind: "text", text: "请按当前有效工作模式和权限重试引用的任务，保持原任务范围，完成后定向报告结果。" },
+          { kind: "quote", message_id: message.id },
+          ...(message.sender.kind === "agent" ? [
+            { kind: "text", text: "请通过群聊接口把回执和最终结果定向发送给原任务发送者，并关联原任务：" },
+            { kind: "mention", target: { kind: "agent", id: message.sender.id } },
+          ] : []),
+        ],
+        audience: { kind: "agents", agent_ids: [delivery.target.agent_id] }, reply_to: message.id,
+      }));
+      if (!mounted.current) return;
+      const recorded = object(accepted.message);
+      if (recorded.conversation_id !== roomId || recorded.reply_to !== message.id) throw new Error("重试回执不匹配");
+      if (!Array.isArray(accepted.deliveries) || !accepted.deliveries.some(item => object(object(item).target).agent_id === delivery.target.agent_id)) {
+        setSendError("重试消息已记录，但目标成员未接受投递；请查看成员状态与投递原因。");
+      } else setRetried(value => [...value, delivery.id]);
+      setUpdates(value => value + 1);
+    } catch (err) {
+      if (mounted.current) setSendError(err instanceof RequestError && [401, 403, 404, 422, 429].includes(err.status) ? chatReason(err) : "重试结果未确认；再次点击将核实原请求，不会重复派发。");
+    } finally {
+      retryFlights.current.delete(delivery.id);
+      if (mounted.current) setRetrying(value => value.filter(id => id !== delivery.id));
+    }
+  }
+
   async function copyMessage(message: Message) {
     const plain = message.content
       .map(block => block.kind === "text" || block.kind === "quote" ? block.text ?? "" : "")
@@ -284,6 +325,8 @@ export default function CollaborationThread({
     ["agent_unavailable", "成员不可用"],
     ["permission_denied", "无权唤醒"],
   ]);
+  const failureStages: Record<string, string> = { workspace_binding: "工作区解析或绑定阶段", execution_admission: "执行准入阶段", workspace_preparation: "工作区准备阶段", tool_authorization: "工具授权阶段", tool_execution: "工具执行阶段", model_execution: "模型请求阶段" };
+  const failureReasons: Record<string, string> = { workspace_contract_required: "工作区模式或准备条件尚未满足", permission_denied: "授权检查未通过", project_readonly: "当前项目仅允许读取", environment_not_ready: "开发环境尚未就绪", environment_project_not_ready: "项目环境尚未准备", environment_binding_changed: "执行环境绑定已变化", source_changed: "原始用户指令已变化，请核对当前任务与基线", workspace_unavailable: "工作区或基线当前不可用", execution_unknown: "准备结果未确认，需先核实", revision_conflict: "配置已更新，本次未执行", step_limit: "已达到本轮步骤预算", provider_http_error: "模型请求失败" };
 
   return (
     <section className="chat-workbench collaboration-thread" aria-label="协作会话">
@@ -432,9 +475,10 @@ export default function CollaborationThread({
                           )}
                           {message.audience.agent_ids.length > 0 && (
                             <span className="collab-msg-audience">
-                              → {message.audience.agent_ids.map(roleName).join("、")}
+                              {message.audience.agent_ids.map(id => <span key={id} className="collab-mention-chip" title={id}>{choices.find(choice => choice.id === id)?.token ?? `@${roleName(id)}`}</span>)}
                             </span>
                           )}
+                          {sender.kind === "agent" && message.audience.agent_ids.length === 0 && <span className="collab-msg-audience">{room.kind === "direct" ? "私聊回复" : "群内回复"}</span>}
                           {timestamp && <span className="collab-msg-time">{timestamp}</span>}
                         </div>
                       )}
@@ -484,8 +528,9 @@ export default function CollaborationThread({
 
                       {deliveries.filter(delivery => delivery.message_id === message.id && ["failed", "cancelled"].includes(delivery.status)).map(delivery => (
                         <p className="collab-rejected-note" role="status" key={delivery.id}>
-                          {roleName(delivery.target.agent_id)}：{deliveryLabels[delivery.status] ?? delivery.status}{delivery.code ? `（${delivery.code}）` : ""}
+                          @{roleName(delivery.target.agent_id)}：{delivery.id.startsWith("peer-notice-") ? "只读结果通知未完成" : deliveryLabels[delivery.status] ?? delivery.status}{delivery.failure_stage ? ` · ${failureStages[delivery.failure_stage] ?? delivery.failure_stage}` : ""}{delivery.code ? ` · ${failureReasons[delivery.code] ?? "请查看详细原因"}（${delivery.code}）` : ""}
                           <button type="button" className="collab-msg-action-btn" onClick={() => setMemberId(delivery.target.agent_id)}>查看执行详情</button>
+                          {canWrite && !delivery.id.startsWith("peer-notice-") && <button type="button" className="collab-msg-action-btn" disabled={retrying.includes(delivery.id) || retried.includes(delivery.id)} onClick={() => void retryDelivery(message, delivery)}>{retried.includes(delivery.id) ? "已提交重试" : retrying.includes(delivery.id) ? "正在重试…" : "重试此任务"}</button>}
                         </p>
                       ))}
 

@@ -118,7 +118,8 @@ APPLICATION_ID = 0x4B4C4331
 # 26: 项目级默认执行环境偏好（脚本沙箱/开发工作区）；只存偏好，不创建环境。
 # 27: peer 副本选择、准备回执、不可变产物与显式处置动作。
 # 28: child Run 独立规划模式；29：协作会话来源与群聊项目变更回执。
-SCHEMA_VERSION = 29
+# 30: 受限失败通知协议；旧程序不得把通知投递当作原任务重新执行。
+SCHEMA_VERSION = 30
 GENERAL_TABLE_NAMES = (
     PLANNING_TABLE_NAMES | INTERACTION_TABLE_NAMES | CONTEXT_TABLE_NAMES | GOAL_TABLE_NAMES
 )
@@ -370,7 +371,8 @@ class SQLiteStore:
                     await conn.exec_driver_sql(f"PRAGMA user_version={SCHEMA_VERSION}")
                 else:
                     current_tables = set(metadata.tables) | set(TABLES)
-                    schema29 = current_tables
+                    schema30 = current_tables
+                    schema29 = schema30
                     schema28 = schema29 - ORIGIN_TABLE_NAMES
                     schema27 = schema28 - CHILD_INTERACTION_TABLE_NAMES - CONTINUATION_TABLE_NAMES
                     schema26 = schema27 - PEER_WORKSPACE_TABLE_NAMES
@@ -448,6 +450,7 @@ class SQLiteStore:
                         27: schema27,
                         28: schema28,
                         29: schema29,
+                        30: schema30,
                     }.get(version, set())
                     if (
                         application != APPLICATION_ID

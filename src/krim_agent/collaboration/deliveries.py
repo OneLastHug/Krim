@@ -48,6 +48,7 @@ class DeliveryService:
         self.store = store
         self.authorizer = authorizer
         self.repository = CollaborationRepository(store)
+        self.terminal_hook: Any = None
 
     async def _allowed(self, conn: AsyncConnection, intent: DeliveryIntent) -> bool:
         await self.repository.check_target_in_transaction(conn, intent.grant, intent.target)
@@ -385,6 +386,8 @@ class DeliveryService:
                 f"delivery.{status}",
                 {"delivery_id": row["id"], "code": code},
             )
+            if self.terminal_hook is not None:
+                await self.terminal_hook(conn, {**row, "status": status, "code": code})
 
         async def confirm() -> bool | None:
             return True if await self.store.work_read(applied) else None
@@ -642,12 +645,40 @@ class DeliveryService:
                     execution_continuations.c.delivery_id == row["id"],
                 ))).mappings().one_or_none()
                 next_launch = continuation["next_launch"] if continuation else None
+                failure_stage = None
+                if row["status"] in {"failed", "cancelled"}:
+                    from krim_agent.storage.models import run_events, turns
+
+                    launch = next_launch or row["launch"]
+                    failure_stage = "workspace_binding"
+                    if launch is not None:
+                        run_id = await conn.scalar(select(turns.c.run_id).where(
+                            turns.c.id == launch["turn_id"],
+                        ))
+                        failure_stage = "execution_admission"
+                        if run_id is not None:
+                            last_tool = await conn.scalar(select(run_events.c.data).where(
+                                run_events.c.run_id == run_id, run_events.c.kind == "tool_end",
+                            ).order_by(run_events.c.seq.desc()).limit(1))
+                            if last_tool is not None and last_tool.get("status") != "ok":
+                                failure_stage = (
+                                    "workspace_preparation"
+                                    if last_tool.get("host_operation") == "workspace_prepare"
+                                    else "tool_authorization"
+                                    if last_tool.get("executor_started") is False
+                                    else "tool_execution"
+                                )
+                            elif await conn.scalar(select(run_events.c.seq).where(
+                                run_events.c.run_id == run_id, run_events.c.kind == "model_start",
+                            ).limit(1)) is not None:
+                                failure_stage = "model_execution"
                 projected.append({
                     "id": row["id"], "message_id": row["message_id"],
                     "target": row["intent"]["target"], "status": row["status"],
                     "launch": next_launch or row["launch"],
                     **({"planning_launch": row["launch"]} if next_launch else {}),
                     "code": row["code"], "reply_message_id": row["reply_message_id"],
+                    **({"failure_stage": failure_stage} if failure_stage is not None else {}),
                 })
             return tuple(projected)
 

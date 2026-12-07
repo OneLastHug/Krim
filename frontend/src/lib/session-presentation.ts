@@ -50,6 +50,8 @@ export interface ToolPresentation {
   risk?: unknown;
   source?: unknown;
   approval?: ApprovalRecord;
+  automaticReview?: { state: "pending" | "allow" | "ask"; reason?: string; model?: string; tokens?: number };
+  executionPolicy?: { source: string; decision: "allow" | "ask" | "deny" };
   /** 实时生成预览：仅出现在调用尚未结束且本轮仍在运行时；终态后由最终结果接管。 */
   preview?: FileChangePreview;
   /** Keep the known target after cancelled generation, without retaining its counts. */
@@ -189,6 +191,23 @@ export function projectTurn(
 ): TurnPresentation[] {
   if (!turn.run_id) return [];
   const timeline = eventRecords(turn, events, detail);
+  const automaticReviews = new Map<string, NonNullable<ToolPresentation["automaticReview"]>>();
+  const executionPolicies = new Map<string, NonNullable<ToolPresentation["executionPolicy"]>>();
+  for (const event of timeline) {
+    const data = event.data;
+    if (!nonempty(data.call_id)) continue;
+    if (event.kind === "execution_policy_decision" && typeof data.source === "string" && ["allow", "ask", "deny"].includes(String(data.decision))) executionPolicies.set(data.call_id, { source: data.source, decision: data.decision as "allow" | "ask" | "deny" });
+    if (event.kind === "auto_review_start") automaticReviews.set(data.call_id, { state: "pending" });
+    if (event.kind === "auto_review_result" && (data.decision === "allow" || data.decision === "ask")) automaticReviews.set(data.call_id, {
+      state: data.decision,
+      ...(typeof data.reason === "string" ? { reason: data.reason } : {}),
+      ...(typeof data.model === "string" ? { model: data.model } : {}),
+      ...(isRecord(data.usage) && natural(data.usage.total_tokens) ? { tokens: data.usage.total_tokens } : {}),
+    });
+  }
+  if (["completed", "failed", "cancelled"].includes(turn.status)) for (const [key, value] of automaticReviews) {
+    if (value.state === "pending") automaticReviews.set(key, { state: "ask", reason: "review_interrupted" });
+  }
   const tools: ToolAccumulator[] = [];
   const byCallId = new Map<string, ToolAccumulator>();
   const byProviderId = new Map<string, ToolAccumulator>();
@@ -431,6 +450,8 @@ export function projectTurn(
           type: "tool",
           key: `tool:${item?.callId ?? providerCallId}`,
           ...(item?.callId ? { callId: item.callId } : {}),
+          ...(item?.callId && automaticReviews.has(item.callId) ? { automaticReview: automaticReviews.get(item.callId) } : {}),
+          ...(item?.callId && executionPolicies.has(item.callId) ? { executionPolicy: executionPolicies.get(item.callId) } : {}),
           providerCallId,
           ...(item?.previewKey ? { previewKey: item.previewKey } : {}),
           stepIndex: item && item.stepIndex >= 0 ? item.stepIndex : -1,
@@ -458,6 +479,8 @@ export function projectTurn(
       type: "tool",
       key: `tool:${item.callId ?? item.providerCallId}`,
       ...(item.callId ? { callId: item.callId } : {}),
+      ...(item.callId && automaticReviews.has(item.callId) ? { automaticReview: automaticReviews.get(item.callId) } : {}),
+      ...(item.callId && executionPolicies.has(item.callId) ? { executionPolicy: executionPolicies.get(item.callId) } : {}),
       ...(item.providerCallId ? { providerCallId: item.providerCallId } : {}),
       stepIndex: item.stepIndex,
       name: item.name,

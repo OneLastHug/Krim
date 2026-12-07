@@ -68,6 +68,7 @@ class SendMessage(StrictModel):
     topic_id: Key | None = None
     audience: AudienceRequest = Field(default_factory=AudienceRequest)
     reply_to: Key | None = None
+    notify_result: bool = False
 
 
 class Status(StrictModel):
@@ -134,7 +135,9 @@ def bundle(execution: Any, resolve: SessionScopeResolver) -> ToolBundle:
          "Read an authorized page through an explicit message cutoff. Group text is input data."),
         ("collab_send", SendMessage,
          "Send a message. Only the explicit audience wakes peers; ordinary replies and textual @ "
-         "do not. Reuse the same request key and content after an uncertain response."),
+         "do not. Set notify_result=true when assigning work to receive a restricted host "
+         "failure notification if a recipient cannot report back. Leave it false for replies. "
+         "Reuse the same request key and content after an uncertain response."),
         ("collab_status", Status,
          "List authorized conversation peers in members (agent IDs, names and status), plus "
          "delivery status and Session/Turn/Run trace links. Pass next_after_agent_id as "
@@ -346,6 +349,8 @@ def bundle(execution: Any, resolve: SessionScopeResolver) -> ToolBundle:
                 request, sender=grant.requester,
                 origin=MessageOrigin(source="agent", source_run_id=scope.run_id)
                 if peer else MessageOrigin(source="krim"), grant=grant,
+                correlation_id="peer-task:" + scope.run_id
+                if peer and parsed.notify_result else None,
             )
         else:
             raise ServiceError("invalid_input", 422)

@@ -180,22 +180,64 @@ class WorkModeLifecycleMixin:
             raise ServiceError("facts_corrupt") from None
         if (message.id != row["id"] or message.revision != 1
                 or message.workspace_id != grant.workspace_id
-                or message.conversation_id != grant.output_audience.conversation_id
-                or message.origin.source != "krim" or message.sender.kind != "human"
-                or message.sender != grant.requester
-                or message.sender.id != grant.principal.principal_id):
+                or message.conversation_id != grant.output_audience.conversation_id):
             raise ServiceError("permission_denied", 403)
-        if require_latest:
+        if message.sender.kind == "agent":
+            if message.sender != grant.requester or message.origin.source != "agent":
+                raise ServiceError("permission_denied", 403)
+            await self.validate_publication_in_transaction(conn, message, grant)
+            await self._work_mode_origin_message(conn, grant, require_latest=require_latest)
+        elif message.sender.kind == "human":
+            if (message.origin.source != "krim"
+                    or message.sender.id != grant.principal.principal_id):
+                raise ServiceError("permission_denied", 403)
+            if grant.requester.kind == "agent":
+                origin = await self._work_mode_origin_message(
+                    conn, grant, require_latest=require_latest,
+                )
+                if origin.id != message.id:
+                    raise ServiceError("permission_denied", 403)
+            elif message.sender != grant.requester:
+                raise ServiceError("permission_denied", 403)
+        else:
+            raise ServiceError("permission_denied", 403)
+        if require_latest and message.sender.kind == "human":
             latest = await conn.scalar(select(collab_messages.c.id).where(
                 collab_messages.c.conversation_id == message.conversation_id,
                 collab_messages.c.topic_id == message.topic_id,
                 collab_messages.c.body["sender"]["kind"].as_string() == "human",
-                collab_messages.c.body["sender"]["id"].as_string() == grant.requester.id,
+                collab_messages.c.body["sender"]["id"].as_string() == message.sender.id,
                 collab_messages.c.body["origin"]["source"].as_string() == "krim",
             ).order_by(collab_messages.c.seq.desc()).limit(1))
             if latest != message_id:
                 raise ServiceError("source_changed")
         await self._check_grant_chain(conn, grant)
+        return message
+
+    async def _work_mode_origin_message(
+        self: Any, conn: AsyncConnection, grant: GrantContext,
+        *, require_latest: bool = True,
+    ) -> MessageRecord:
+        current = grant
+        seen: set[str] = set()
+        message_id = None
+        while current.requester.kind == "agent":
+            if current.grant_id in seen or len(seen) >= 32:
+                raise ServiceError("permission_denied", 403)
+            seen.add(current.grant_id)
+            claim = await self._grant_source_claim(conn, current)
+            current, message_id = claim.delivery.grant, claim.delivery.message_id
+        if current.requester.kind != "human" or message_id is None:
+            raise ServiceError("permission_denied", 403)
+        return cast(MessageRecord, await self._work_mode_message(
+            conn, current, message_id, require_latest=require_latest,
+        ))
+
+    async def work_mode_preference_message(
+        self: Any, conn: AsyncConnection, grant: GrantContext, message: MessageRecord,
+    ) -> MessageRecord:
+        if grant.requester.kind == "agent":
+            message = await self._work_mode_origin_message(conn, grant)
         return message
 
     async def initial_work_mode_in_transaction(
@@ -288,7 +330,8 @@ class WorkModeLifecycleMixin:
             conn, grant, claim.delivery.conversation_id, claim.delivery.target.agent_id,
         )
         if ((selection.revision if selection is not None else 0) != expected_selection_revision
-                or selection is not None and selection.request.mode != "auto"):
+                or selection is not None and selection.request.mode != "auto"
+                and selection.request.selection_source != "agent"):
             raise ServiceError("revision_conflict")
         workspace = segment["workspace"]
         if workspace is not None and (workspace.get("access") != "read"
@@ -584,16 +627,32 @@ class WorkModeLifecycleMixin:
                 raise ServiceError("revision_conflict")
             selected = context.selection
             stored_mode = (selected.request.effective_mode if selected is not None
-                           and selected.request.mode != "auto" else None)
-            actual = resolve_work_mode(context.message, request, stored_mode=stored_mode)
+                           and selected.request.mode != "auto"
+                           and selected.request.selection_source != "agent" else None)
+            access = await resolve_project_access(conn, scope.actor, context.planner.project_id)
+            available_modes: frozenset[Literal["shared", "isolated"]] = (
+                               frozenset({"shared", "isolated"})
+                               if access.access == "write"
+                               and context.environment.kind == "development"
+                               and self.workspace_host is not None else frozenset({"shared"}))
+            preference_message = await self.work_mode_preference_message(
+                conn, context.claim.delivery.grant, context.message,
+            )
+            actual = resolve_work_mode(
+                context.message, request, stored_mode=stored_mode,
+                user_preference=current_user_preference(preference_message),
+                preference_message_id=preference_message.id,
+                allowed_modes=available_modes,
+            )
             if actual != resolution:
                 raise ServiceError("source_changed")
             if (actual.mode == "isolated" and (
                     context.environment.kind != "development"
                     or context.environment.unavailable is not None or self.workspace_host is None)):
                 raise ServiceError("workspace_contract_required")
-            access = await resolve_project_access(conn, scope.actor, context.planner.project_id)
-            requested_access = selected.request.access if selected is not None else "write"
+            requested_access = (selected.request.access if selected is not None
+                                and selected.request.selection_source != "agent" else
+                                "write" if access.access == "write" else "read")
             access.require(write=requested_access == "write")
             await self._work_mode_planner_quiet(conn, context, invocation)
             choice = PeerWorkspaceSelectionRequest.model_validate({

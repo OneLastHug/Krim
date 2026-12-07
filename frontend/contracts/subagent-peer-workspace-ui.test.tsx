@@ -97,6 +97,26 @@ test("working_tree 基线在宿主未允许时禁用，允许后可选", async (
   expect(optionByValue("working_tree").disabled).toBe(false);
 });
 
+test("保存工作模式不强制填写备注，也不再显示提交审批式文案", async () => {
+  const state = stateFixture(reviewFixture(), artifactFixture(null));
+  await render(state);
+  await act(async () => button("工作模式").click());
+  const reason = document.querySelector<HTMLTextAreaElement>("textarea")!;
+  expect(reason.required).toBe(false);
+  expect(button("保存工作模式").disabled).toBe(false);
+  expect(document.body.textContent).not.toContain("提交模式请求");
+  expect(document.body.textContent).toContain("操作是否需要确认，由执行策略决定");
+});
+
+test("模型上次选过共享不改变用户的自动配置", async () => {
+  const review = reviewFixture();
+  review.selection!.request.mode = "shared";
+  review.selection!.request.selection_source = "agent";
+  await render(stateFixture(review, artifactFixture(null)));
+  await act(async () => button("工作模式").click());
+  expect(optionByValue("auto").selected).toBe(true);
+});
+
 test("请求整合先出独立确认并回传原 artifact", async () => {
   const state = stateFixture(reviewFixture(), artifactFixture(null));
   await render(state);

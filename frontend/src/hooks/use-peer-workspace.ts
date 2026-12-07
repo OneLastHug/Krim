@@ -7,7 +7,7 @@ import {
   collectPeerWorkspace, readPeerWorkspaceAction, readPeerWorkspaceArtifact, readPeerWorkspaceFile,
   readPeerWorkspaceReview, requestPeerWorkspaceAction, selectPeerWorkspace,
 } from "../lib/peer-workspace-client";
-import type { PeerWorkspaceAction, PeerWorkspaceArtifact, PeerWorkspaceReview, PeerWorkspaceSelectionBody } from "../lib/peer-workspace-contracts";
+import type { PeerWorkspaceAction, PeerWorkspaceArtifact, PeerWorkspaceReview, PeerWorkspaceSelection, PeerWorkspaceSelectionBody } from "../lib/peer-workspace-contracts";
 import { projectWorkspacePhases, workspaceActionObservation } from "../lib/peer-workspace-presentation";
 
 export interface PeerWorkspaceTarget { workspace: string; conversationId: string; agentId: string; deliveryId?: string; identityKey: string }
@@ -40,6 +40,8 @@ export function usePeerWorkspace({ apiKey, target, canWrite, canApprove, enabled
   const [receipt, setReceipt] = useState({ identity: "", text: "" });
   const [files, setFiles] = useState<FileView>({ identity: "", path: "", source: null, copy: null, loading: false, error: "" });
   const keys = useRef(new Map<string, string>());
+  const savedSelection = useRef<{ identity: string; value: PeerWorkspaceSelection } | null>(null);
+  const pendingSelection = useRef<{ identity: string; marker: string; requested: string; body: PeerWorkspaceSelectionBody } | null>(null);
   const fileRequest = useRef(0);
   const [selectedArtifact, setSelectedArtifact] = useState({ identity: "", id: "" });
   const selectedRef = useRef(selectedArtifact); selectedRef.current = selectedArtifact;
@@ -71,6 +73,7 @@ export function usePeerWorkspace({ apiKey, target, canWrite, canApprove, enabled
         if (!valid()) return;
         checkActor(actor);
         const review = await readPeerWorkspaceReview(...queryArgs, target.agentId, target.deliveryId, controller.signal);
+        if (!valid()) return;
         const projected = projectWorkspacePhases(review.execution);
         if (projected.error) throw new Error(projected.error);
         const picked = selectedRef.current.identity === identity ? review.artifacts.find(item => item.id === selectedRef.current.id) : null;
@@ -80,6 +83,14 @@ export function usePeerWorkspace({ apiKey, target, canWrite, canApprove, enabled
         const after = parseActor(await request("/v2/me", apiKey, undefined, controller.signal));
         if (!valid()) return;
         if (!equalActor(actor, after)) throw new RequestError(403, "permission_denied");
+        const saved = savedSelection.current;
+        if (saved?.identity === identity && (review.selection?.revision ?? 0) < saved.value.revision) review.selection = saved.value;
+        const pendingMode = pendingSelection.current;
+        if (pendingMode?.identity === identity && review.selection?.request.request_key === pendingMode.body.request_key) {
+          savedSelection.current = { identity, value: review.selection };
+          pendingSelection.current = null; keys.current.delete(identity + pendingMode.marker);
+          setReceipt({ identity, text: "已从服务端确认工作模式保存成功。" });
+        }
         setSnapshot(value => {
           const prior = value.identity === identity ? value.approvalAction : null;
           const fresh = prior && review.actions.find(item => item.id === prior.id && item.state === "accepted" && item.operation_run_id === prior.operation_run_id && item.operation_turn_id === prior.operation_turn_id && item.operation_session_id === prior.operation_session_id);
@@ -116,16 +127,20 @@ export function usePeerWorkspace({ apiKey, target, canWrite, canApprove, enabled
       const actor = parseActor(await request("/v2/me", apiKey));
       if (!owns()) return false;
       checkActor(actor);
-      await effect();
+      const result = await effect();
       if (!owns()) return false;
       keys.current.delete(identity + marker);
-      setSnapshot(value => value.identity === identity ? { ...initial(identity), loading: false } : value);
+      if (capability === "can_select") { savedSelection.current = { identity, value: result as PeerWorkspaceSelection }; pendingSelection.current = null; }
+      setSnapshot(value => value.identity === identity ? capability === "can_select" && value.review
+        ? { ...value, review: { ...value.review, selection: result as PeerWorkspaceSelection } }
+        : { ...initial(identity), loading: false } : value);
       setFiles({ identity, path: "", source: null, copy: null, loading: false, error: "" });
-      setReceipt({ identity, text: "请求已提交，正在读取宿主确认结果。" }); reload();
+      setReceipt({ identity, text: capability === "can_select" ? "工作模式已保存，后续任务使用此配置。" : "操作已提交，可在执行详情查看处理结果。" }); reload();
       return true;
     } catch (error) {
       if (!owns()) return false;
       if (definitive(error)) keys.current.delete(identity + marker);
+      if (definitive(error) && capability === "can_select") pendingSelection.current = null;
       setSnapshot(value => value.identity === identity ? { ...initial(identity), loading: false } : value);
       setReceipt({ identity, text: definitive(error) ? chatReason(error) : "结果未确认，请先读取状态；重试会保留原请求键。" }); reload();
       return false;
@@ -135,10 +150,19 @@ export function usePeerWorkspace({ apiKey, target, canWrite, canApprove, enabled
   async function selectMode(body: Omit<PeerWorkspaceSelectionBody, "request_key" | "expected_revision">) {
     const review = visible.review;
     if (!review || !quiet) return false;
-    if (body.baseline_source === "working_tree" && (!review.user_preference.working_tree_allowed || !review.user_preference.source_message_id || review.user_preference.source_message_id !== review.source_message_id)) return false;
-    const payload = { ...body, expected_revision: review.selection?.revision ?? 0, ...(body.baseline_source === "working_tree" ? { source_message_id: review.user_preference.source_message_id! } : {}) };
-    const marker = JSON.stringify(["selection", payload]);
-    return mutate(marker, "can_select", () => selectPeerWorkspace(...queryArgs, target.agentId, { ...payload, request_key: newKey(marker) }));
+    if (body.baseline_source === "working_tree" && (!review.user_preference.working_tree_allowed || !review.user_preference.source_message_id)) return false;
+    const payload = { ...body, reason: body.reason.trim() || "用户在界面保存工作模式。", expected_revision: review.selection?.revision ?? 0, ...(body.baseline_source === "working_tree" ? { source_message_id: review.user_preference.source_message_id! } : {}) };
+    const requested = JSON.stringify({ ...body, reason: payload.reason });
+    const prior = pendingSelection.current;
+    const original = prior?.identity === identity && prior.requested === requested ? prior : null;
+    const marker = original?.marker ?? JSON.stringify(["selection", payload]);
+    return mutate(marker, "can_select", async () => {
+      const pending = original ?? { identity, marker, requested, body: { ...payload, request_key: newKey(marker) } };
+      pendingSelection.current = pending;
+      const result = await selectPeerWorkspace(...queryArgs, target.agentId, pending.body);
+      if (result.conversation_id !== target.conversationId || result.agent_id !== target.agentId || result.request.mode !== pending.body.mode || result.revision <= pending.body.expected_revision) throw new Error("工作模式保存回执不匹配，请重新读取。");
+      return result;
+    });
   }
   async function collect() {
     const preparation = visible.review?.preparation;

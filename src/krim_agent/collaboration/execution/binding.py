@@ -95,6 +95,14 @@ class BindingMixin(AuthorityMixin):
                 await verify(conn, claim, dict(old_turn))
             elif continuation:
                 raise ServiceError("facts_corrupt")
+            notice: dict[str, Any] | None = None
+            if claim.delivery.id.startswith("peer-notice-"):
+                notice_reader = getattr(self, "failure_notice_in_transaction", None)
+                if notice_reader is None:
+                    raise ServiceError("workspace_contract_required")
+                notice = await notice_reader(conn, claim.delivery)
+                if notice is None or notice.get("delivery_id") != claim.delivery.id:
+                    raise ServiceError("permission_denied", 403)
             # 环境与来源授权在同一事务内解析：项目默认/宿主规则决定，角色名称
             # 与产品入口都不参与。环境身份随后进入分段键，变化即新上下文段。
             try:
@@ -136,17 +144,29 @@ class BindingMixin(AuthorityMixin):
             if discussion_only:
                 selection = None
             initial_mode = getattr(self, "initial_work_mode_in_transaction", None)
-            if not continuation and initial_mode is not None and not discussion_only:
+            if not continuation and initial_mode is not None and not discussion_only and not notice:
                 selection = await initial_mode(conn, claim, selection)
             requested_mode = (selection.request.mode if selection is not None
                               else self.collaboration.configuration.default_work_mode)
-            planning = (not discussion_only and not continuation and grant.project_id is not None
-                        and grant.requester.kind == "human" and requested_mode == "auto")
+            if (not continuation and not notice and selection is not None
+                    and selection.request.selection_source == "agent"):
+                incoming = await conn.scalar(select(collab_messages.c.body).where(
+                    collab_messages.c.id == claim.delivery.message_id,
+                ))
+                response = (grant.requester.kind == "agent" and incoming is not None
+                            and incoming.get("reply_to") is not None
+                            and incoming.get("correlation_id") is None)
+                if not response:
+                    requested_mode = "auto"
+            planning = (not notice and not discussion_only and not continuation
+                        and grant.project_id is not None
+                        and grant.requester.kind in {"human", "agent"}
+                        and requested_mode == "auto")
             if (not discussion_only and grant.project_id is not None
-                    and grant.requester.kind != "human"
+                    and grant.requester.kind not in {"human", "agent"}
                     and requested_mode == "auto"):
                 raise ServiceError("workspace_contract_required")
-            effective_mode = ("shared" if planning or discussion_only else
+            effective_mode = ("shared" if planning or discussion_only or notice else
                               selection.request.effective_mode if selection is not None else
                               "isolated" if requested_mode == "isolated" else "shared")
             if effective_mode == "isolated" and (
@@ -161,6 +181,8 @@ class BindingMixin(AuthorityMixin):
             } if selection is not None or effective_mode == "isolated" or planning else {})
             if planning:
                 workspace_policy["planning_gate"] = "peer-planning-readonly/1"
+            if notice:
+                workspace_policy["failure_notice"] = notice["delivery_id"]
             if continuation:
                 workspace_policy["continuation"] = claim.delivery.id
             key = fingerprint({
@@ -308,11 +330,14 @@ class BindingMixin(AuthorityMixin):
             ))
             if cutoff is None:
                 raise ServiceError("facts_corrupt")
+            if notice is not None:
+                cutoff = notice["cutoff_seq"]
             record = await self._workspace_lifecycle().for_segment(conn, identity)
             return {"segment_id": identity, "thread_id": thread_id,
                     "agent": version, "cutoff": cutoff, "environment": environment,
                     "selection": selection, "effective_mode": effective_mode,
                     "planning": planning, "generation": generation,
+                    "notice": notice,
                     "record": record, "workspace": segment["workspace"] if segment else None}
 
         async def confirm_prepare() -> None:
@@ -374,6 +399,11 @@ class BindingMixin(AuthorityMixin):
                 await check_baseline()
                 assignment, baseline = await DevelopmentGitSnapshotAdapter(self).assign(
                     actor=actor, project_id=grant.project_id, environment=environment,
+                    initialize_git=(
+                        (selection is None or selection.request.access == "write")
+                        and all(ceiling is None or bool({"shell", "write"} & set(ceiling))
+                                for ceiling in (grant.tools, version.tools))
+                    ),
                     check=check_baseline, agent_id=copy_id, input_version=1,
                     baseline_source=(selection.request.baseline_source
                                      if selection is not None
@@ -401,14 +431,16 @@ class BindingMixin(AuthorityMixin):
                 WorkspaceRequest(
                     request_key="peer-" + segment_id, project_id=grant.project_id,
                     agent_id=version.agent.agent_id, requested_mode="shared",
-                    access=("read" if prepared["planning"] else
+                    access=("read" if prepared["planning"] or prepared["notice"] else
                             selection.request.access if selection is not None else "read"),
                     reason="Peer execution in the authorized conversation project.",
-                ), grant=grant,
+                ), grant=grant, activate=not (prepared["planning"] or prepared["notice"]),
             )
             workspace = decision.binding
             await self.collaboration.workspaces.recheck(workspace, grant=grant)
-        projection = await project(self.messages, claim, grant, prepared["cutoff"])
+        projection = await project(
+            self.messages, claim, grant, prepared["cutoff"], notice=prepared["notice"],
+        )
         session_service = self.application.sessions
         if session_service is None:
             raise ServiceError("closed")

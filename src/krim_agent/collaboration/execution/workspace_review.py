@@ -62,10 +62,9 @@ async def _delivery(
         claim = DeliveryClaim.model_validate(phase["claim"])
         source = claim.delivery.grant
         if (claim.delivery.conversation_id != conversation_id
-                or claim.delivery.target.agent_id != agent_id
-                or source.context_key() != grant.context_key()):
+                or claim.delivery.target.agent_id != agent_id):
             raise ServiceError("permission_denied", 403)
-        await execution._check_grant_chain(conn, source)
+        await execution._check_workspace_reader(conn, grant, source)
         segment = (await conn.execute(select(execution_segments).where(
             execution_segments.c.id == phase["segment_id"],
         ))).mappings().one()
@@ -246,6 +245,7 @@ async def workspace_review(
                 execution, conn, grant, conversation_id, agent_id, delivery_id,
             )
             source_message_id = delivery["message_id"]
+            source_grant = GrantContext.model_validate(delivery["intent"]["grant"])
             continuation = (await conn.execute(select(execution_continuations).where(
                 execution_continuations.c.delivery_id == delivery_id,
             ))).mappings().first()
@@ -258,7 +258,8 @@ async def workspace_review(
                         if phase["phase"] == 0 and continuation is not None
                         and continuation["planner"].get("format") == "peer-work-mode-planning/1"
                         else "writer")
-                frozen_copy = await execution._workspace_record(conn, segment, grant)
+                source = DeliveryClaim.model_validate(phase["claim"]).delivery.grant
+                frozen_copy = await execution._workspace_record(conn, segment, source)
                 binding = segment["workspace"]
                 execution_view["phases"].append({
                     "phase": role, "phase_index": phase["phase"],
@@ -276,11 +277,17 @@ async def workspace_review(
                     execution_view["source_run_id"] = phase["run_id"]
             try:
                 message = await execution._work_mode_message(
-                    conn, grant, source_message_id, require_latest=True,
+                    conn, source_grant, source_message_id, require_latest=False,
                 )
-                # Match selection_message's exact latest-message constraint too.
+                message = await execution.work_mode_preference_message(
+                    conn, source_grant, message,
+                )
                 latest = await conn.scalar(select(collab_messages.c.id).where(
                     collab_messages.c.conversation_id == conversation_id,
+                    collab_messages.c.topic_id == message.topic_id,
+                    collab_messages.c.body["sender"]["kind"].as_string() == "human",
+                    collab_messages.c.body["sender"]["id"].as_string() == message.sender.id,
+                    collab_messages.c.body["origin"]["source"].as_string() == "krim",
                 ).order_by(collab_messages.c.seq.desc()).limit(1))
                 parsed = current_user_preference(message)
                 preference = {
@@ -302,7 +309,8 @@ async def workspace_review(
                 segment = (await conn.execute(select(execution_segments).where(
                     execution_segments.c.id == current["segment_id"],
                 ))).mappings().one()
-                record = await execution._workspace_record(conn, segment, grant)
+                source = DeliveryClaim.model_validate(current["claim"]).delivery.grant
+                record = await execution._workspace_record(conn, segment, source)
             # Only this delivery's writer preparation belongs in the review.
             preparation = None
             if record is not None:

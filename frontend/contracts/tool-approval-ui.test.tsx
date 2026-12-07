@@ -58,6 +58,27 @@ test("未知工具状态仍保留不确定结果", async () => {
   expect(host.textContent).toContain("结果未确认");
 });
 
+test("模型评估结果与人工审批分别显示，并保留独立用量", async () => {
+  await render({ ...base, state: "ok", automaticReview: { state: "allow", reason: "routine", model: "review-model", tokens: 110 } });
+  expect(host.textContent).toContain("模型评估允许自动执行");
+  expect(host.textContent).toContain("评估用量 110 tokens");
+  expect(decision).not.toHaveBeenCalled();
+  await render({ ...base, state: "approval", automaticReview: { state: "ask", reason: "review_timeout" }, approval: { request_id: "request-1", run_id: "run-1", call_id: "call-1", name: "shell", arguments: {}, arguments_hash: "a".repeat(64), tool_hash: "b".repeat(64), expires_at: null } });
+  expect(host.textContent).toContain("模型评估转人工确认");
+  expect(host.textContent).toContain("评估超时");
+  expect(host.querySelector(".approval-actions")).not.toBeNull();
+});
+
+test("规则允许与权限拒绝不冒充模型审批，完成后不残留等待确认", async () => {
+  await render({ ...base, state: "ok", executionPolicy: { source: "project_rule", decision: "allow" } });
+  expect(host.textContent).toContain("按项目修改规则执行");
+  expect(host.textContent).not.toContain("模型评估允许");
+  await render({ ...base, state: "denied", executionPolicy: { source: "permission", decision: "deny" } });
+  expect(host.textContent).toContain("执行策略拒绝此操作");
+  await render({ ...base, state: "ok", executionPolicy: { source: "manual_confirmation", decision: "ask" } });
+  expect(host.textContent).not.toContain("需要人工确认");
+});
+
 test("旧 dev_shell 显示新名 shell，回调与调用标识保持原名", async () => {
   await render({ ...base, name: "dev_shell", approval: { request_id: "request-9", run_id: "run-1", call_id: "call-1", name: "dev_shell", arguments: { command: "ls" }, arguments_hash: "a".repeat(64), tool_hash: "b".repeat(64), expires_at: 1300 } });
   const section = host.querySelector("section.approval");

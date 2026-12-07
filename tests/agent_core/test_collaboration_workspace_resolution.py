@@ -26,6 +26,7 @@ from krim_agent.storage.account_models import accounts
 from krim_agent.storage.collaboration_resource_models import (
     COLLABORATION_RESOURCE_TABLE_NAMES,
     collaboration_workspace_bindings,
+    collaboration_workspace_current,
     collaboration_workspace_decisions,
     migrate_collaboration_resources,
 )
@@ -145,6 +146,28 @@ async def test_same_request_key_different_intent_conflicts(tmp_path):
         with pytest.raises(ServiceError) as error:
             await service.select(request(project, access="write"), grant=grant)
         assert error.value.code == "key_conflict"
+
+
+async def test_readonly_planner_does_not_replace_active_writer_binding(tmp_path):
+    async with setup(tmp_path) as (store, service, _, grant, project):
+        writer = await service.select(request(project, key="writer", access="write"), grant=grant)
+        planning = request(project, key="planner")
+        reader = await service.select(planning, grant=grant, activate=False)
+        assert reader.binding.access == "read"
+        assert await service.select(planning, grant=grant, activate=False) == reader
+        active = await store.work_read(lambda conn: conn.scalar(select(
+            collaboration_workspace_current.c.binding_id,
+        ).where(collaboration_workspace_current.c.authority_key == grant.context_key())))
+        assert active == writer.binding.binding_id
+        with pytest.raises(ServiceError, match="workspace_busy"):
+            await service.select(request(project, key="switch"), grant=grant)
+        with pytest.raises(ServiceError, match="key_conflict"):
+            await service.select(planning, grant=grant)
+        with pytest.raises(ServiceError, match="permission_denied"):
+            await service.select(
+                request(project, key="passive-write", access="write"),
+                grant=grant, activate=False,
+            )
 
 
 async def test_busy_project_keeps_shared_and_never_silently_copies(tmp_path):

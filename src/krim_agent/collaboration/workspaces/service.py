@@ -181,12 +181,16 @@ class WorkspaceService:
         return row
 
     async def select(
-        self, request: WorkspaceRequest, *, grant: GrantContext,
+        self, request: WorkspaceRequest, *, grant: GrantContext, activate: bool = True,
     ) -> WorkspaceDecision:
         mode = select_mode(request)
+        if not activate and (mode != "shared" or request.access != "read"):
+            raise ServiceError("permission_denied", 403)
         # A busy source remains shared; resource admission waits later. There is
         # no automatic copy as a workaround for another writer's lease.
-        digest = fingerprint(request.model_dump(mode="json"))
+        digest = fingerprint(request.model_dump(mode="json") if activate else {
+            "request": request.model_dump(mode="json"), "activate": False,
+        })
         authority_key = grant.context_key()
 
         async def operation(connection: AsyncConnection) -> WorkspaceDecision:
@@ -245,9 +249,12 @@ class WorkspaceService:
                 else:
                     binding = self._binding(row)
                     await self._validated(connection, binding, grant)
-            prior = (await connection.execute(select(current).where(
-                current.c.authority_key == authority_key, current.c.agent_id == request.agent_id,
-            ))).mappings().first()
+            prior = None
+            if activate:
+                prior = (await connection.execute(select(current).where(
+                    current.c.authority_key == authority_key,
+                    current.c.agent_id == request.agent_id,
+                ))).mappings().first()
             if prior is not None and prior["binding_id"] != binding.binding_id:
                 previous_row = (await connection.execute(select(bindings).where(
                     bindings.c.binding_id == prior["binding_id"],
@@ -255,12 +262,12 @@ class WorkspaceService:
                 if self.safe_switch is None:
                     raise ServiceError("workspace_busy")
                 await self.safe_switch(self._binding(previous_row), binding, grant, connection)
-            if prior is None:
+            if activate and prior is None:
                 await connection.execute(insert(current).values(
                     authority_key=authority_key, agent_id=request.agent_id,
                     binding_id=binding.binding_id, revision=1,
                 ))
-            elif prior["binding_id"] != binding.binding_id:
+            elif prior is not None and prior["binding_id"] != binding.binding_id:
                 await connection.execute(update(current).where(
                     current.c.authority_key == authority_key,
                     current.c.agent_id == request.agent_id,

@@ -1,13 +1,13 @@
-"""Pre-Run, read-only Git snapshots on the registered development worker.
+"""Pre-Run Git snapshots and bounded empty-project initialization.
 
 Only fixed Python runs in a short-lived runsc container. This reuses the
 existing backend's project lock, live environment authorizer, mount verifier
-and Docker runner; neither model paths nor a shell are accepted. The project
-bind is read-only, networking is disabled, and no credentials are mounted.
+and Docker runner; neither model paths nor a shell are accepted. Networking is
+disabled and no credentials are mounted.
 
-This is a read adapter, not another operation ledger. Every invocation creates
-its own named read unit and always joins cleanup, including cancellation.
-Uncertain creation/start/cleanup never causes a second start of that unit.
+Snapshots mount the project read-only. Empty-project initialization uses a fixed
+worker with a project write check and a deterministic unit identity. It never
+stages existing files. Every unit joins cleanup, including cancellation.
 """
 from __future__ import annotations
 
@@ -69,6 +69,54 @@ _FIXED_COMMAND = (
     + ")), '<workspace-snapshot-worker>', 'exec'))"
 )
 
+_INITIALIZE_WORKER = r'''
+import json,os,pathlib,subprocess
+root=pathlib.Path('.')
+def git(*args):
+    return subprocess.run(['git','-c','core.hooksPath=/dev/null','-c','commit.gpgSign=false',*args],
+                          text=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE,check=True)
+own=root/'.git'
+if own.is_symlink() or (own.exists() and not own.is_dir()):
+    print(json.dumps({'initialized':False,'reason':'existing_git_metadata'}))
+    raise SystemExit(0)
+if own.is_dir():
+    previous=subprocess.run(['git','rev-parse','--verify','HEAD'],text=True,capture_output=True)
+    if previous.returncode==0:
+        print(json.dumps({'initialized':False,'head':previous.stdout.strip()}))
+        raise SystemExit(0)
+entries=[item for item in root.iterdir() if item.name not in {'.git','.krim'}]
+if entries:
+    print(json.dumps({'initialized':False,'reason':'existing_files'}))
+else:
+    created_repository=not own.exists()
+    git('init','--quiet')
+    if created_repository:
+        exclude=own/'info'/'exclude'
+        exclude.write_text(exclude.read_text(encoding='utf-8')+'\n.krim/\n',encoding='utf-8')
+    head=subprocess.run(['git','rev-parse','--verify','HEAD'],text=True,capture_output=True)
+    if head.returncode==0:
+        print(json.dumps({'initialized':False,'head':head.stdout.strip()}))
+    elif git('ls-files','--stage').stdout.strip():
+        print(json.dumps({'initialized':False,'reason':'existing_index'}))
+    else:
+        for key,value in [('user.name','Krim Agent'),('user.email','agent@krim.local')]:
+            configured=subprocess.run(['git','config','--local','--get',key],capture_output=True)
+            if configured.returncode!=0:
+                git('config','--local',key,value)
+        git('-c','user.name=Krim Agent','-c','user.email=agent@krim.local',
+            'commit','--quiet','--allow-empty','--no-gpg-sign','-m','Initialize project baseline')
+        result={'initialized':True,'head':git('rev-parse','--verify','HEAD').stdout.strip()}
+        temporary=own/'krim-bootstrap.json.tmp'
+        temporary.write_text(json.dumps(result),encoding='utf-8')
+        os.replace(temporary,own/'krim-bootstrap.json')
+        print(json.dumps(result))
+'''
+_INITIALIZE_COMMAND = (
+    "import base64,zlib;exec(compile(zlib.decompress(base64.b85decode("
+    + repr(base64.b85encode(zlib.compress(_INITIALIZE_WORKER.encode())).decode())
+    + ")), '<project-git-initialize>', 'exec'))"
+)
+
 
 @dataclass(frozen=True)
 class _ReadUnit:
@@ -76,6 +124,7 @@ class _ReadUnit:
     name: str
     source: Literal["git_head", "working_tree"]
     expected_head: str | None
+    initialize: bool = False
 
     @property
     def options(self) -> dict[str, Any]:
@@ -88,14 +137,16 @@ class _ReadUnit:
     def digest(self) -> str:
         return fingerprint({
             "format": "workspace-git-snapshot-unit/1", "environment": self.spec.fingerprint,
-            "options": self.options, "worker": _FIXED_COMMAND,
+            "options": self.options,
+            "worker": _INITIALIZE_COMMAND if self.initialize else _FIXED_COMMAND,
         })
 
     @property
     def labels(self) -> dict[str, str]:
         handle = self.spec.handle
         return {
-            _LABEL + "kind": "read-only", _LABEL + "binding": self.digest,
+            _LABEL + "kind": "initialize-git" if self.initialize else "read-only",
+            _LABEL + "binding": self.digest,
             _LABEL + "owner": handle.owner_id, _LABEL + "project": handle.project_id,
             _LABEL + "environment": handle.environment_id,
             _LABEL + "generation": str(handle.generation),
@@ -105,7 +156,8 @@ class _ReadUnit:
     def command(self) -> tuple[str, ...]:
         return (
             "--foreground", "--signal=KILL", str(_UNIT_SECONDS),
-            "/usr/bin/python3", "-I", "-c", _FIXED_COMMAND, encoded(self.options),
+            "/usr/bin/python3", "-I", "-c",
+            _INITIALIZE_COMMAND if self.initialize else _FIXED_COMMAND, encoded(self.options),
         )
 
     def create_args(self) -> tuple[str, ...]:
@@ -118,7 +170,8 @@ class _ReadUnit:
             "--env=HOME=/nonexistent", "--env=LC_ALL=C", "--env=GIT_CONFIG_NOSYSTEM=1",
             "--env=GIT_CONFIG_GLOBAL=/dev/null", "--env=GIT_OPTIONAL_LOCKS=0",
             "--tmpfs=/tmp:rw,nosuid,nodev,size=33554432,mode=1777",
-            "--mount", (f"type=bind,source={self.spec.mount.path},target=/workspace,readonly,"
+            "--mount", (f"type=bind,source={self.spec.mount.path},target=/workspace,"
+                        + ("" if self.initialize else "readonly,") +
                         "bind-propagation=rprivate,bind-recursive=disabled"),
             "--entrypoint=/usr/bin/timeout",
         ]
@@ -177,7 +230,7 @@ class _ReadUnit:
                 if destination == "/workspace":
                     if (mount.get("Type") != "bind"
                             or mount.get("Source") != str(self.spec.mount.path)
-                            or mount.get("RW") is not False
+                            or mount.get("RW") is not self.initialize
                             or mount.get("Propagation") != "rprivate"):
                         raise ValueError
                 elif destination != "/tmp" or mount.get("Type") != "tmpfs" \
@@ -187,7 +240,8 @@ class _ReadUnit:
                 raise ValueError
             declared, = host["Mounts"]
             if (declared["Type"] != "bind" or declared["Source"] != str(self.spec.mount.path)
-                    or declared["Target"] != "/workspace" or declared.get("ReadOnly") is not True
+                    or declared["Target"] != "/workspace"
+                    or declared.get("ReadOnly") is not (not self.initialize)
                     or declared.get("BindOptions", {}).get("Propagation") != "rprivate"
                     or declared.get("BindOptions", {}).get("NonRecursive") is not True
                     or set(value["NetworkSettings"]["Networks"]) != {"none"}):
@@ -263,6 +317,66 @@ class DevelopmentGitSnapshotAdapter:
         self.execution = execution
         self.application = execution.application
         self.store = execution.store
+
+    async def initialize_git(
+        self, actor: PrincipalContext, project_id: str, environment: EnvironmentDecision,
+        check: Callable[[], Awaitable[None]],
+    ) -> bool:
+        try:
+            await self.application.sandbox.project(actor, project_id, write=True)
+        except ServiceError as error:
+            if error.code == "project_readonly":
+                return False
+            raise
+        initial = await self._bound(actor, project_id, environment, check)
+        backend = self.application.development.environments
+        runner = backend.runner
+        async with backend.locks.hold(actor.principal_id, project_id):
+            if await self._bound(actor, project_id, environment, check) != initial:
+                raise ServiceError("environment_binding_changed")
+            unit = _ReadUnit(
+                initial, "krim-git-init-" + fingerprint({
+                    "project": project_id, "environment": environment.environment_revision,
+                })[:32], "git_head", None, initialize=True,
+            )
+            prior = await _inspect(runner, unit)
+            if prior is not None:
+                if unit.verify(prior) not in {"exited", "dead"}:
+                    raise ServiceError("workspace_busy")
+                await _joined(asyncio.create_task(_cleanup(runner, unit)))
+            result = False
+            primary: BaseException | None = None
+            try:
+                await docker.check_image(runner, initial)
+                created = await _joined(asyncio.create_task(runner.run(unit.create_args())))
+                cid = created.stdout.strip()
+                if created.code or _CID.fullmatch(cid) is None:
+                    raise ServiceError("execution_unknown")
+                before = await _inspect(runner, unit)
+                if before is None or unit.verify(before, cid=cid) != "created":
+                    raise ServiceError("execution_unknown")
+                await check()
+                await self.application.sandbox.project(actor, project_id, write=True)
+                reply = await _joined(asyncio.create_task(runner.run(("start", "--attach", cid))))
+                after = await _inspect(runner, unit)
+                if (after is None or unit.verify(after, cid=cid) != "exited"
+                        or after["State"].get("ExitCode") != 0 or reply.code):
+                    raise ServiceError("workspace_unavailable")
+                value = parse_json(reply.stdout)
+                if not isinstance(value, dict) or type(value.get("initialized")) is not bool:
+                    raise ServiceError("invalid_output")
+                result = bool(value["initialized"])
+            except BaseException as error:
+                primary = error
+            try:
+                await _joined(asyncio.create_task(_cleanup(runner, unit)))
+            except BaseException:
+                raise ServiceError("execution_unknown") from None
+            if primary is not None:
+                raise primary
+            await self._bound(actor, project_id, environment, check)
+            await self.application.sandbox.project(actor, project_id, write=True)
+            return result
 
     async def _bound(
         self, actor: PrincipalContext, project_id: str, environment: EnvironmentDecision,
@@ -384,7 +498,10 @@ class DevelopmentGitSnapshotAdapter:
         self, *, actor: PrincipalContext, project_id: str, environment: EnvironmentDecision,
         check: Callable[[], Awaitable[None]], agent_id: str, input_version: int,
         baseline_source: Literal["git_head", "working_tree"] = "git_head",
+        initialize_git: bool = False,
     ) -> tuple[WorkspaceAssignment, WorkspaceBaseline]:
+        if initialize_git and baseline_source == "git_head":
+            await self.initialize_git(actor, project_id, environment, check)
         reader = await self.reader(actor=actor, project_id=project_id,
                                    environment=environment, check=check)
         raw = await self.snapshot(actor, project_id, environment, check, source=baseline_source)

@@ -538,8 +538,23 @@
 }
 
 .collab-msg-audience {
+  display: inline-flex;
+  flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
+  gap: 4px;
   font-size: 11px;
   color: var(--muted-foreground);
+}
+
+.collab-msg-audience .collab-mention-chip {
+  max-width: 100%;
+  margin-right: 0;
+  overflow-wrap: anywhere;
+}
+
+.collab-rejected-note {
+  overflow-wrap: anywhere;
 }
 
 /* Message Bubble */

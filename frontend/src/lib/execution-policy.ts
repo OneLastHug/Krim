@@ -15,7 +15,7 @@ export interface ModeUpdate { mode: ExecutionMode; expected_revision: number; re
 export const modeLabels: Record<ExecutionMode, string> = { manual: "手动确认", auto: "自动执行", bypass: "跳过确认" };
 export const modeDescriptions: Record<ExecutionMode, string> = {
   manual: "读取和搜索直接执行，修改文件、运行命令等操作需要确认。",
-  auto: "常规项目修改、构建和测试自动执行；不明确或影响范围大的操作仍需确认。",
+  auto: "明确的项目操作按规则执行，其余交给模型评估；不确定或影响范围大的操作转人工确认。",
   bypass: "当前会话的项目工具免确认执行，仍受项目访问权限约束。",
 };
 const integer = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;

@@ -77,6 +77,7 @@ export type Delivery = {
   status: string;
   reply_message_id: string | null;
   code?: string | null;
+  failure_stage?: string | null;
 };
 
 export type MessageOrigin = {
@@ -90,6 +91,8 @@ export type MessageOrigin = {
 
 export type Message = {
   id: string;
+  request_key?: string;
+  topic_id?: string | null;
   seq: number;
   created_at?: number;
   revision?: number;

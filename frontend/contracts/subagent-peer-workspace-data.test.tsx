@@ -59,6 +59,64 @@ test("working_tree requires exact host provenance and valid requests use PUT", a
   expect(calls.find(value => value.method === "PUT")?.body).toMatchObject({ source_message_id: "message", expected_revision: 0, baseline_source: "working_tree" });
 });
 
+test("空备注可保存模式，已确认版本不会被迟到读取覆盖", async () => {
+  await render(); await until(() => expect(latest.review).not.toBeNull());
+  let ok = false;
+  await act(async () => { ok = await latest.selectMode({ mode: "shared", reason: "" }); });
+  expect(ok).toBe(true);
+  await until(() => expect(latest.review?.selection?.request.mode).toBe("shared"));
+  expect(latest.receipt).toContain("已保存");
+  expect(latest.receipt).not.toContain("正在读取宿主确认");
+  expect(calls.find(value => value.method === "PUT")?.body?.reason).toBe("用户在界面保存工作模式。");
+  await act(async () => latest.reload());
+  await until(() => expect(latest.review?.selection?.revision).toBe(1));
+});
+
+test("模式保存回执丢失后从服务端确认成功，不再重复提交", async () => {
+  route = (url, method, body) => {
+    if (method === "PUT" && url.pathname.endsWith("/workspace")) {
+      review.selection = { id: "selection", authority_key: hex, conversation_id: "room", agent_id: "agent", revision: 1, request: { ...body!, suggested_mode: "shared", stable_input: false, access: "write" } } as typeof review.selection;
+      throw new TypeError("response lost");
+    }
+    return serve(url, method, body);
+  };
+  await render(); await until(() => expect(latest.review).not.toBeNull());
+  await act(async () => { await latest.selectMode({ mode: "shared", reason: "" }); });
+  await until(() => expect(latest.receipt).toContain("确认工作模式保存成功"));
+  expect(latest.review?.selection?.request.mode).toBe("shared");
+  expect(calls.filter(value => value.method === "PUT")).toHaveLength(1);
+});
+
+test("恢复模式回执时身份变化不能提前确认成功，原身份恢复后仍可找回", async () => {
+  let recovering = false, identityReads = 0;
+  route = (url, method, body) => {
+    if (method === "PUT" && url.pathname.endsWith("/workspace")) {
+      review.selection = { id: "selection", authority_key: hex, conversation_id: "room", agent_id: "agent", revision: 1, request: { ...body!, suggested_mode: "shared", stable_input: false, access: "write" } } as typeof review.selection;
+      recovering = true;
+      throw new TypeError("response lost");
+    }
+    if (url.pathname === "/v2/me" && recovering && ++identityReads % 2 === 0) return response({ ...actor, generation: 2 });
+    return serve(url, method, body);
+  };
+  await render(); await until(() => expect(latest.review).not.toBeNull());
+  await act(async () => { await latest.selectMode({ mode: "shared", reason: "" }); });
+  await until(() => expect(latest.error).not.toBe(""));
+  expect(latest.receipt).not.toContain("保存成功");
+  expect(latest.review).toBeNull();
+  route = serve;
+  await act(async () => latest.reload());
+  await until(() => expect(latest.receipt).toContain("确认工作模式保存成功"));
+  expect(calls.filter(value => value.method === "PUT")).toHaveLength(1);
+});
+
+test("派生任务使用宿主核实的原始用户指令，不把 Agent 消息当成人类授权", async () => {
+  review.source_message_id = "peer-task";
+  review.user_preference = { source_message_id: "human-instruction", mode: "isolated", baseline_source: "working_tree", working_tree_allowed: true };
+  await render(); await until(() => expect(latest.review).not.toBeNull());
+  await act(async () => { await latest.selectMode({ mode: "isolated", baseline_source: "working_tree", reason: "" }); });
+  expect(calls.find(value => value.method === "PUT")?.body?.source_message_id).toBe("human-instruction");
+});
+
 test("unknown action is observe-only and never dispatches a second action or approval", async () => {
   action.state = "unknown"; review.actions = [action]; review.preparation!.active_action_id = action.id;
   await render(); await until(() => expect(latest.review).not.toBeNull());

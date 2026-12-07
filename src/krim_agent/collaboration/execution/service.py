@@ -7,11 +7,12 @@ import logging
 import time
 from typing import Any
 
-from sqlalchemy import select, update
+from sqlalchemy import insert, select, update
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from krim_agent.collaboration.contracts import (
     DeliveryClaim,
+    DeliveryIntent,
     DeliveryTerminal,
     GrantContext,
     MessageOrigin,
@@ -19,12 +20,17 @@ from krim_agent.collaboration.contracts import (
     TextBlock,
 )
 from krim_agent.context import builder
-from krim_agent.contracts import ServiceError
+from krim_agent.contracts import ServiceError, fingerprint
 from krim_agent.runtime.lifecycle import attach_lifecycle
 from krim_agent.sessions.types import TurnView
 from krim_agent.storage import sessions as session_sql
 from krim_agent.storage.collaboration_execution_models import execution_deliveries as executions
-from krim_agent.storage.collaboration_models import collab_deliveries
+from krim_agent.storage.collaboration_models import (
+    collab_conversations,
+    collab_deliveries,
+    collab_events,
+    collab_messages,
+)
 
 from . import phases
 from .authority import _COMPLETION, CompletionPermit
@@ -44,6 +50,7 @@ class ExecutionService(WorkspaceConsumerMixin, WorkModeLifecycleMixin, BindingMi
         self.store = collaboration.store
         self.messages = collaboration.messages
         self.deliveries = collaboration.deliveries
+        self.deliveries.terminal_hook = self.queue_failure_notice
         self.authorizer = collaboration.authorizer
         # C0 injects the real bootstrap receipt, stop proof and action-run host.
         self.workspace_host: Any | None = None
@@ -130,6 +137,115 @@ class ExecutionService(WorkspaceConsumerMixin, WorkModeLifecycleMixin, BindingMi
             ).values(claim=claim.model_dump(mode="json")))
             return True
         await self.store.work_write(save, lambda: asyncio.sleep(0, result=None))
+
+    async def queue_failure_notice(self, conn: AsyncConnection, row: Any) -> None:
+        if row["status"] != "failed" or row["id"].startswith("peer-notice-"):
+            return
+        intent = DeliveryIntent.model_validate(row["intent"])
+        if intent.grant.requester.kind != "agent":
+            return
+        message = await conn.scalar(select(collab_messages.c.body).where(
+            collab_messages.c.id == row["message_id"],
+        ))
+        if (message is None or message.get("correlation_id")
+                != "peer-task:" + str(message["origin"].get("source_run_id"))):
+            return
+        try:
+            await self._check_grant_chain(conn, intent.grant)
+            parent = await self._grant_source_claim(conn, intent.grant)
+            parent_row = await self.deliveries._row(conn, parent.delivery.id)
+            if parent_row["status"] in {"failed", "cancelled"}:
+                return
+            await self.authorizer.target(
+                parent.delivery.grant, parent.delivery.target, operation="wake", connection=conn,
+            )
+        except ServiceError as error:
+            if error.status not in {401, 403, 404, 409}:
+                raise
+            await self.collaboration.repository.event_in_transaction(
+                conn, intent.conversation_id, "delivery.notice_unavailable",
+                {"delivery_id": intent.id, "code": error.code},
+            )
+            return
+        identity = "peer-notice-" + fingerprint({
+            "parent": parent.delivery.id, "assignment": intent.message_id,
+        })[:48]
+        if await conn.scalar(select(collab_deliveries.c.id).where(
+            collab_deliveries.c.id == identity,
+        )) is not None:
+            return
+        notice = DeliveryIntent(
+            id=identity, message_id=intent.message_id,
+            conversation_id=parent.delivery.conversation_id, topic_id=parent.delivery.topic_id,
+            target=parent.delivery.target, grant=intent.grant, created_at=time.time(),
+        )
+        active = await self.deliveries._allowed(conn, notice)
+        if not active:
+            notice = notice.model_copy(update={"status": "held"})
+        await conn.execute(insert(collab_deliveries).values(
+            id=notice.id, message_id=notice.message_id, conversation_id=notice.conversation_id,
+            target_agent_id=notice.target.agent_id, target_version=notice.target.version,
+            intent=notice.model_dump(mode="json"), status=notice.status, epoch=0,
+            created_at=notice.created_at,
+        ))
+        cutoff = await conn.scalar(select(collab_conversations.c.message_seq).where(
+            collab_conversations.c.id == notice.conversation_id,
+        ))
+        await self.collaboration.repository.event_in_transaction(
+            conn, notice.conversation_id, "delivery.failure_notice",
+            {"delivery_id": identity, "parent_delivery_id": parent.delivery.id,
+             "parent_message_id": parent.delivery.message_id,
+             "child_delivery_id": intent.id, "agent_id": intent.target.agent_id,
+             "status": "failed", "code": row["code"], "cutoff_seq": cutoff},
+        )
+
+    async def failure_notice_in_transaction(
+        self, conn: AsyncConnection, delivery: DeliveryIntent,
+    ) -> dict[str, Any] | None:
+        if not delivery.id.startswith("peer-notice-"):
+            return None
+        body = await conn.scalar(select(collab_events.c.body).where(
+            collab_events.c.conversation_id == delivery.conversation_id,
+            collab_events.c.body["kind"].as_string() == "delivery.failure_notice",
+            collab_events.c.body["data"]["delivery_id"].as_string() == delivery.id,
+        ))
+        if body is None:
+            raise ServiceError("permission_denied", 403)
+        data = body["data"]
+        parent = await self.deliveries._row(conn, data["parent_delivery_id"])
+        if parent["status"] in {"failed", "cancelled"}:
+            raise ServiceError("cancelled")
+        child = await self.deliveries._row(conn, data["child_delivery_id"])
+        source = DeliveryIntent.model_validate(parent["intent"])
+        child_intent = DeliveryIntent.model_validate(child["intent"])
+        origin = await self._grant_source_claim(conn, delivery.grant)
+        if (source.message_id != data["parent_message_id"] or source.target != delivery.target
+                or child_intent.message_id != delivery.message_id
+                or child_intent.grant.context_key() != delivery.grant.context_key()
+                or origin.delivery.id != parent["id"]
+                or child["status"] != "failed"
+                or child["conversation_id"] != delivery.conversation_id
+                or parent["conversation_id"] != delivery.conversation_id
+                or data["agent_id"] != child["target_agent_id"]
+                or data["code"] != child["code"]
+                or type(data["cutoff_seq"]) is not int or data["cutoff_seq"] < 1
+                or child["intent"]["grant"]["requester"]["id"] != delivery.target.agent_id):
+            raise ServiceError("permission_denied", 403)
+        results = (await conn.execute(select(
+            collab_deliveries.c.id, collab_deliveries.c.target_agent_id,
+            collab_deliveries.c.status, collab_deliveries.c.code,
+        ).where(
+            collab_deliveries.c.message_id == delivery.message_id,
+            collab_deliveries.c.target_agent_id != delivery.target.agent_id,
+        ).order_by(collab_deliveries.c.created_at).limit(100))).mappings().all()
+        data = {**data, "results": [{
+            "delivery_id": result["id"], "agent_id": result["target_agent_id"],
+            "status": result["status"], "code": result["code"],
+        } for result in results]}
+        data["cutoff_seq"] = await conn.scalar(select(collab_conversations.c.message_seq).where(
+            collab_conversations.c.id == delivery.conversation_id,
+        ))
+        return dict(data)
 
     async def _supervise(self, claim: DeliveryClaim) -> None:
         launch = None

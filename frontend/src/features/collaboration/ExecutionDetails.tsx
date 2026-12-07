@@ -114,7 +114,7 @@ const selectionSources: Record<string, string> = { project: "项目默认", sess
 const modelSources: Record<string, string> = {
   role: "角色指定", session: "会话指定", account_default: "账号默认", frozen: "按冻结选择", host: "宿主模型",
 };
-const policies: Record<string, string> = { manual: "逐次确认", auto: "按现有会话规则", bypass: "按来源授权执行" };
+const policies: Record<string, string> = { manual: "逐次确认", auto: "规则与模型自动评估", bypass: "按来源授权执行" };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);

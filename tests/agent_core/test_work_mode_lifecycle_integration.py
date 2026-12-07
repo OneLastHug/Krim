@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import json
 
-from sqlalchemy import select
+import pytest
+from sqlalchemy import select, update
 from test_collaboration_e2e_authority import send, wait_delivery
 from test_execution_environment_resolution import environment_application, open_room
 
@@ -18,6 +19,7 @@ from krim_agent.storage import execution_environments as environment_sql
 from krim_agent.storage.collaboration_execution_models import execution_deliveries
 from krim_agent.storage.models import turns
 from krim_agent.storage.peer_workspace_models import peer_workspace_selections
+from krim_agent.storage.project_membership_models import project_memberships
 
 
 async def prepare(world):
@@ -134,3 +136,61 @@ async def test_current_user_shared_instruction_skips_auto_planning_round(tmp_pat
         assert selected.request.mode == "shared"
         assert selected.request.selection_source == "user"
         assert selected.request.source_message_id == accepted.message.id
+
+
+@pytest.mark.parametrize("readonly", [False, True])
+async def test_automatic_preference_replans_each_new_task_with_live_modes(
+    tmp_path, monkeypatch, readonly,
+):
+    from test_workspace_consumer_integration import _result
+
+    plans = []
+
+    class Automatic:
+        async def stream(self, messages, tools):
+            names = {tool["name"] for tool in tools}
+            called = {call["name"] for message in messages for call in message.tool_calls or ()}
+            if "collab_propose_work_mode" in names:
+                if "collab_work_mode_status" not in called:
+                    yield ModelToolCall(id="current-mode", name="collab_work_mode_status",
+                                        arguments={})
+                else:
+                    status = _result(messages, "current-mode")
+                    assert status["configured_mode"] == "auto"
+                    expected_modes = ["shared"] if readonly else ["isolated", "shared"]
+                    assert status["available_modes"] == expected_modes
+                    mode = "isolated" if not readonly and plans else "shared"
+                    plans.append(mode)
+                    yield ModelToolCall(id="select", name="collab_propose_work_mode", arguments={
+                        "request_key": "plan-" + addressed_message(messages),
+                        "source_message_id": addressed_message(messages),
+                        "expected_selection_revision": status["selection"]["revision"]
+                        if status["selection"] else 0,
+                        "suggested_mode": mode, "reason": "Choose for this task, not permanently.",
+                    })
+            else:
+                yield ModelText(text="Task finished.")
+
+        async def close(self):
+            pass
+
+    async with environment_application(tmp_path, monkeypatch, Automatic(), sandbox=True) as world:
+        await prepare(world)
+        if readonly:
+            async def restrict(conn):
+                await conn.execute(update(project_memberships).where(
+                    project_memberships.c.project_id == world.project,
+                    project_memberships.c.principal_id == world.actor.principal_id,
+                ).values(access="read", revision=project_memberships.c.revision + 1))
+
+            await world.app.store._write(restrict)
+        grant = await open_room(world.app, world.actor, world.workspace, world.project)
+        for key in ("first-task", "second-task"):
+            accepted = await send(world.app, grant, key, "room", targets=("alpha",), text=key)
+            await wait_delivery(accepted.deliveries[0].id, world.app)
+        assert plans == (["shared", "shared"] if readonly else ["shared", "isolated"])
+        selected = await world.app.collaboration.execution.workspace_selection(
+            grant, "room", "alpha",
+        )
+        assert selected.request.selection_source == "agent"
+        assert selected.request.access == ("read" if readonly else "write")

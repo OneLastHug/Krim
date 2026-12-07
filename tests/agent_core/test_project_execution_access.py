@@ -65,6 +65,20 @@ def tool(name, risk, capability=None, source=None):
     )
 
 
+@pytest.fixture
+def configured_application(monkeypatch):
+    from tests.agent_core import test_account_api
+    from tests.support.fake_provider import FakeProvider
+
+    original_open = test_account_api.open_application
+
+    async def configured(*args, **options):
+        return await original_open(*args, **options, provider=FakeProvider())
+
+    monkeypatch.setattr(test_account_api, "open_application", configured)
+
+
+@pytest.mark.usefixtures("configured_application")
 async def test_access_modes_tool_matrix_and_session_isolation(tmp_path):
     path = tmp_path / "matrix.sqlite"
     token = await initialize(path)
@@ -85,7 +99,8 @@ async def test_access_modes_tool_matrix_and_session_isolation(tmp_path):
         tools = [
             (tool("read", "read", "read"), "{}", "allow"),
             (tool("write", "write", "write"), "{}", "allow"),
-            (tool("shell", "exec", "command"), '{"command":"npm test"}', "allow"),
+            (tool("shell", "exec", "command"), '{"command":"npm test"}', "ask"),
+            (tool("shell", "exec", "command"), '{"command":"node --version"}', "allow"),
             (tool("shell", "exec", "command"), '{"command":"rm -rf ."}', "ask"),
             (tool("publish", "write", source=ToolSource("mcp", "remote", "publish", "1" * 64)),
              "{}", "ask"),
@@ -127,6 +142,7 @@ async def test_access_modes_tool_matrix_and_session_isolation(tmp_path):
         assert await session_decision(app.store, forged, spec, call) == "deny"
 
 
+@pytest.mark.usefixtures("configured_application")
 async def test_read_initial_manual_none_cannot_create_and_atomic_binding(tmp_path):
     path = tmp_path / "create.sqlite"
     token = await initialize(path)

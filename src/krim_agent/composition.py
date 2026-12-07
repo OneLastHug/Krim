@@ -763,6 +763,10 @@ async def open_application(
             # durable resource holders before constructing that dispatcher.
             await resource_host.recover()
 
+        from krim_agent.project_access.auto_review import AutoReviewer
+
+        automatic_review = AutoReviewer(store, service)
+
         async def open_tools(scope: SessionToolScope, base: ToolExecutor) -> RunTools:
             state: dict[str, RunTools] = {}
             child_profile = None
@@ -821,6 +825,7 @@ async def open_application(
                 collaboration = application.collaboration if application is not None else None
                 action_call = False
                 recovery_call = False
+                preparing = False
                 if collaboration is not None and collaboration.execution is not None:
                     execution = collaboration.execution
                     action_call = await store.work_read(
@@ -854,6 +859,13 @@ async def open_application(
                 return await session_decision(
                     store, current_scope, spec, invocation,
                     trusted_readonly_names=state["runtime"].trusted_readonly_names,
+                    trusted_preparation=preparing,
+                    reviewer=lambda policy: automatic_review.decide(
+                        current_scope, spec, invocation, policy,
+                    ),
+                    report=lambda source, decision, version: automatic_review.record_policy(
+                        invocation, source, decision, version,
+                    ),
                 )
 
             runtime = await open_run_tools(
@@ -903,6 +915,7 @@ async def open_application(
             if scope.session_id != session_id:
                 return "deny"
             collaboration = application.collaboration if application is not None else None
+            preparing = False
             if collaboration is not None and collaboration.execution is not None:
                 execution = collaboration.execution
                 preparing = await store.work_read(
@@ -920,7 +933,13 @@ async def open_application(
             # persisted identity, never a callable tool scope or user approval.
             if not await interactions.permits(scope, spec):
                 return "deny"
-            return await session_decision(store, scope, spec, invocation)
+            return await session_decision(
+                store, scope, spec, invocation, trusted_preparation=preparing,
+                reviewer=lambda policy: automatic_review.decide(scope, spec, invocation, policy),
+                report=lambda source, decision, version: automatic_review.record_policy(
+                    invocation, source, decision, version,
+                ),
+            )
 
         service.execution_policy_recheck = recheck_execution_policy
         # 统一执行环境解析：Code 与协作成员都经它按项目与授权决定环境，

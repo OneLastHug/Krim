@@ -70,6 +70,7 @@ class LocalReadRunner:
             labels = {args[i + 1].split("=", 1)[0]: args[i + 1].split("=", 1)[1]
                       for i, arg in enumerate(args) if arg == "--label"}
             env = [arg[6:] for arg in args if arg.startswith("--env=")]
+            readonly = ",readonly," in args[args.index("--mount") + 1]
             self.value = {
                 "Id": CID, "Name": "/" + args[args.index("--name") + 1], "Image": IMAGE,
                 "Config": {"Image": IMAGE, "User": "65532:65532", "WorkingDir": "/workspace",
@@ -84,11 +85,12 @@ class LocalReadRunner:
                     "RestartPolicy": {"Name": "no"}, "LogConfig": {"Type": "none"},
                     "Tmpfs": {"/tmp": "rw,nosuid,nodev,size=33554432,mode=1777"},
                     "Mounts": [{"Type": "bind", "Source": str(self.root),
-                                "Target": "/workspace", "ReadOnly": True,
+                                "Target": "/workspace", "ReadOnly": readonly,
                                 "BindOptions": {"Propagation": "rprivate", "NonRecursive": True}}],
                 },
                 "Mounts": [{"Type": "bind", "Source": str(self.root),
-                            "Destination": "/workspace", "RW": False, "Propagation": "rprivate"}],
+                            "Destination": "/workspace", "RW": not readonly,
+                            "Propagation": "rprivate"}],
                 "State": {"Status": "created", "ExitCode": 0},
                 "NetworkSettings": {"Networks": {"none": {}}},
             }
@@ -210,6 +212,11 @@ async def adapter_world(tmp_path):
     files = FilePort(root)
 
     class Sandbox:
+        async def project(self, actor, project_id, *, write=False):
+            assert project_id == PROJECT
+            await check()
+            return {"project_id": project_id}
+
         async def read_file(self, actor, project_id, **kwargs):
             return await files.read(project_id, **kwargs)
 
@@ -229,6 +236,91 @@ async def adapter_world(tmp_path):
                               engine=engine, checks=checks, holds=holds)
     finally:
         await engine.dispose()
+
+
+async def git_output(root, *arguments):
+    process = await asyncio.create_subprocess_exec(
+        "git", *arguments, cwd=root, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    stdout, stderr = await process.communicate()
+    assert process.returncode == 0, stderr.decode()
+    return stdout.decode().strip()
+
+
+@pytest.mark.asyncio
+async def test_empty_project_initializes_local_git_and_one_real_baseline(tmp_path):
+    async with adapter_world(tmp_path) as world:
+        management = world.root / ".krim"
+        management.mkdir()
+        (management / "host.json").write_text("host metadata", encoding="utf-8")
+        assert await world.adapter.initialize_git(
+            world.actor, PROJECT, world.decision, world.check,
+        ) is True
+        head = await git_output(world.root, "rev-parse", "--verify", "HEAD")
+        assert len(head) == 40
+        assert await git_output(world.root, "config", "--local", "user.name") == "Krim Agent"
+        assert await git_output(world.root, "rev-list", "--count", "HEAD") == "1"
+        assert await git_output(world.root, "status", "--porcelain") == ""
+        assert await world.adapter.initialize_git(
+            world.actor, PROJECT, world.decision, world.check,
+        ) is False
+        assert await git_output(world.root, "rev-parse", "HEAD") == head
+        raw = await world.adapter.snapshot(
+            world.actor, PROJECT, world.decision, world.check, source="git_head",
+        )
+        assert raw["head"] == head and raw["manifest"] == []
+
+
+@pytest.mark.asyncio
+async def test_git_initialization_preserves_existing_files_and_index(tmp_path):
+    async with adapter_world(tmp_path) as world:
+        (world.root / "user.txt").write_text("uncommitted user work", encoding="utf-8")
+        assert await world.adapter.initialize_git(
+            world.actor, PROJECT, world.decision, world.check,
+        ) is False
+        assert not (world.root / ".git").exists()
+        assert (world.root / "user.txt").read_text() == "uncommitted user work"
+        repository(world.root)
+        before = await git_output(world.root, "status", "--porcelain")
+        head = await git_output(world.root, "rev-parse", "HEAD")
+        assert await world.adapter.initialize_git(
+            world.actor, PROJECT, world.decision, world.check,
+        ) is False
+        assert await git_output(world.root, "status", "--porcelain") == before
+        assert await git_output(world.root, "rev-parse", "HEAD") == head
+
+
+@pytest.mark.parametrize("revoke_on", [1, 2, 3])
+async def test_git_initialization_rechecks_write_access_before_start_and_result(
+    tmp_path, monkeypatch, revoke_on,
+):
+    async with adapter_world(tmp_path) as world:
+        sandbox = world.adapter.application.sandbox
+        original = sandbox.project
+        checks = 0
+
+        async def project(actor, project_id, *, write=False):
+            nonlocal checks
+            if write:
+                checks += 1
+                if checks >= revoke_on:
+                    raise ServiceError("project_readonly", 403)
+            return await original(actor, project_id, write=write)
+
+        monkeypatch.setattr(sandbox, "project", project)
+        if revoke_on == 1:
+            assert await world.adapter.initialize_git(
+                world.actor, PROJECT, world.decision, world.check,
+            ) is False
+        else:
+            with pytest.raises(ServiceError, match="project_readonly"):
+                await world.adapter.initialize_git(
+                    world.actor, PROJECT, world.decision, world.check,
+                )
+        assert world.runner.value is None
+        assert sum(call[0] == "start" for call in world.runner.calls) == int(revoke_on == 3)
+        assert (world.root / ".git").exists() == (revoke_on == 3)
 
 
 @pytest.mark.asyncio

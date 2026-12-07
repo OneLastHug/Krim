@@ -106,6 +106,7 @@ only-include = [
   "src/krim_agent/storage/project_sessions.py",
   "src/krim_agent/project_access/policy.py",
   "src/krim_agent/project_access/execution.py",
+  "src/krim_agent/project_access/auto_review.py",
   "src/krim_agent/sessions/execution_policy.py",
   "src/krim_agent/api/execution_policy.py",
   "src/krim_agent/storage/session_lifecycle.py",

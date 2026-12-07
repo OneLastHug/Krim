@@ -21,6 +21,7 @@ from krim_agent.collaboration.contracts import (
     TextBlock,
 )
 from krim_agent.contracts import ServiceError, StrictModel
+from krim_agent.project_access.policy import resolve_project_access
 from krim_agent.storage.collaboration_execution_models import execution_segments, execution_threads
 from krim_agent.storage.collaboration_models import collab_messages
 from krim_agent.storage.models import turns
@@ -183,11 +184,14 @@ def resolve_work_mode(
     message: MessageRecord, proposal: WorkModeProposal, *,
     stored_mode: WorkMode | None = None,
     allowed_modes: frozenset[WorkMode] = frozenset({"shared", "isolated"}),
+    user_preference: UserWorkPreference | None = None,
+    preference_message_id: str | None = None,
 ) -> WorkModeResolution:
     """Select a preference within a host-derived ceiling; grants are unchanged."""
     if proposal.source_message_id != message.id:
         raise ServiceError("permission_denied", 403)
-    preference = current_user_preference(message)
+    preference = (user_preference if user_preference is not None
+                  else current_user_preference(message))
     mode = preference.mode or stored_mode or proposal.suggested_mode
     source: Literal["user", "stored", "agent", "default"] = (
         "user" if preference.mode is not None or preference.baseline_source is not None
@@ -200,7 +204,8 @@ def resolve_work_mode(
     if proposal.baseline_source == "working_tree" and baseline != "working_tree":
         # Even a stored working_tree selection cannot authorize today's dirty files.
         raise ServiceError("permission_denied", 403)
-    return WorkModeResolution(mode, baseline, source, message.id)
+    source_id = preference_message_id if source == "user" and preference_message_id else message.id
+    return WorkModeResolution(mode, baseline, source, source_id)
 
 
 @dataclass(frozen=True)
@@ -245,7 +250,7 @@ class WorkModeService:
                 or scope.actor.principal_id != grant.principal.principal_id
                 or scope.actor.generation != grant.principal.generation
                 or scope.workspace_id != grant.workspace_id or scope.project_id != grant.project_id
-                or grant.requester.kind != "human"):
+                or grant.requester.kind not in {"human", "agent"}):
             raise ServiceError("permission_denied", 403)
         accepted = await conn.scalar(select(collab_messages.c.accepted).where(
             collab_messages.c.id == claim.delivery.message_id,
@@ -256,6 +261,10 @@ class WorkModeService:
         message = AcceptedMessage.model_validate(accepted).message
         if message.id != claim.delivery.message_id:
             raise ServiceError("facts_corrupt")
+        if grant.requester.kind == "agent":
+            message = await value._work_mode_message(
+                conn, grant, message.id, require_latest=False,
+            )
         selection = await value._workspace_lifecycle().selection(
             conn, grant, claim.delivery.conversation_id, agent.agent.agent_id,
         )
@@ -279,19 +288,19 @@ class WorkModeService:
     ) -> MessageRecord:
         """Resolve only the latest accepted first-party instruction for an API choice."""
         async def read(conn: AsyncConnection) -> MessageRecord:
-            await self.execution._check_grant_chain(conn, grant)
-            latest = (await conn.execute(select(collab_messages).where(
-                collab_messages.c.conversation_id == grant.output_audience.conversation_id,
-            ).order_by(collab_messages.c.seq.desc()).limit(1))).mappings().first()
-            if (latest is None or latest["id"] != source_message_id
-                    or latest["revision"] != 1):
-                raise ServiceError("permission_denied", 403)
-            message = AcceptedMessage.model_validate(latest["accepted"]).message
+            try:
+                message = await self.execution._work_mode_message(
+                    conn, grant, source_message_id, require_latest=True,
+                )
+            except ServiceError as error:
+                if error.code == "source_changed":
+                    raise ServiceError("permission_denied", 403) from None
+                raise
             if (message.sender != grant.requester or message.sender.kind != "human"
                     or message.origin.source != "krim"):
                 raise ServiceError("permission_denied", 403)
             await self.execution._check_grant_chain(conn, grant)
-            return message
+            return cast(MessageRecord, message)
 
         return cast(MessageRecord, await self.store.work_read(read))
 
@@ -307,7 +316,29 @@ class WorkModeService:
             "baseline_source": (getattr(context.selection.request, "baseline_source", None)
                                 if context.selection is not None else None),
             "default_baseline_source": "git_head",
+            "configured_mode": ("auto" if context.selection is None
+                                or context.selection.request.selection_source == "agent"
+                                else context.selection.request.mode),
+            "available_modes": sorted(await self.available_modes(scope)),
         }
+
+    async def available_modes(self, scope: SessionToolScope) -> frozenset[str]:
+        project_id = scope.project_id
+        if project_id is None:
+            return frozenset({"shared"})
+
+        async def read(conn: AsyncConnection) -> frozenset[str]:
+            access = await resolve_project_access(conn, scope.actor, project_id)
+            resolver = getattr(getattr(self.execution, "application", None), "environments", None)
+            decision = (await resolver.check_session(conn, scope.actor, scope.session_id)
+                        if resolver is not None else None)
+            if (access.access == "write" and decision is not None
+                    and decision.kind == "development"
+                    and getattr(self.execution, "workspace_host", None) is not None):
+                return frozenset({"shared", "isolated"})
+            return frozenset({"shared"})
+
+        return cast(frozenset[str], await self.store.work_read(read))
 
     async def propose(
         self, scope: SessionToolScope, request: WorkModeProposal,
@@ -329,8 +360,18 @@ class WorkModeService:
             return dict(result)
         stored = context.selection.request if context.selection is not None else None
         stored_mode = (stored.effective_mode if stored is not None and stored.mode != "auto"
+                       and stored.selection_source != "agent"
                        else None)
-        resolution = resolve_work_mode(context.message, request, stored_mode=stored_mode)
+        preference_hook = getattr(self.execution, "work_mode_preference_message", None)
+        preference_message = (await self.store.work_read(lambda conn: preference_hook(
+            conn, context.grant, context.message,
+        )) if preference_hook is not None else context.message)
+        resolution = resolve_work_mode(
+            context.message, request, stored_mode=stored_mode,
+            user_preference=current_user_preference(preference_message),
+            preference_message_id=preference_message.id,
+            allowed_modes=cast(frozenset[WorkMode], await self.available_modes(scope)),
+        )
         commit = getattr(self.execution, "commit_work_mode_proposal", None)
         if commit is None:
             raise ServiceError("workspace_contract_required")
