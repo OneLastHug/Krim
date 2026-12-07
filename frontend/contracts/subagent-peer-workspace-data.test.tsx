@@ -50,6 +50,21 @@ test("uses consumer as current and writer only as source; failed current read cl
   let ok = true; await act(async () => { ok = await latest.requestAction("integrate", artifact); }); expect(ok).toBe(false); expect(calls.filter(value => value.method === "POST")).toHaveLength(0);
 });
 
+test("historical metadata stays visible while mutations and live file reads stay blocked", async () => {
+  review.read_only_reason = "environment_binding_changed";
+  await render(); await until(() => expect(latest.artifact?.id).toBe("artifact"));
+  expect(latest.error).toBe("");
+  expect(latest.review?.read_only_reason).toBe("environment_binding_changed");
+  await act(async () => {
+    expect(await latest.selectMode({ mode: "shared", reason: "old record" })).toBe(false);
+    expect(await latest.collect()).toBe(false);
+    expect(await latest.requestAction("integrate", artifact)).toBe(false);
+    await latest.readFile("a.txt");
+  });
+  expect(calls.filter(value => value.method !== "GET")).toHaveLength(0);
+  expect(calls.filter(value => value.url.includes("/file?"))).toHaveLength(0);
+});
+
 test("working_tree requires exact host provenance and valid requests use PUT", async () => {
   await render(); await until(() => expect(latest.review).not.toBeNull());
   let ok = true; await act(async () => { ok = await latest.selectMode({ mode: "isolated", baseline_source: "working_tree", reason: "当前代码" }); }); expect(ok).toBe(false); expect(calls.filter(value => value.method === "PUT")).toHaveLength(0);

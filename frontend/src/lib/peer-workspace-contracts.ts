@@ -231,6 +231,7 @@ export interface PeerWorkspaceAction {
 }
 
 export interface PeerWorkspaceReview {
+  read_only_reason?: string | null;
   selection: PeerWorkspaceSelection | null;
   preparation: PeerWorkspacePreparationView | null;
   delivery_id: string | null;
@@ -341,6 +342,7 @@ export function parsePeerWorkspaceReview(raw: unknown, expected: ReviewExpectati
   }
   return {
     selection,
+    read_only_reason: value.read_only_reason === undefined ? null : nullable(value.read_only_reason, 128),
     preparation,
     delivery_id: deliveryId,
     source_message_id: nullable(value.source_message_id, 256),

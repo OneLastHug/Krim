@@ -78,9 +78,26 @@ async def _delivery(
     return row
 
 
+async def _frozen_preparation(
+    execution: Any, conn: Any, history: Any,
+) -> tuple[Any, DeliveryClaim] | None:
+    for phase in reversed(history):
+        if phase["phase"] == 2:
+            continue
+        claim = DeliveryClaim.model_validate(phase["claim"])
+        segment = (await conn.execute(select(execution_segments).where(
+            execution_segments.c.id == phase["segment_id"],
+        ))).mappings().one()
+        record = await execution._workspace_record(conn, segment, claim.delivery.grant)
+        if record is not None:
+            return record, claim
+    return None
+
+
 async def _artifact_context(
     execution: Any, conn: Any, grant: GrantContext, conversation_id: str,
     delivery_id: str, artifact_id: str,
+    *, check_environment: bool = True,
 ) -> tuple[Any, Any]:
     delivery = (await conn.execute(select(collab_deliveries).where(
         collab_deliveries.c.id == delivery_id,
@@ -90,10 +107,19 @@ async def _artifact_context(
         raise ServiceError("not_found", 404)
     await _delivery(
         execution, conn, grant, conversation_id, delivery["target_agent_id"], delivery_id,
+        check_environment=check_environment,
     )
-    preparation, claim = await execution._artifact_context(
-        conn, grant, delivery_id, action="read", allow_retired=True,
-    )
+    if check_environment:
+        preparation, claim = await execution._artifact_context(
+            conn, grant, delivery_id, action="read", allow_retired=True,
+        )
+    else:
+        frozen = await _frozen_preparation(
+            execution, conn, await phases.history(conn, delivery_id),
+        )
+        if frozen is None:
+            raise ServiceError("not_found", 404)
+        preparation, claim = frozen
     row = (await conn.execute(select(peer_workspace_artifacts).where(
         peer_workspace_artifacts.c.id == artifact_id,
         peer_workspace_artifacts.c.preparation_id == preparation.intent.preparation_id,
@@ -104,7 +130,7 @@ async def _artifact_context(
     if (claim.delivery.conversation_id != conversation_id
             or artifact.segment_id != preparation.intent.segment_id):
         raise ServiceError("permission_denied", 403)
-    await execution._check_grant_chain(conn, grant)
+    await execution._check_grant_chain(conn, grant, check_environment=check_environment)
     return preparation, artifact
 
 
@@ -156,6 +182,7 @@ async def artifact_detail(
     async def read(conn: Any) -> Any:
         _, artifact = await _artifact_context(
             execution, conn, grant, conversation_id, delivery_id, artifact_id,
+            check_environment=False,
         )
         return artifact
 
@@ -282,6 +309,7 @@ async def workspace_review(
                                       "baseline_source": None,
                       "working_tree_allowed": False}
         project_access = None
+        read_only_reason = None
         if grant.project_id is not None:
             access = await resolve_project_access(conn, actor, grant.project_id)
             access.require()
@@ -289,7 +317,16 @@ async def workspace_review(
         if delivery_id is not None:
             delivery = await _delivery(
                 execution, conn, grant, conversation_id, agent_id, delivery_id,
+                check_environment=False,
             )
+            try:
+                await _delivery(
+                    execution, conn, grant, conversation_id, agent_id, delivery_id,
+                )
+            except ServiceError as error:
+                if error.code != "environment_binding_changed":
+                    raise
+                read_only_reason = error.code
             source_message_id = delivery["message_id"]
             source_grant = GrantContext.model_validate(delivery["intent"]["grant"])
             continuation = (await conn.execute(select(execution_continuations).where(
@@ -339,18 +376,23 @@ async def workspace_review(
                 preference = {
                     "source_message_id": message.id, "mode": parsed.mode,
                     "baseline_source": parsed.baseline_source,
-                    "working_tree_allowed": (latest == message.id
+                    "working_tree_allowed": (read_only_reason is None and latest == message.id
                                              and parsed.baseline_source == "working_tree"),
                 }
             except ServiceError as error:
-                if error.code not in {"permission_denied", "source_changed"}:
+                if (error.code not in {"permission_denied", "source_changed"}
+                        and error.code != read_only_reason):
                     raise
             record = None
             current = next((phase for phase in history if phase["is_current"]), None)
             if current is not None and current["phase"] == 2:
-                record, _ = await execution._artifact_context(
-                    conn, grant, delivery_id, action="read", allow_retired=True,
-                )
+                if read_only_reason is not None:
+                    frozen = await _frozen_preparation(execution, conn, history)
+                    record = frozen[0] if frozen is not None else None
+                else:
+                    record, _ = await execution._artifact_context(
+                        conn, grant, delivery_id, action="read", allow_retired=True,
+                    )
             elif current is not None:
                 segment = (await conn.execute(select(execution_segments).where(
                     execution_segments.c.id == current["segment_id"],
@@ -393,6 +435,8 @@ async def workspace_review(
                 for operation in ("collect", "integrate", "discard"):
                     key = "can_" + operation
                     try:
+                        if read_only_reason is not None:
+                            raise ServiceError(read_only_reason)
                         actor.member(grant.workspace_id, write=True)
                         if project_access != "write":
                             raise ServiceError("project_readonly", 403)
@@ -409,7 +453,10 @@ async def workspace_review(
                         if error.status not in {403, 404, 409}:
                             raise
                         errors[key] = error.code
-        await execution._check_grant_chain(conn, grant)
+        if read_only_reason is not None:
+            capabilities = {key: False for key in capabilities}
+            errors.update({key: read_only_reason for key in capabilities})
+        await execution._check_grant_chain(conn, grant, check_environment=False)
         fresh_selection = await execution._workspace_lifecycle().selection(
             conn, grant, conversation_id, agent_id,
         )
@@ -418,6 +465,7 @@ async def workspace_review(
         if execution.collaboration.resolve_principal(grant.principal.principal_id) != actor:
             raise ServiceError("unauthorized", 401)
         return {
+            "read_only_reason": read_only_reason,
             "selection": selection.model_dump(mode="json") if selection is not None else None,
             "preparation": preparation, "delivery_id": delivery_id,
             "source_message_id": source_message_id,

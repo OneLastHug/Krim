@@ -86,6 +86,17 @@ test("current consumer run 与来源 writer run 分别显示", async () => {
   expect(document.querySelector("[data-source-writer-run]")!.textContent).toBe("run-w");
 });
 
+test("环境切换后保留冻结工作区与差异入口，禁用历史操作", async () => {
+  const review = { ...reviewFixture(), read_only_reason: "environment_binding_changed" };
+  const state = stateFixture(review, artifactFixture(null));
+  await render(state);
+  expect(document.body.textContent).toContain("项目环境已切换，此处展示原执行的冻结工作区记录");
+  expect(document.body.textContent).toContain("/workspace");
+  for (const label of ["工作模式", "收集产物", "请求整合", "请求丢弃"]) expect(button(label).disabled).toBe(true);
+  expect(button("查看差异").disabled).toBe(false);
+  expect(document.body.textContent).not.toContain("重试读取");
+});
+
 test("working_tree 基线在宿主未允许时禁用，允许后可选", async () => {
   await render(stateFixture(reviewFixture({ workingTreeAllowed: false }), artifactFixture(null)));
   await act(async () => button("工作模式").click());

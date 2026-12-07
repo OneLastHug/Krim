@@ -109,7 +109,7 @@ const reasonLabels: Record<string, string> = {
   delegation_not_authorized: "未获子代理委派", peer_management_not_delegated: "未向群内成员开放管理",
   requires_mcp_resource_source: "需要 MCP 资源来源", mcp_connection_not_opened: "MCP 连接未打开",
   web_service_not_configured: "Web 服务未配置", project_readonly: "项目只允许读取",
-  environment_binding_changed: "环境绑定已变更，请使用新会话", environment_not_configured: "环境未配置",
+  environment_binding_changed: "项目环境已切换，此执行记录只读；后续任务使用当前项目环境", environment_not_configured: "环境未配置",
   environment_not_prepared: "项目环境尚未准备", environment_not_ready: "环境当前不可执行",
   environment_project_not_ready: "项目尚未就绪", permission_denied: "当前来源无权执行",
   requires_runtime_recheck: "历史记录，需运行时复核后才能执行", cancelled: "执行已停止",
@@ -349,7 +349,7 @@ export default function ExecutionDetails({ apiKey, workspace, roomId, memberId, 
   const detailSnapshot = useRef({ scope, launches: launchesOwner === scope ? launches : null, selected, current });
   detailSnapshot.current = { scope, launches: launchesOwner === scope ? launches : null, selected, current };
   const historicalPhase = !!selectedPhase && !selectedPhase.isCurrent;
-  const phaseControls = !!workspaceState.review && !workspaceState.error && !historicalPhase;
+  const phaseControls = !!workspaceState.review && !workspaceState.error && !workspaceState.review.read_only_reason && !historicalPhase;
   const phaseIdentity = JSON.stringify([current.deliveryId, current.sessionId, current.turnId, current.runId]);
   const pollingIdentity = JSON.stringify([scope, phaseIdentity, historicalPhase]);
   const pollingScope = useRef({ identity: pollingIdentity, epoch: 0 });
@@ -603,6 +603,8 @@ export default function ExecutionDetails({ apiKey, workspace, roomId, memberId, 
   }
 
   const issue = record ? reasonLabel(record.bindingError ?? record.sourceError ?? record.environmentReason) : "";
+  const environmentChanged = record?.bindingError === "environment_binding_changed" || workspaceState.review?.read_only_reason === "environment_binding_changed";
+  const latestExecutionIndex = launches?.findIndex(item => !!item.sessionId) ?? -1;
   const rows: [string, string][] = record ? [
     ["会话 ID", record.sessionId],
     ["运行 ID", record.runId ?? "尚未运行"],
@@ -666,7 +668,7 @@ export default function ExecutionDetails({ apiKey, workspace, roomId, memberId, 
         {historicalPhase && <div className="collab-callout is-warn" role="status"><AlertCircle aria-hidden="true" /><span>正在查看历史阶段，只读。</span></div>}
 
         {record && record.sessionId === current.sessionId && (!current.runId || record.runId === current.runId) && <>
-          {issue && <div className="collab-callout is-danger" role="alert"><AlertCircle aria-hidden="true" /><span>{issue}</span></div>}
+          {issue && <div className={`collab-callout ${environmentChanged ? "is-warn" : "is-danger"}`} role={environmentChanged ? "status" : "alert"}><AlertCircle aria-hidden="true" /><span>{issue}</span>{environmentChanged && latestExecutionIndex >= 0 && launches?.[latestExecutionIndex]?.deliveryId !== current.deliveryId && <Button variant="outline" size="sm" onClick={() => select(latestExecutionIndex)}>查看最新执行</Button>}</div>}
           {actionError && <div className="collab-callout is-danger" role="alert"><AlertCircle aria-hidden="true" /><span>{actionError}</span></div>}
 
           {record.pending.length > 0 && <section className="collab-exec-urgent">

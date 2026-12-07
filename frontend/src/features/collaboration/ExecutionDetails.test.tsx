@@ -302,6 +302,30 @@ test("owner-only 视图返回 404 时显示无权并清空记录", async () => {
   expect(body().textContent).not.toContain("样本子代理");
 });
 
+test("旧环境记录显示只读提示并可切换最新执行，无需新建会话", async () => {
+  capabilities.set(ALPHA.runId, { ...record, binding_error: "environment_binding_changed" });
+  const original = mockFetch();
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const response = await original(input, init);
+    const url = String(input instanceof Request ? input.url : input);
+    if (url.includes("/workspace-review") && url.includes(ALPHA.deliveryId)) {
+      const value = await response.json() as Record<string, unknown>;
+      return { ...response, json: async () => ({ ...value, read_only_reason: "environment_binding_changed" }) };
+    }
+    return response;
+  }));
+  await render({ deliveryId: ALPHA.deliveryId });
+  expect(body().textContent).toContain("此执行记录只读");
+  expect(body().textContent).not.toContain("请使用新会话");
+  expect(body().textContent).not.toContain("重试读取");
+  const latest = [...body().querySelectorAll<HTMLButtonElement>("button")].find(value => value.textContent === "查看最新执行");
+  expect(latest).toBeTruthy();
+  await act(async () => latest!.click()); await settle();
+  expect(urls("/sessions/sess-live/execution-environment")).toHaveLength(1);
+  expect(body().textContent).not.toContain("此执行记录只读");
+  expect(calls.some(value => value.method !== "GET")).toBe(false);
+});
+
 test("最新未启动投递按创建时间展示，不借用 UUID 较大的旧运行", async () => {
   const original = mockFetch();
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {

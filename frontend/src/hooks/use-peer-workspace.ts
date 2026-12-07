@@ -118,7 +118,7 @@ export function usePeerWorkspace({ apiKey, target, canWrite, canApprove, enabled
   };
   async function mutate(marker: string, capability: "can_select" | "can_collect" | "can_integrate" | "can_discard", effect: () => Promise<unknown>) {
     const start = snapshotRef.current;
-    if (!owns() || flight.current.startsWith(operationOwner + ":") || !permissions.current.canWrite || start.identity !== identity || start.loading || start.error || !start.review?.capabilities[capability]) return false;
+    if (!owns() || flight.current.startsWith(operationOwner + ":") || !permissions.current.canWrite || start.identity !== identity || start.loading || start.error || start.review?.read_only_reason || !start.review?.capabilities[capability]) return false;
     const freshPhase = projectWorkspacePhases(start.review.execution);
     const freshQuiet = !start.review.preparation?.active_action_id && !start.review.actions.some(item => item.state === "accepted" || item.state === "unknown");
     if (!freshQuiet || capability !== "can_select" && (!target.deliveryId || freshPhase.current?.phase !== "consumer")) return false;
@@ -189,7 +189,7 @@ export function usePeerWorkspace({ apiKey, target, canWrite, canApprove, enabled
   async function readFile(path: string) {
     const artifact = visible.artifact;
     const requestId = ++fileRequest.current;
-    if (!artifact || !target.deliveryId || !artifact.patch.changes.some(change => change.path === path)) return;
+    if (!artifact || !target.deliveryId || visible.review?.read_only_reason || !artifact.patch.changes.some(change => change.path === path)) return;
     const fileIdentity = JSON.stringify([identity, artifact.id, artifact.patch.fingerprint, path]);
     setFiles({ identity: fileIdentity, path, source: null, copy: null, loading: true, error: "" });
     async function side(which: "source" | "copy") {
@@ -230,7 +230,7 @@ export function usePeerWorkspace({ apiKey, target, canWrite, canApprove, enabled
     return located;
   }
   async function loadApprovals(item: PeerWorkspaceAction) {
-    if (!owns() || !visible.review?.actions.some(value => value.id === item.id && value.state === "accepted")) return;
+    if (!owns() || visible.review?.read_only_reason || !visible.review?.actions.some(value => value.id === item.id && value.state === "accepted")) return;
     try {
       const actor = parseActor(await request("/v2/me", apiKey)); if (!owns()) return; checkActor(actor);
       const fresh = await readPeerWorkspaceAction(...queryArgs, item.id);
@@ -253,6 +253,7 @@ export function usePeerWorkspace({ apiKey, target, canWrite, canApprove, enabled
   }
   async function approve(item: ApprovalRecord, allow: boolean) {
     const liveSnapshot = snapshotRef.current;
+    if (liveSnapshot.review?.read_only_reason) return false;
     const value = liveSnapshot.identity === identity ? liveSnapshot.approvalAction : null;
     if (!liveSnapshot.review?.actions.some(action => action.id === value?.id && action.state === "accepted") || !liveSnapshot.review.capabilities.can_approve) return false;
     if (!owns() || flight.current.startsWith(operationOwner + ":") || !value || !permissions.current.canApprove || !visible.review?.capabilities.can_approve || !visible.approvals.some(row => row.request_id === item.request_id && row.call_id === item.call_id && row.arguments_hash === item.arguments_hash && row.tool_hash === item.tool_hash)) return false;

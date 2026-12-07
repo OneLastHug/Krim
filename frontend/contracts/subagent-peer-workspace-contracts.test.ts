@@ -159,6 +159,14 @@ describe("peer workspace 合同", () => {
     expect(review.actions[0]!.request.artifact_id).toBe("artifact-1");
     expect(review.project_access).toBe("write");
     expect(review.user_preference.working_tree_allowed).toBe(false);
+    expect(review.read_only_reason).toBeNull();
+  });
+
+  it("review 保留历史只读原因并拒绝无效字段", () => {
+    const fixture = reviewFixture();
+    const historical = { ...fixture, read_only_reason: "environment_binding_changed" };
+    expect(parsePeerWorkspaceReview(historical, REVIEW_EXPECTED).read_only_reason).toBe("environment_binding_changed");
+    expect(() => parsePeerWorkspaceReview({ ...fixture, read_only_reason: true }, REVIEW_EXPECTED)).toThrow();
   });
 
   it("review 身份不匹配（selection/delivery/project_access/action归属）抛错", () => {

@@ -134,6 +134,7 @@ CI_TESTS = (
     "tests/agent_core/test_project_peer_dispatch.py",
     "tests/agent_core/test_git_snapshot_adapter_v2.py",
     "tests/agent_core/test_work_mode_lifecycle_integration.py",
+    "tests/agent_core/test_workspace_review_api.py",
     "tests/agent_core/test_collaboration_workspace_resolution.py",
     "tests/agent_core/test_collaboration_schema.py",
     "tests/agent_core/test_collaboration_execution_project_identity.py",
