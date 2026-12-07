@@ -329,7 +329,10 @@ def test_o0_observability_diagnostics_and_langfuse_otel_mapping() -> None:
     assert spans[0]["parentSpanId"] == "8" * 16
     root_attrs = {item["key"]: item["value"] for item in spans[0]["attributes"]}
     assert root_attrs["langfuse.session.id"]["stringValue"] == "wf-1"
-    assert root_attrs["gen_ai.request.model"]["stringValue"] == "claude-sonnet-4-5"
+    assert root_attrs["krim.model.name"]["stringValue"] == "claude-sonnet-4-5"
+    assert "gen_ai.request.model" not in root_attrs
+    model_attrs = {item["key"]: item["value"] for item in spans[1]["attributes"]}
+    assert model_attrs["gen_ai.request.model"]["stringValue"] == "claude-sonnet-4-5"
     assert root_attrs["krim.diagnostics.self_recovery_rate"]["doubleValue"] == 1.0
 
     headers = langfuse_otlp_headers("pk-lf-1", "sk-lf-2")

@@ -497,6 +497,7 @@ observability:
         + "\n",
         encoding="utf-8",
     )
+    yaml_path.chmod(0o600)
     loaded = load_configuration(
         yaml_path,
         environment={"KRIM_LF_PK": "pk-real-1", "KRIM_LF_SK": "sk-real-2"},

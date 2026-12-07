@@ -670,7 +670,7 @@ def mount_observations(app: FastAPI) -> None:
     async def analytics(
         workspace_id: str,
         request: Request,
-        limit: int = Query(default=50, ge=1, le=100),
+        limit: int = Query(default=50, ge=1, le=50),
         status: RunStatus | None = None,
         session_id: str | None = None,
     ) -> WorkspaceAnalytics:

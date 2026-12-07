@@ -457,7 +457,6 @@ def observation_to_otel_spans(
     root_attrs: dict[str, Any] = {
         "gen_ai.conversation.id": session_key,
         "langfuse.session.id": session_key,
-        "langfuse.trace.name": agent_path or f"krim.turn.{cfg.key if cfg and cfg.key else 'run'}",
         "langfuse.observation.type": "agent",
         "krim.session_id": observation.session_id,
         "krim.turn_id": observation.turn_id,
@@ -466,6 +465,10 @@ def observation_to_otel_spans(
         "krim.run.code": observation.run.code,
         "krim.redaction_level": redaction_level,
     }
+    if parent_span_id is None:
+        root_attrs["langfuse.trace.name"] = (
+            agent_path or f"krim.turn.{cfg.key if cfg and cfg.key else 'run'}"
+        )
     if agent_path:
         root_attrs["gen_ai.agent.name"] = agent_path
     if cfg is not None:
@@ -475,7 +478,7 @@ def observation_to_otel_spans(
                 "krim.target.version": cfg.version,
                 "krim.execution_environment": cfg.execution_environment,
                 "gen_ai.system": cfg.gateway_id or cfg.provider_behavior_version,
-                "gen_ai.request.model": cfg.model,
+                "krim.model.name": cfg.model,
                 "krim.model.reasoning_effort": cfg.reasoning_effort,
                 "krim.model.thinking": cfg.thinking,
                 "krim.model.wire_api": cfg.wire_api,
