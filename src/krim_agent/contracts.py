@@ -324,7 +324,9 @@ class RunEvent(StrictModel):
 class ToolObservation(StrictModel):
     # Added only by the host's fixed workspace-step emitter. Keep model-facing
     # observation payloads unchanged; raw run events retain this provenance.
-    host_operation: Literal["workspace_prepare", "workspace_action"] | None = Field(
+    host_operation: Literal[
+        "workspace_prepare", "workspace_action", "dependency_prepare",
+    ] | None = Field(
         default=None, exclude=True,
     )
     outcome_version: Literal["tool-outcome/1"] | None = Field(

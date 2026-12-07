@@ -73,6 +73,7 @@ type BeforeEffect = Callable[
 type DevelopmentStop = Callable[[ProcessRecord], Awaitable[RuntimeStatus | None]]
 
 _CONTROL = frozenset({
+    "dependency_capabilities", "dependency_status",
     "process_status", "read_output", "stop_process", "preview_status", "preview_stop",
     "preview_register", "browser_close", "sandbox_task_status", "sandbox_task_log",
     "sandbox_task_wait", "sandbox_task_cancel", "sandbox_project", "workspace_integrate",

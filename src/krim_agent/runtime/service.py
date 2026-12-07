@@ -188,6 +188,7 @@ class RunBinding:
                        id(function(loop.bootstrap_approval_projection)),
                        id(function(loop.child_bootstrap_approval_projection)),
                        id(function(loop.peer_workspace_action)),
+                       id(function(loop.dependency_task)),
                        id(function(loop.action_approval_projection)),
                        id(function(loop.peer_workspace_recovery)),
                        id(function(loop.peer_workspace_facts)))

@@ -353,7 +353,7 @@ class SessionService:
         self, principal: PrincipalContext, workspace: str, request: SessionCreate,
         *, use_default_project: bool = True,
         resolved_environment: EnvironmentDecision | None = None,
-        origin: Literal["code", "collaboration"] = "code",
+        origin: Literal["code", "collaboration", "dependency_preparation"] = "code",
     ) -> SessionView:
         self._admitting()
         principal = self._live_principal(principal)

@@ -27,6 +27,7 @@ import {
 
 import { object, request, RequestError } from "../../api";
 import { Button } from "../../components/ui/button";
+import { DependencySettingsPanel } from "../../components/DependencySettingsPanel";
 import {
   Dialog,
   DialogContent,
@@ -1755,6 +1756,7 @@ export default function CollaborationConfiguration({
               </div>
             )}
             {resolved && !environment?.unavailableReason && <p className="collab-hint" role="status">项目执行环境已就绪。后续新任务使用就绪环境，历史运行保留原有配置。</p>}
+            <DependencySettingsPanel projectId={conversation.projectId!} apiKey={apiKey} canWrite={canWrite} runtimeReady={resolved?.kind === "development" && !environment?.unavailableReason} />
           </div>
         </div>
 

@@ -58,6 +58,7 @@ from .collaboration_resource_models import (
     COLLABORATION_RESOURCE_TABLES,
 )
 from .context_models import CONTEXT_TABLE_NAMES, CONTEXT_TABLES
+from .dependency_models import DEPENDENCY_TABLE_NAMES, DEPENDENCY_TABLES
 from .development_models import DEVELOPMENT_TABLE_NAMES, DEVELOPMENT_TABLES
 from .execution_environment_models import (
     EXECUTION_ENVIRONMENT_TABLE_NAMES,
@@ -120,7 +121,7 @@ APPLICATION_ID = 0x4B4C4331
 # 27: peer 副本选择、准备回执、不可变产物与显式处置动作。
 # 28: child Run 独立规划模式；29：协作会话来源与群聊项目变更回执。
 # 30: 受限失败通知协议；旧程序不得把通知投递当作原任务重新执行。
-SCHEMA_VERSION = 30
+SCHEMA_VERSION = 31
 GENERAL_TABLE_NAMES = (
     PLANNING_TABLE_NAMES | INTERACTION_TABLE_NAMES | CONTEXT_TABLE_NAMES | GOAL_TABLE_NAMES
 )
@@ -257,6 +258,7 @@ class SQLiteStore:
                     *MCP_TABLES,
                     *SESSION_LIFECYCLE_TABLES,
                     *DEVELOPMENT_TABLES,
+                    *DEPENDENCY_TABLES,
                     *PREVIEW_TABLES,
                     *SIDEBAR_TABLES,
                     *PLANNING_TABLES,
@@ -379,7 +381,8 @@ class SQLiteStore:
                     await conn.exec_driver_sql(f"PRAGMA user_version={SCHEMA_VERSION}")
                 else:
                     current_tables = set(metadata.tables) | set(TABLES)
-                    schema30 = current_tables
+                    schema31 = current_tables
+                    schema30 = schema31 - DEPENDENCY_TABLE_NAMES
                     schema29 = schema30
                     schema28 = schema29 - ORIGIN_TABLE_NAMES
                     schema27 = schema28 - CHILD_INTERACTION_TABLE_NAMES - CONTINUATION_TABLE_NAMES
@@ -459,6 +462,7 @@ class SQLiteStore:
                         28: schema28,
                         29: schema29,
                         30: schema30,
+                        31: schema31,
                     }.get(version, set())
                     if (
                         application != APPLICATION_ID

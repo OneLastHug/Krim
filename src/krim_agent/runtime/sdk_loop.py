@@ -90,6 +90,7 @@ class DevelopmentSDKLoop(AgentLoop):
         ] | None = None,
         workspace_recovery: Callable[..., Awaitable[Any | None]] | None = None,
         workspace_facts: Callable[[str], Awaitable[Any]] | None = None,
+        dependency_task: Callable[..., Awaitable[bool]] | None = None,
     ) -> None:
         super().__init__(store, provider, executor, settings)
         self.development_scope = resolve_scope
@@ -104,6 +105,7 @@ class DevelopmentSDKLoop(AgentLoop):
         self.action_approval_projection = action_approval_projection
         self.peer_workspace_recovery = workspace_recovery
         self.peer_workspace_facts = workspace_facts
+        self.dependency_task = dependency_task
         self.child_bootstrap_approval_projection: Any | None = None
         # Wrap once here: the binding descriptor fingerprints this callable by
         # identity, so it must not be replaced per run.
@@ -320,6 +322,19 @@ class DevelopmentSDKLoop(AgentLoop):
             return await emit(kind, {**data, "host_operation": "workspace_action"})
 
         host_context = replace(context, emit=host_emit)
+        async def dependency_emit(kind: str, data: dict[str, JsonValue]) -> RunEvent:
+            return await emit(kind, {**data, "host_operation": "dependency_prepare"})
+
+        if child_context is None and self.dependency_task is not None:
+            handled = await self.dependency_task(
+                run_id=run_id, executor=active, context=replace(context, emit=dependency_emit),
+                environment=scope.environment, ownership=scope.ownership,
+                emit=dependency_emit, approval_request=approval_request, resume=bootstrap_resume,
+                budget=execution_budget, check=assert_target_current,
+                operations=self.development_store.operations,
+            )
+            if handled:
+                return
         if child_context is None and self.peer_workspace_action is not None:
             handled = await self.peer_workspace_action(
                 run_id=run_id, executor=active, context=replace(context, emit=action_emit),

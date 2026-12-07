@@ -1,18 +1,21 @@
 """Authenticated project preparation and authorization for the development target."""
 
 import re
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, FastAPI, Query, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import Field, SecretStr, field_validator
 from sqlalchemy import select
 
-from krim_agent.contracts import ServiceError, StrictModel
+from krim_agent.contracts import ServiceError, StrictModel, encoded, fingerprint
 from krim_agent.development.contracts import EnvironmentHandle, Identifier, PreviewHandle
+from krim_agent.development.dependencies import PrepareDependenciesInput
+from krim_agent.development.dependency_settings import DependencySettingsInput
 from krim_agent.development.service import DevelopmentService
 from krim_agent.project_access.git import GitAction, GitIdentity, canonical_repo, exact_ref
 from krim_agent.project_access.types import Action
+from krim_agent.sessions.types import SessionCreate, TurnRequest
 from krim_agent.storage.development_models import development_environments
 
 from .accounts import _mutation
@@ -120,6 +123,11 @@ class PreviewRegistrationBody(StrictModel):
     port: int = Field(ge=1, le=65535, strict=True)
 
 
+class DependencyPreparationBody(PrepareDependenciesInput):
+    request_key: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$")
+    source_session_id: str | None = Field(default=None, min_length=1, max_length=128)
+
+
 def preview_origin(request: Request, selected: DevelopmentService) -> None:
     configuration = selected.configuration.preview
     if configuration is None:
@@ -162,6 +170,98 @@ async def project_environment(request: Request, project_id: str) -> EnvironmentH
 
 def mount_development(app: FastAPI) -> None:
     router = APIRouter(prefix="/v2/me/development/projects")
+
+    @router.get("/{project_id}/dependency-settings")
+    async def dependency_settings(project_id: str, request: Request) -> Any:
+        return await service(request).dependency_settings.read(principal(request), project_id)
+
+    @router.put("/{project_id}/dependency-settings")
+    async def configure_dependency_settings(
+        project_id: str, body: DependencySettingsInput, request: Request,
+    ) -> Any:
+        return await service(request).dependency_settings.configure(
+            principal(request), project_id, body,
+        )
+
+    @router.get("/{project_id}/dependency-preparations")
+    async def dependency_preparations(project_id: str, request: Request) -> Any:
+        return await service(request).dependencies.list(principal(request), project_id)
+
+    @router.post("/{project_id}/dependency-preparations")
+    async def prepare_dependencies(
+        project_id: str, body: DependencyPreparationBody, request: Request,
+    ) -> Any:
+        selected = service(request)
+        actor = principal(request)
+        project = await selected.sandbox.project(actor, project_id, write=True)
+        sessions = application(request).sessions
+        if sessions is None:
+            raise ServiceError("session_management_unavailable", 503)
+        key = "dependency-" + fingerprint({
+            "actor": actor.principal_id, "generation": actor.generation,
+            "project": project_id, "request_key": body.request_key,
+        })
+        session = await sessions.create(
+            actor, project["workspace_id"], SessionCreate(
+                request_key=key, title="准备项目依赖", project_id=project_id,
+                environment="development",
+            ), use_default_project=False, origin="dependency_preparation",
+        )
+        await selected.dependencies.bind_entrypoint(actor, project_id, session.id, body)
+        from krim_agent.sessions.execution_policy import commit_mode
+        from krim_agent.storage.execution_policy import get_policy, get_session_project
+
+        mode: Literal["manual", "auto", "bypass"] = "manual"
+        if body.source_session_id is not None:
+            await sessions.get(actor, project["workspace_id"], body.source_session_id)
+            source_project = await get_session_project(
+                selected.store, principal=actor, workspace=project["workspace_id"],
+                session_id=body.source_session_id,
+            )
+            if source_project["project_id"] != project_id:
+                raise ServiceError("permission_denied", 403)
+            source_policy = await get_policy(
+                selected.store, principal=actor, workspace=project["workspace_id"],
+                session_id=body.source_session_id,
+            )
+            mode = source_policy.mode
+        await commit_mode(
+            selected.store, principal=actor, workspace=project["workspace_id"],
+            session_id=session.id, request_key=key + "-policy", expected_revision=1, mode=mode,
+        )
+        turn = await sessions.submit(actor, project["workspace_id"], session.id, TurnRequest(
+            request_key=key, expected_revision=0,
+            text=("这是用户发起的项目依赖准备任务。只调用prepare_dependencies，参数为"
+                  + encoded({"cwd": body.cwd, "manager": body.manager})
+                  + "。调用dependency_status核实原任务直至终态。不要修改项目清单、不要运行服务、"
+                  "不要委派，不要重复安装未知请求，不要变更下载授权。报告真实结果与阻塞。"),
+        ))
+        return {"workspace_id": project["workspace_id"], "session_id": session.id,
+                "turn_id": turn.id, "run_id": turn.run_id, "state": turn.status,
+                "request_key": body.request_key}
+
+    @router.get("/{project_id}/dependency-preparations/{preparation_id}")
+    async def dependency_preparation(project_id: str, preparation_id: str, request: Request) -> Any:
+        return await service(request).dependencies.get(
+            principal(request), project_id, preparation_id,
+        )
+
+    @router.post("/{project_id}/dependency-preparations/{preparation_id}/cancel")
+    async def cancel_dependency_preparation(
+        project_id: str, preparation_id: str, request: Request,
+    ) -> Any:
+        return await service(request).dependencies.get(
+            principal(request), project_id, preparation_id, cancel=True,
+        )
+
+    @router.get("/{project_id}/dependency-preparations/{preparation_id}/output")
+    async def dependency_output(
+        project_id: str, preparation_id: str, request: Request,
+        cursor: int = Query(default=0, ge=0),
+    ) -> Any:
+        return await service(request).dependencies.output(
+            principal(request), project_id, preparation_id, cursor,
+        )
 
     @router.post("/{project_id}/prepare")
     async def prepare(project_id: str, body: dict[str, Any], request: Request) -> EnvironmentHandle:

@@ -42,11 +42,13 @@ from krim_agent.tools.executor import ToolExecutor
 from krim_agent.tools.pipeline import CURRENT, _calling
 from krim_agent.tools.registry import ToolRegistry
 
-ISOLATED_TOOL_NAMES = frozenset({"shell", "read", "list", "find", "search", "write", "edit"})
+ISOLATED_TOOL_NAMES = frozenset({
+    "shell", "read", "list", "find", "search", "write", "edit", "prepare_dependencies",
+})
 ISOLATED_VERSION = "development-isolated/1"
 # Only the shell relocates a working directory; every other isolated tool
 # relocates its single file path argument.
-_CWD_TOOLS = frozenset({"shell"})
+_CWD_TOOLS = frozenset({"shell", "prepare_dependencies"})
 _DIRECTORY_PREFIX = ".krim/subagent-workspaces/"
 
 

@@ -61,7 +61,8 @@ async def main():
   if len(raw)>32768: raise ValueError()
   rows=raw[:-4].decode('ascii').split('\r\n')
   parts=rows.pop(0).split(' ')
-  if len(parts)!=3 or parts[2]!='HTTP/1.1': raise ValueError()
+  if (len(parts)!=3 or parts[2] not in ('HTTP/1.1','HTTP/1.0')
+      or parts[2]=='HTTP/1.0' and parts[0]!='CONNECT'): raise ValueError()
   headers={}
   for row in rows:
    k,sep,v=row.partition(':')

@@ -440,7 +440,9 @@ async def open_application(
                     "你是Krim开发Agent。在已授权项目中使用Shell和文件工具完成任务。"
                     "自行计划、开发、运行测试并根据失败修复。"
                     "检查实际退出码、日志与测试；只有用户明确要求的服务使用project_service。"
-                    "需要安装依赖时使用项目已授予的download_policy；不得猜测授权。"
+                    "需要安装依赖时先查询dependency_capabilities，再用prepare_dependencies准备，"
+                    "通过dependency_status核实后继续构建和测试。项目已批准的下载由宿主自动绑定，"
+                    "不需要用户输入download_policy；不得猜测或扩大授权。Python使用项目.venv解释器。"
                     "项目服务启动后注册预览，使用浏览器工具验证实际交互；"
                     "截图工具返回的是产物引用，只有宿主附加图片后才能声称看到了图片。"
                     "用户要求Git提交或推送时，只操作明确授权的仓库和ref。"
@@ -494,6 +496,11 @@ async def open_application(
                     raise ServiceError("workspace_contract_required")
                 return await collaboration.workspace_actions.approval_projection(invocation, data)
 
+            async def dependency_task(**kwargs: Any) -> bool:
+                from krim_agent.development.dependency_execution import execute
+
+                return await execute(development, **kwargs)
+
             development_loop = DevelopmentSDKLoop(
                 store, selected,
                 ToolExecutor(development.registry(), development.policy, pre, post),
@@ -513,6 +520,7 @@ async def open_application(
                 complete_workspace_preparation=complete_peer_workspace,
                 bootstrap_approval_projection=development.bootstrap_approval_projection,
                 workspace_action=peer_action,
+                dependency_task=dependency_task,
                 action_approval_projection=peer_action_projection,
                 workspace_recovery=peer_recovery,
                 workspace_facts=peer_facts,

@@ -55,6 +55,13 @@ from krim_agent.development.contracts import (
     PreviewHandle,
     RunOwnership,
 )
+from krim_agent.development.dependencies import (
+    Dependencies,
+    DependencyCapabilityInput,
+    DependencyStatusInput,
+    PrepareDependenciesInput,
+)
+from krim_agent.development.dependency_settings import DependencySettings
 from krim_agent.development.file_tools import (
     EditInput,
     FindInput,
@@ -172,6 +179,7 @@ class ShellInput(StrictModel):
     download_policy: str | None = Field(
         default=None, min_length=1, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
     )
+    network: Literal["auto", "offline"] = "auto"
     secret_refs: list[str] = Field(default_factory=list, max_length=8)
 
     _relative_cwd = field_validator("cwd")(
@@ -183,6 +191,8 @@ class ShellInput(StrictModel):
 
     @model_validator(mode="after")
     def bounded_download(self) -> ShellInput:
+        if self.network == "offline" and self.download_policy is not None:
+            raise ValueError("offline commands cannot select a download policy")
         if self.download_policy is not None and self.lifecycle != "run":
             raise ValueError("downloads require a run-owned command")
         if (
@@ -314,6 +324,8 @@ class DevelopmentService:
             configuration,
         )
         self.repositories = DevelopmentStore(store)
+        self.dependency_settings = DependencySettings(self)
+        self.dependencies = Dependencies(self)
         self._file_worker_source = worker_source()
         self.access_repository = SQLiteAccessRepository(store)
         self.vault = vault or NoSecretVault()
@@ -553,6 +565,8 @@ class DevelopmentService:
         expected_revision: int, hosts: tuple[str, ...], expires_at: float,
         revoked: bool = False,
     ) -> NetworkGrant:
+        if policy_id == "project-dependencies" or policy_id.startswith("project-dependencies-"):
+            raise ServiceError("invalid_input", 422)
         project = await self.sandbox.project(actor, project_id, write=True)
         actor.owns(project["workspace_id"], project["principal_id"], write=True, approve=True)
         if not time.time() < expires_at:
@@ -1049,14 +1063,20 @@ class DevelopmentService:
         values: ShellInput,
         identity: OperationIdentity,
         approval_id: str | None,
+        *, activate: bool = True,
     ) -> CommandRequest:
+        policy_ref = values.download_policy
+        if values.network == "auto" and values.lifecycle == "run" and policy_ref is None:
+            policy_ref = await self.dependency_settings.policy(
+                scope.actor, scope.environment.project_id,
+            )
         ref = AuthorizationRef(
             actor_id=scope.actor.principal_id,
             actor_generation=scope.actor.generation,
             project_id=scope.environment.project_id,
             approval_id=approval_id,
             arguments_digest="0" * 64,
-            network_policy_ref=values.download_policy,
+            network_policy_ref=policy_ref,
             secret_refs=tuple(values.secret_refs),
         )
         request = CommandRequest(
@@ -1064,8 +1084,12 @@ class DevelopmentService:
             environment=scope.environment,
             ownership=scope.ownership,
             authorization=ref,
-            **values.model_dump(exclude={"download_policy", "secret_refs"}),
+            **values.model_dump(exclude={"download_policy", "secret_refs", "network"}),
         )
+        if activate:
+            request = request.model_copy(update={
+                "command": await self.dependencies.activate(scope, values.cwd, request.command),
+            })
         intent = command_intent(request, workspace_id=scope.workspace_id)
         return request.model_copy(
             update={
@@ -1153,9 +1177,43 @@ class DevelopmentService:
     async def approval_projection(
         self, invocation: Invocation, request: dict[str, JsonValue]
     ) -> dict[str, JsonValue]:
-        if (invocation.name not in {"shell", "write", "edit", "remove"}
+        if (invocation.name not in {"shell", "write", "edit", "remove", "prepare_dependencies"}
                 and not invocation.name.startswith("git_")):
             return request
+        if (invocation.name == "prepare_dependencies"
+                and invocation.call_id == "dependency-" + invocation.run_id):
+            from krim_agent.development.dependency_execution import invocation_identity
+
+            resolved = (await self.scope(
+                invocation.run_id, lambda: None,
+                ExecutionBudget(asyncio.get_running_loop().time() + 30),
+            )).tools
+            assert isinstance(resolved, DevelopmentScope)
+            entry = await self.dependencies.entrypoint(resolved.ownership.session_id)
+            if (entry is None or entry["actor_id"] != resolved.actor.principal_id
+                    or entry["actor_generation"] != resolved.actor.generation
+                    or entry["project_id"] != resolved.environment.project_id):
+                raise ServiceError("permission_denied", 403)
+            expected, identity = invocation_identity(
+                invocation.run_id, entry["parameters"], invocation.tool_hash,
+                resolved.environment, resolved.ownership,
+            )
+            if expected != invocation:
+                raise ServiceError("facts_corrupt")
+            body = PrepareDependenciesInput.model_validate(entry["parameters"])
+            digest = await self.dependencies.manifests(resolved, body.cwd)
+            command = await self._command(
+                resolved, self.dependencies.shell(body, digest), identity,
+                cast(str, request["request_id"]), activate=False,
+            )
+            return {**request, "project_access": {
+                "actor_id": resolved.actor.principal_id,
+                "actor_generation": resolved.actor.generation,
+                "owner_id": resolved.ownership.owner_id, "workspace_id": resolved.workspace_id,
+                "project_id": resolved.environment.project_id,
+                "operation_id": identity.operation_id, "action": "shell.execute",
+                "arguments_digest": command.authorization.arguments_digest,
+            }}
         saved = await self.store.read_checkpoint(invocation.run_id)
         if saved is None:
             raise ServiceError("facts_corrupt")
@@ -1192,13 +1250,19 @@ class DevelopmentService:
                 operation, git_scope, identity, cast(str, request["request_id"]),
             )
             return {**request, "project_access": cast(JsonValue, derived.approval_projection)}
-        model = {"write": WriteInput, "edit": EditInput, "remove": RemoveInput}.get(
+        model = {"write": WriteInput, "edit": EditInput, "remove": RemoveInput,
+                 "prepare_dependencies": PrepareDependenciesInput}.get(
             invocation.name, ShellInput,
         )
         values = model.model_validate(parse_json(invocation.arguments_json))
-        shell = (self._file_shell(values)
-                 if isinstance(values, (WriteInput, EditInput, RemoveInput)) else values)
-        command = await self._command(scope, shell, identity, cast(str, request["request_id"]))
+        if isinstance(values, PrepareDependenciesInput):
+            digest = await self.dependencies.manifests(scope, values.cwd)
+            shell = self.dependencies.shell(values, digest)
+        else:
+            shell = (self._file_shell(values)
+                     if isinstance(values, (WriteInput, EditInput, RemoveInput)) else values)
+        command = await self._command(scope, shell, identity, cast(str, request["request_id"]),
+                                      activate=not isinstance(values, PrepareDependenciesInput))
         intent = command_intent(command, workspace_id=scope.workspace_id)
         return {
             **request,
@@ -1216,12 +1280,28 @@ class DevelopmentService:
 
     def _file_shell(self, values: WriteInput | EditInput | RemoveInput) -> ShellInput:
         return ShellInput(command=mutation_command(values, self._file_worker_source),
-                          timeout_seconds=None, wait_seconds=0)
+                          timeout_seconds=None, wait_seconds=0, network="offline")
 
     async def execute(
         self, invocation: Invocation, parameters: BaseModel, context: Any
     ) -> JsonValue:
         scope = self.current(invocation)
+        if isinstance(parameters, DependencyCapabilityInput):
+            return cast(JsonValue, await self.dependency_settings.read(
+                scope.actor, scope.environment.project_id,
+            ))
+        if isinstance(parameters, DependencyStatusInput):
+            return cast(JsonValue, await self.dependencies.get(
+                scope.actor, scope.environment.project_id, parameters.preparation_id,
+            ))
+        if isinstance(parameters, PrepareDependenciesInput):
+            identity = CURRENT_OPERATION.get()
+            if identity is None or identity.call_id != invocation.call_id:
+                raise ServiceError("facts_corrupt")
+            snapshot = await self.store.snapshot(invocation.run_id)
+            return cast(JsonValue, await self.dependencies.prepare(
+                scope, parameters, identity, _approved_request(snapshot, invocation.call_id),
+            ))
         if isinstance(parameters, (GitExecutionRequest, GitTreeRequest)):
             if self.git is None:
                 raise ServiceError("permission_denied", 403)
@@ -1758,14 +1838,33 @@ class DevelopmentService:
         async def unavailable(_parameters: BaseModel) -> JsonValue:
             raise ServiceError("workspace_contract_required")
 
-        digest = implementation_digest(Path(__file__).read_text(encoding="utf-8"))
+        sources = (Path(__file__), *(Path(__file__).parent / name for name in (
+            "dependencies.py", "dependency_settings.py", "dependency_worker.py",
+            "dependency_execution.py",
+        )))
+        digest = implementation_digest("\n".join(
+            path.read_text(encoding="utf-8") for path in sources
+        ))
         specs: list[tuple[str, type[BaseModel], str, str]] = [
+            ("dependency_capabilities", DependencyCapabilityInput, "read",
+             "Inspect dependency download authorization, expiry, supported managers and limits. "
+             "Does not grant network access. Approved downloads need no policy ID."),
+            ("prepare_dependencies", PrepareDependenciesInput, "command",
+             "Install and verify npm/Python dependencies from manifests in the authorized cwd. "
+             "Uses npm ci with a lock, npm install without one, and project .venv for pip. "
+             "Retains install scripts, logs, process ID and a durable preparation receipt. "
+             "Use dependency_status until ready; installation is not project test success. "
+             "Never replay an unknown install. Unsupported managers need a supported environment."),
+            ("dependency_status", DependencyStatusInput, "read",
+             "Inspect the original dependency preparation and verified result; never restart it."),
             (
                 "shell",
                 ShellInput,
                 "command",
                 "Run project Shell commands (wait_seconds <= 20; cwd is project-relative, "
                 "'.' for root). Inspect exit_code and use "
+                "dependency_capabilities/prepare_dependencies for package installation. "
+                "Approved project downloads are bound by the host; use network=offline to opt out. "
                 "read_output to read logs. Use write/edit for file changes; project_service "
                 "retains explicitly requested services and their project resource lease. "
                 "Finish file changes and workspace checks before starting a persistent service. "

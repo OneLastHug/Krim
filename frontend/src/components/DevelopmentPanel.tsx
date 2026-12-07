@@ -30,6 +30,7 @@ import type { SessionContextState } from "../hooks/use-session-context";
 import { SubagentPanel, type SubagentsState } from "./SubagentPanel";
 import type { DevelopmentActionDetail } from "../lib/workbench-events";
 import { projectTurn } from "../lib/session-presentation";
+import { DependencySettingsPanel } from "./DependencySettingsPanel";
 
 // 开发信息栏与工作区：结构对应已验收的 H 原型（Environment/Context/Outputs + 右侧标签工作区），
 // 数据全部来自真实接口；后端尚未提供的能力一律"敬请期待"，不使用模拟数据。
@@ -718,7 +719,7 @@ function DevelopmentDialogs({ dialog, onClose, onSelectProject, onChooseProject,
         <div className="krim-dialog-body"><p className="g-answer">{dialog.label}暂未开放。</p></div>
         <div className="dev-dialog-footer"><DialogClose render={<Button variant="outline" size="sm" />}>知道了</DialogClose></div>
       </>}
-      {dialog?.kind === "environment" && <EnvironmentDialogBody dev={dev} project={project} projectId={projectId} environmentState={environmentState} onSelectProject={onSelectProject} />}
+      {dialog?.kind === "environment" && <EnvironmentDialogBody dev={dev} apiKey={apiKey} sessionId={chat.id ?? undefined} project={project} projectId={projectId} environmentState={environmentState} onSelectProject={onSelectProject} />}
       {dialog?.kind === "project" && <ProjectDialogBody dev={dev} apiKey={apiKey} projectId={projectId} workspace={chat.workspace} onClose={onClose} onChoose={onChooseProject} />}
       {dialog?.kind === "secrets" && <SecretsDialogBody dev={dev} projectId={projectId} />}
       {dialog?.kind === "context" && <ContextDialogBody chat={chat} />}
@@ -734,8 +735,9 @@ function DevelopmentDialogs({ dialog, onClose, onSelectProject, onChooseProject,
   </Dialog>;
 }
 
-function EnvironmentDialogBody({ dev, project, environmentState, onSelectProject }: {
-  dev: DevelopmentState; project: SandboxProject | null; projectId: string | null;
+function EnvironmentDialogBody({ dev, apiKey, sessionId, project, environmentState, onSelectProject }: {
+  dev: DevelopmentState; apiKey: string; project: SandboxProject | null; projectId: string | null;
+  sessionId?: string;
   environmentState: EnvironmentState | null; onSelectProject: () => void;
 }) {
   const [confirmStop, setConfirmStop] = useState(false);
@@ -764,6 +766,7 @@ function EnvironmentDialogBody({ dev, project, environmentState, onSelectProject
           <div className="krim-stat-cell"><dt>项目文件</dt><dd>停止环境后保留</dd></div>
           <div className="krim-stat-cell"><dt>环境 ID</dt><dd className="g-mono">{dev.environment?.environment_id ?? "未创建"}</dd></div>
         </dl>
+        <DependencySettingsPanel projectId={project.project_id} apiKey={apiKey} sourceSessionId={sessionId} canWrite={dev.canWrite} runtimeReady={environmentState === "ready"} />
         {confirmStop && <div className="g-inline-confirm">
           <p>停止环境会结束项目中的进程和预览。文件与已保存的修改会保留。</p>
           <div className="g-inline-actions">

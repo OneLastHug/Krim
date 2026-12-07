@@ -74,19 +74,29 @@ def _event_index(events: tuple[RunEvent, ...], run_id: str | None = None) -> _Ev
             continue
         host_operation = data.get("host_operation")
         if host_operation is not None:
-            if host_operation not in {"workspace_prepare", "workspace_action"}:
+            if host_operation not in {
+                "workspace_prepare", "workspace_action", "dependency_prepare",
+            }:
                 raise _facts_corrupt()
             if event.kind in {"tool_start", "tool_end", "tool_intent"}:
                 call_id = data.get("call_id")
                 if (not isinstance(call_id, str) or data.get("provider_call_id") is not None
                         or not call_id.startswith(
-                            "bootstrap-" if host_operation == "workspace_prepare" else "op-wsfile-"
+                            "bootstrap-" if host_operation == "workspace_prepare" else
+                            "dependency-" if host_operation == "dependency_prepare"
+                            else "op-wsfile-"
                         )):
                     raise _facts_corrupt()
                 if host_operation == "workspace_prepare" and data.get("name") not in {
                     None, "shell", "process_status", "read_output",
                 }:
                     raise _facts_corrupt()
+                if host_operation == "dependency_prepare" and data.get("name") not in {
+                    None, "prepare_dependencies",
+                }:
+                    raise _facts_corrupt()
+                continue
+            if host_operation == "dependency_prepare":
                 continue
         if event.kind == "text":
             step = _step_index(event)
@@ -299,6 +309,32 @@ def transcript(snapshot: RunSnapshot) -> list[Message]:
                 ),
             )
         )
+    elif not index.steps and any(event.kind == "dependency_preparation_result"
+                                for event in snapshot.events):
+        dependency_results = [event.data for event in snapshot.events
+                              if event.kind == "dependency_preparation_result"]
+        if any(item != dependency_results[0] for item in dependency_results):
+            raise _facts_corrupt()
+        data = dependency_results[0]
+        identity = data.get("identity")
+        task = data.get("preparation")
+        dependency_owner = identity.get("ownership") if isinstance(identity, dict) else None
+        if (data.get("format") != "dependency-preparation-result/1"
+                or data.get("host_operation") != "dependency_prepare"
+                or not isinstance(identity, dict) or not isinstance(task, dict)
+                or identity.get("operation_id") != "op-dependency-" + snapshot.run.id
+                or identity.get("call_id") != "dependency-" + snapshot.run.id
+                or not isinstance(dependency_owner, dict)
+                or dependency_owner.get("run_id") != snapshot.run.id
+                or task.get("state") != "ready"
+                or data.get("result_fingerprint") != fingerprint({
+                    key: value for key, value in data.items()
+                    if key not in {"result_fingerprint", "host_operation"}
+                })):
+            raise _facts_corrupt()
+        result.append(Message(role="user", content=encoded({
+            "host_operation": "dependency_prepare", "preparation": task,
+        })))
     elif not index.steps:
         host_results = [event.data for event in snapshot.events
                         if event.kind == "workspace_action_result"]

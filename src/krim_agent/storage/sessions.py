@@ -422,12 +422,12 @@ async def create_session(
     *, principal: PrincipalContext | None = None, use_default_project: bool = True,
     environment: EnvironmentDecision | None = None,
     environment_resolver: ExecutionEnvironmentResolver | None = None,
-    origin: Literal["code", "collaboration"] = "code",
+    origin: Literal["code", "collaboration", "dependency_preparation"] = "code",
 ) -> SessionView:
     require(store)
     if type(use_default_project) is not bool:
         raise ServiceError("invalid_input", 422)
-    if origin not in {"code", "collaboration"}:
+    if origin not in {"code", "collaboration", "dependency_preparation"}:
         raise ServiceError("invalid_input", 422)
     if origin != "code" and store.schema_version < 29:
         raise ServiceError("schema_upgrade_required")

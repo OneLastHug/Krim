@@ -100,3 +100,33 @@ async def test_real_shim_pipe_failure_closes_listener(tmp_path):
 def test_embedded_programs_compile():
     compile(SHIM_CODE, 'shim', 'exec')
     compile(WAIT_CODE, 'wait', 'exec')
+
+
+@pytest.mark.asyncio
+async def test_python_http10_connect_uses_the_same_tls_and_authority_checks(tmp_path):
+    async with proxy(tmp_path) as (process, _client, port):
+        reader, writer = await asyncio.open_connection('127.0.0.1', port)
+        writer.write(b'CONNECT registry.npmjs.org:443 HTTP/1.0\r\n\r\n')
+        await writer.drain()
+        assert await reader.readuntil(b'\r\n\r\n') == (
+            b'HTTP/1.1 200 Connection Established\r\n\r\n'
+        )
+        context = ssl.create_default_context(cafile=str(tmp_path / 'proxy/ca.pem'))
+        await writer.start_tls(context, server_hostname='registry.npmjs.org')
+        writer.write(b'GET /simple/flask/ HTTP/1.1\r\nHost: registry.npmjs.org\r\n\r\n')
+        await writer.drain()
+        frame = json.loads(await asyncio.wait_for(process.stdout.readline(), 4))
+        assert frame['method'] == 'GET'
+        assert frame['url'] == 'https://registry.npmjs.org:443/simple/flask/'
+        for message in [
+            {'id': frame['id'], 'status': 200, 'headers': {'content-length': '2'}},
+            {'id': frame['id'], 'data': base64.b64encode(b'ok').decode()},
+            {'id': frame['id'], 'end': True},
+        ]:
+            process.stdin.write(json.dumps(message).encode() + b'\n')
+        await process.stdin.drain()
+        async with asyncio.timeout(4):
+            response = await reader.read()
+        assert b'200 Response' in response and response.endswith(b'ok')
+        writer.close()
+        await writer.wait_closed()
