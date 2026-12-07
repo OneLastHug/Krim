@@ -5,7 +5,7 @@ from dataclasses import replace
 import pytest
 
 from krim_agent.context import builder
-from krim_agent.contracts import ServiceError, parse_json
+from krim_agent.contracts import RunEvent, ServiceError, parse_json
 from krim_agent.storage import sessions as session_sql
 from krim_agent.storage.sqlite import SQLiteStore
 from tests.agent_core.test_tool_timeout_history import snapshot_with_outcome
@@ -57,6 +57,64 @@ def test_tool_end_without_admission_remains_corrupt():
 def test_tool_intent_without_admission_remains_corrupt():
     snapshot = snapshot_with_outcome()
     snapshot = replace(snapshot, events=snapshot.events[:1] + snapshot.events[2:3])
+    with pytest.raises(ServiceError, match="facts_corrupt"):
+        session_sql.task_transcript(snapshot)
+
+
+def input_reentry_snapshot():
+    snapshot = snapshot_with_outcome()
+    model = {"step_index": 0, "tool_calls": [{
+        "id": "provider-write", "name": "ask_user", "arguments": {},
+    }]}
+    start = {**snapshot.events[1].data, "name": "ask_user"}
+    intent = dict(snapshot.events[2].data)
+    end = {**snapshot.events[-1].data, "name": "ask_user", "status": "ok", "code": None,
+           "executor_started": True, "result_available": True, "value": {"status": "answered"}}
+    raw = [
+        ("model_end", model), ("tool_start", start), ("tool_intent", intent),
+        ("user_input_request", {"call_id": "host-write", "name": "ask_user",
+                                "request_id": "question"}),
+        ("user_input_reply", {"request_id": "question", "status": "answered"}),
+        ("tool_intent", dict(intent)), ("tool_end", end),
+    ]
+    return replace(
+        snapshot, run=snapshot.run.model_copy(update={"status": "completed", "code": None}),
+        events=tuple(RunEvent(run_id=snapshot.run.id, seq=index, event_id=f"e{index}",
+                              kind=kind, data=data)
+                     for index, (kind, data) in enumerate(raw)),
+    )
+
+
+def test_recorded_input_reentry_projects_once_without_rewriting_history():
+    snapshot = input_reentry_snapshot()
+    before = [event.model_dump(mode="json") for event in snapshot.events]
+    messages = session_sql.task_transcript(snapshot)
+    tools = [message for message in messages if message.role == "tool"]
+    assert len(tools) == 1
+    assert tools[0].call_id == "provider-write"
+    assert parse_json(tools[0].content) == {"status": "answered"}
+    assert [event.model_dump(mode="json") for event in snapshot.events] == before
+
+
+@pytest.mark.parametrize("corruption", ["reply", "name", "intent", "request", "third", "malformed"])
+def test_input_reentry_still_rejects_unproven_or_changed_duplicates(corruption):
+    snapshot = input_reentry_snapshot()
+    if corruption == "reply":
+        snapshot.events[4].data["status"] = "pending"
+    elif corruption == "name":
+        snapshot.events[1].data["name"] = "write"
+        snapshot.events[0].data["tool_calls"][0]["name"] = "write"
+        snapshot.events[-1].data["name"] = "write"
+    elif corruption == "intent":
+        snapshot.events[5].data["decision"] = "deny"
+    elif corruption == "request":
+        snapshot.events[4].data["request_id"] = "another-question"
+    elif corruption == "malformed":
+        snapshot.events[4].data["status"] = []
+    else:
+        duplicate = snapshot.events[5].model_copy(update={"seq": 6, "event_id": "third"})
+        end = snapshot.events[-1].model_copy(update={"seq": 7, "event_id": "last"})
+        snapshot = replace(snapshot, events=(*snapshot.events[:-1], duplicate, end))
     with pytest.raises(ServiceError, match="facts_corrupt"):
         session_sql.task_transcript(snapshot)
 

@@ -56,6 +56,9 @@ def _event_index(events: tuple[RunEvent, ...], run_id: str | None = None) -> _Ev
     ends: dict[str, RunEvent] = {}
     intents: set[str] = set()
     intent_events: dict[str, RunEvent] = {}
+    input_starts: dict[str, RunEvent] = {}
+    input_requests: dict[str, str] = {}
+    answered_inputs: set[str] = set()
     host_call_ids: set[str] = set()
     text_by_step: dict[int, str] = {}
     finished_steps: set[int] = set()
@@ -125,6 +128,8 @@ def _event_index(events: tuple[RunEvent, ...], run_id: str | None = None) -> _Ev
                 raise _facts_corrupt()
             starts[provider_id] = event
             host_call_ids.add(call_id)
+            if name in {"ask_user", "exit_plan_mode"}:
+                input_starts[call_id] = event
         elif event.kind == "tool_end":
             provider_id = data.get("provider_call_id")
             call_id = data.get("call_id")
@@ -144,10 +149,34 @@ def _event_index(events: tuple[RunEvent, ...], run_id: str | None = None) -> _Ev
                     or available is True and (status == "unknown" or "value" not in data)):
                 raise _facts_corrupt()
             ends[provider_id] = event
+        elif event.kind == "user_input_request":
+            call_id, request_id = data.get("call_id"), data.get("request_id")
+            input_start = input_starts.get(call_id) if isinstance(call_id, str) else None
+            if (input_start is not None and isinstance(call_id, str) and call_id in intents
+                    and isinstance(request_id, str) and request_id
+                    and data.get("name") == input_start.data["name"]
+                    and input_start.data["provider_call_id"] not in ends):
+                if request_id in input_requests and input_requests[request_id] != call_id:
+                    raise _facts_corrupt()
+                input_requests[request_id] = call_id
+        elif event.kind == "user_input_reply":
+            request_id = data.get("request_id")
+            if isinstance(request_id, str) and data.get("status") in ("answered", "cancelled"):
+                answered_call = input_requests.pop(request_id, None)
+                if answered_call is not None:
+                    answered_inputs.add(answered_call)
         elif event.kind == "tool_intent":
             call_id = data.get("call_id")
-            if not isinstance(call_id, str) or not call_id or call_id in intents:
+            if not isinstance(call_id, str) or not call_id:
                 raise _facts_corrupt()
+            if call_id in intents:
+                input_start = input_starts.get(call_id)
+                if (call_id not in answered_inputs or input_start is None
+                        or input_start.data["provider_call_id"] in ends
+                        or data != intent_events[call_id].data):
+                    raise _facts_corrupt()
+                answered_inputs.remove(call_id)
+                continue
             intents.add(call_id)
             intent_events[call_id] = event
 

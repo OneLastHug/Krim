@@ -811,7 +811,7 @@ class SDKAdapter:
                 await self.check_stop()
                 return self._model_result(observed)
             await self.check_stop()
-        if self.operations is None:
+        if self.operations is None or entry.invocation.name in INPUT_TOOLS:
             # The existing event ledger is the operation fence for non-development
             # targets. An intent or any terminal observation forbids dispatch on
             # resume, including an executor that crashed before recording output.
