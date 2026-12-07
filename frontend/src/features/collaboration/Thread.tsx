@@ -75,6 +75,7 @@ export default function CollaborationThread({
   const [updates, setUpdates] = useState(0);
   const { thread, error } = useRoom(apiKey, workspace, roomId, refresh + updates);
   const [memberId, setMemberId] = useState("");
+  const [selectedDeliveryId, setSelectedDeliveryId] = useState("");
   const [draft, setDraft] = useState("");
   const [mentions, setMentions] = useState<Mention[]>([]);
   const [mentionIndex, setMentionIndex] = useState(0);
@@ -87,6 +88,7 @@ export default function CollaborationThread({
   const [copiedId, setCopiedId] = useState("");
   const mounted = useRef(false), inFlight = useRef(false), composing = useRef(false);
   const input = useRef<HTMLTextAreaElement>(null), scroll = useRef<HTMLDivElement>(null);
+  function openMember(id: string, deliveryId = "") { setSelectedDeliveryId(deliveryId); setMemberId(id); }
 
   useEffect(() => {
     mounted.current = true;
@@ -328,6 +330,12 @@ export default function CollaborationThread({
   const failureStages: Record<string, string> = { workspace_binding: "工作区解析或绑定阶段", execution_admission: "执行准入阶段", workspace_preparation: "工作区准备阶段", tool_authorization: "工具授权阶段", tool_execution: "工具执行阶段", model_execution: "模型请求阶段" };
   const failureReasons: Record<string, string> = { workspace_contract_required: "工作区模式或准备条件尚未满足", permission_denied: "授权检查未通过", project_readonly: "当前项目仅允许读取", environment_not_ready: "开发环境尚未就绪", environment_project_not_ready: "项目环境尚未准备", environment_binding_changed: "执行环境绑定已变化", source_changed: "原始用户指令已变化，请核对当前任务与基线", workspace_unavailable: "工作区或基线当前不可用", execution_unknown: "准备结果未确认，需先核实", revision_conflict: "配置已更新，本次未执行", step_limit: "已达到本轮步骤预算", provider_http_error: "模型请求失败" };
 
+  failureStages.workspace_planning = "自动工作区规划阶段";
+  failureReasons.work_mode_selection_required = "规划尚未完成，任务执行尚未开始";
+  failureReasons.workspace_initialization_failed = "工作区初始化未能启动";
+  failureReasons.project_service_running = "项目常驻服务占用工作区，请先停止对应服务";
+  failureStages.resource_conflict = "项目资源占用阶段";
+
   return (
     <section className="chat-workbench collaboration-thread" aria-label="协作会话">
       <div className="chat-main">
@@ -343,7 +351,7 @@ export default function CollaborationThread({
                   key={agent.id}
                   variant="ghost"
                   className={`collab-member-chip is-${tone}`}
-                  onClick={() => setMemberId(agent.id)}
+                  onClick={() => openMember(agent.id)}
                   title={`查看 ${agent.name} 的执行详情`}
                 >
                   <ParticipantAvatar
@@ -405,6 +413,7 @@ export default function CollaborationThread({
 
               {messages.map((message, index) => {
                 const sender = resolveSender(message);
+                const messageDeliveryId = sender.kind === "agent" ? deliveries.find(delivery => delivery.target.agent_id === message.sender.id && delivery.reply_message_id === message.id)?.id : undefined;
                 const grouped = sameSender(messages[index - 1], message);
                 const timestamp = formatMessageTime(message.created_at);
                 const platform = sender.platform ? platformMeta(sender.platform) : null;
@@ -422,7 +431,7 @@ export default function CollaborationThread({
                             className="collab-msg-avatar-btn"
                             disabled={!sender.canInspect}
                             title={sender.canInspect ? `查看 ${sender.name} 的执行详情` : sender.name}
-                            onClick={() => setMemberId(message.sender.id)}
+                            onClick={() => openMember(message.sender.id, messageDeliveryId)}
                           >
                             <ParticipantAvatar
                               id={message.sender.id}
@@ -454,7 +463,7 @@ export default function CollaborationThread({
                               type="button"
                               className="collab-msg-sender-btn"
                               disabled={!sender.canInspect}
-                              onClick={() => setMemberId(message.sender.id)}
+                              onClick={() => openMember(message.sender.id, messageDeliveryId)}
                             >
                               {sender.name}
                             </button>
@@ -529,7 +538,7 @@ export default function CollaborationThread({
                       {deliveries.filter(delivery => delivery.message_id === message.id && ["failed", "cancelled"].includes(delivery.status)).map(delivery => (
                         <p className="collab-rejected-note" role="status" key={delivery.id}>
                           @{roleName(delivery.target.agent_id)}：{delivery.id.startsWith("peer-notice-") ? "只读结果通知未完成" : deliveryLabels[delivery.status] ?? delivery.status}{delivery.failure_stage ? ` · ${failureStages[delivery.failure_stage] ?? delivery.failure_stage}` : ""}{delivery.code ? ` · ${failureReasons[delivery.code] ?? "请查看详细原因"}（${delivery.code}）` : ""}
-                          <button type="button" className="collab-msg-action-btn" onClick={() => setMemberId(delivery.target.agent_id)}>查看执行详情</button>
+                          <button type="button" className="collab-msg-action-btn" onClick={() => openMember(delivery.target.agent_id, delivery.id)}>查看执行详情</button>
                           {canWrite && !delivery.id.startsWith("peer-notice-") && <button type="button" className="collab-msg-action-btn" disabled={retrying.includes(delivery.id) || retried.includes(delivery.id)} onClick={() => void retryDelivery(message, delivery)}>{retried.includes(delivery.id) ? "已提交重试" : retrying.includes(delivery.id) ? "正在重试…" : "重试此任务"}</button>}
                         </p>
                       ))}
@@ -547,7 +556,7 @@ export default function CollaborationThread({
                           <button
                             type="button"
                             className="collab-msg-action-btn"
-                            onClick={() => setMemberId(message.sender.id)}
+                            onClick={() => openMember(message.sender.id, messageDeliveryId)}
                           >
                             <SlidersHorizontal aria-hidden="true" />
                             <span>执行详情</span>
@@ -668,17 +677,18 @@ export default function CollaborationThread({
 
       {currentMember && (
         <ExecutionDetails
-          key={`${room.visibility_revision}:${currentMember.id}`}
+          key={`${room.visibility_revision}:${currentMember.id}:${selectedDeliveryId}`}
           apiKey={apiKey}
           workspace={workspace}
           roomId={roomId}
           memberId={currentMember.id}
+          deliveryId={selectedDeliveryId || undefined}
           memberName={currentMember.name}
           memberAvatar={currentMember.avatarUrl}
           canWrite={canWrite}
           canApprove={canApprove}
           refresh={room.event_seq + updates}
-          onClose={() => setMemberId("")}
+          onClose={() => openMember("")}
           onChanged={() => setUpdates(value => value + 1)}
           onTrace={onTrace}
         />

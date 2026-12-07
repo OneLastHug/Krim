@@ -73,6 +73,14 @@ def collaboration_role_prompt(agent: AgentVersion, claim: DeliveryClaim) -> str:
         "During automatic workspace planning, read collab_work_mode_status for the current "
         "selection revision and available_modes before proposing a choice. A previous "
         "agent-suggested choice is not a permanent manual preference. "
+        "When status.planning is true, this is a mandatory read-only planning phase, "
+        "not task execution. Missing write, shell and collab_send tools are temporary "
+        "planning restrictions, not evidence of missing project permissions. You must "
+        "call collab_propose_work_mode with the addressed source_message_id and current "
+        "selection revision, choosing within available_modes and the user's preferences. "
+        "The host will continue the original task in a new execution context. Do not "
+        "finish with a permission-refusal solely because planning tools are read-only. "
+        "If no legal choice exists, report that actual constraint; never invent grants. "
         "When collab_send is available, address existing peers with audience.kind='agents' "
         "and audience.agent_ids from that roster. Plain text @mentions do not wake peers. "
         "list_agents lists only the subagent tree; its absence of other members does not "
@@ -140,6 +148,7 @@ def isolated_tool_supported(spec: ToolSpec) -> bool:
 class AuthorityMixin(WorkspaceMixin):
     async def _project_identity(
         self, conn: AsyncConnection, session_id: str, grant: GrantContext,
+        *, check_environment: bool = True,
     ) -> None:
         """An account default is never an implicit peer project grant.
 
@@ -166,7 +175,7 @@ class AuthorityMixin(WorkspaceMixin):
               or session["project_id"] != grant.project_id or session["revision"] != 1):
             raise ServiceError("permission_denied", 403)
         resolver = self.application.environments
-        if resolver is not None:
+        if resolver is not None and check_environment:
             actor = self.collaboration.resolve_principal(grant.principal.principal_id)
             await resolver.check_session(conn, actor, session_id)
 
@@ -177,21 +186,30 @@ class AuthorityMixin(WorkspaceMixin):
 
     async def _check_grant_chain(
         self, conn: AsyncConnection, grant: GrantContext, seen: frozenset[str] = frozenset(),
+        *, check_environment: bool = True,
     ) -> None:
         if grant.grant_id in seen or len(seen) >= 32:
             raise ServiceError("permission_denied", 403)
         await self.authorizer.recheck(grant, connection=conn)
-        await self._check_grant_ancestors(conn, grant, seen | {grant.grant_id})
+        await self._check_grant_ancestors(
+            conn, grant, seen | {grant.grant_id}, check_environment=check_environment,
+        )
 
     async def _check_grant_ancestors(
         self, conn: AsyncConnection, grant: GrantContext, seen: frozenset[str],
+        *, check_environment: bool = True,
     ) -> None:
         if grant.requester.kind == "agent":
-            source = await self._grant_source_claim(conn, grant)
-            await self._check_grant_chain(conn, source.delivery.grant, seen)
+            source = await self._grant_source_claim(
+                conn, grant, check_environment=check_environment,
+            )
+            await self._check_grant_chain(
+                conn, source.delivery.grant, seen, check_environment=check_environment,
+            )
 
     async def _grant_source_claim(
         self, conn: AsyncConnection, grant: GrantContext,
+        *, check_environment: bool = True,
     ) -> DeliveryClaim:
         from .phases import phase_history
 
@@ -207,7 +225,9 @@ class AuthorityMixin(WorkspaceMixin):
         segment = (await conn.execute(select(segments).where(
             segments.c.id == parent["segment_id"],
         ))).mappings().one()
-        await self._project_identity(conn, segment["session_id"], source.delivery.grant)
+        await self._project_identity(
+            conn, segment["session_id"], source.delivery.grant, check_environment=check_environment,
+        )
         return source
 
     async def recheck_capability_source(
@@ -224,9 +244,10 @@ class AuthorityMixin(WorkspaceMixin):
 
     async def _check_workspace_reader(
         self, conn: AsyncConnection, reader: GrantContext, source: GrantContext,
+        *, check_environment: bool = True,
     ) -> None:
-        await self._check_grant_chain(conn, reader)
-        await self._check_grant_chain(conn, source)
+        await self._check_grant_chain(conn, reader, check_environment=check_environment)
+        await self._check_grant_chain(conn, source, check_environment=check_environment)
         if reader.context_key() == source.context_key():
             return
         if (reader.requester.kind != "human" or reader.requester.id != reader.owner_id
@@ -234,6 +255,21 @@ class AuthorityMixin(WorkspaceMixin):
                 or reader.workspace_id != source.workspace_id
                 or reader.project_id != source.project_id
                 or reader.output_audience != source.output_audience):
+            raise ServiceError("permission_denied", 403)
+
+    async def _check_delivery_controller(
+        self, conn: AsyncConnection, reader: GrantContext, source: GrantContext,
+    ) -> None:
+        await self._check_workspace_reader(conn, reader, source, check_environment=False)
+        seen: set[str] = set()
+        while source.requester.kind == "agent":
+            if source.grant_id in seen or len(seen) >= 32:
+                raise ServiceError("permission_denied", 403)
+            seen.add(source.grant_id)
+            source = (await self._grant_source_claim(
+                conn, source, check_environment=False,
+            )).delivery.grant
+        if source.principal != reader.principal or source.requester != reader.requester:
             raise ServiceError("permission_denied", 403)
 
     async def _authority(

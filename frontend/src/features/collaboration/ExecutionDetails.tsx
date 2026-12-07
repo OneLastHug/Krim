@@ -16,12 +16,14 @@ import { listScopedSubagents } from "../../lib/subagent-scoped-client";
 import type { ScopedMemberSummary } from "../../lib/subagent-scoped-contracts";
 import { usePeerWorkspace } from "../../hooks/use-peer-workspace";
 import { PeerWorkspaceReview } from "./PeerWorkspaceReview";
+import ExecutionPreviews from "./ExecutionPreviews";
 
 export interface ExecutionDetailsProps {
   apiKey: string;
   workspace: string;
   roomId: string;
   memberId: string;
+  deliveryId?: string;
   memberName: string;
   memberAvatar?: string | null;
   canWrite: boolean;
@@ -78,7 +80,7 @@ export interface CapabilityRecord {
 }
 
 interface DeliveryPage {
-  entries: { id: string; targetId: string; status: string; code: string | null; launch: { sessionId: string; turnId: string; runId: string | null } | null }[];
+  entries: { id: string; targetId: string; status: string; code: string | null; createdAt: number | null; launch: { sessionId: string; turnId: string; runId: string | null } | null }[];
   complete: boolean;
 }
 
@@ -98,6 +100,9 @@ const statusLabels: Record<string, string> = {
 const terminalStatuses = ["completed", "failed", "cancelled"];
 
 const reasonLabels: Record<string, string> = {
+  workspace_initialization_failed: "工作区初始化未能启动，请查看准备记录",
+  work_mode_selection_required: "自动工作区规划未完成，任务执行尚未开始",
+  project_service_running: "项目常驻服务仍占用工作区，请先停止对应服务",
   model_images_unavailable: "所选模型未开启图像能力", feature_not_enabled: "功能未启用",
   not_provided_by_environment: "当前环境不提供", project_not_associated: "未关联项目",
   role_excluded: "角色未允许", source_not_authorized: "来源未授权",
@@ -157,15 +162,17 @@ export function parseDeliveries(value: unknown): DeliveryPage {
     const target = isRecord(raw.target) ? raw.target : null;
     const owner = target ? targetId(target) : null;
     if (!id || !status || !owner) throw new Error("记录格式无效");
+    const createdAt = raw.created_at === undefined || raw.created_at === null ? null : raw.created_at;
+    if (createdAt !== null && (typeof createdAt !== "number" || !Number.isFinite(createdAt) || createdAt < 0)) throw new Error("记录格式无效");
     const launch = raw.launch;
     if (launch === null || launch === undefined) {
-      entries.push({ id, targetId: owner, status, code: text(raw.code), launch: null });
+      entries.push({ id, targetId: owner, status, code: text(raw.code), createdAt, launch: null });
       continue;
     }
     if (!isRecord(launch) || typeof launch.session_id !== "string" || typeof launch.turn_id !== "string"
       || !(typeof launch.run_id === "string" || launch.run_id === null)) throw new Error("记录格式无效");
     entries.push({
-      id, targetId: owner, status, code: text(raw.code),
+      id, targetId: owner, status, code: text(raw.code), createdAt,
       launch: { sessionId: launch.session_id, turnId: launch.turn_id, runId: launch.run_id },
     });
   }
@@ -307,7 +314,7 @@ function Section({ title, icon, badge, children }: { title: string; icon?: React
 
 const EMPTY_LAUNCH: MemberLaunch = { deliveryId: "", status: "", code: null, sessionId: "", turnId: "", runId: null };
 
-export default function ExecutionDetails({ apiKey, workspace, roomId, memberId, memberName, memberAvatar, canWrite, canApprove = false, refresh, onClose, onChanged, onTrace }: ExecutionDetailsProps) {
+export default function ExecutionDetails({ apiKey, workspace, roomId, memberId, deliveryId: requestedDeliveryId = "", memberName, memberAvatar, canWrite, canApprove = false, refresh, onClose, onChanged, onTrace }: ExecutionDetailsProps) {
   const [error, setError] = useState<Failure | null>(null);
   const [launches, setLaunches] = useState<MemberLaunch[] | null>(null);
   const [launchesOwner, setLaunchesOwner] = useState("");
@@ -327,7 +334,7 @@ export default function ExecutionDetails({ apiKey, workspace, roomId, memberId, 
   const [busy, setBusy] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [stopError, setStopError] = useState<string | null>(null);
-  const scope = `${apiKey}\u0000${workspace}\u0000${roomId}\u0000${memberId}`;
+  const scope = `${apiKey}\u0000${workspace}\u0000${roomId}\u0000${memberId}\u0000${requestedDeliveryId}`;
   const scopeRef = useRef(scope);
   scopeRef.current = scope;
   const generation = useRef(0);
@@ -369,6 +376,7 @@ export default function ExecutionDetails({ apiKey, workspace, roomId, memberId, 
   }, [scope]);
 
   const loadDetail = useCallback(async (launch: MemberLaunch, signal: AbortSignal, live: () => boolean, silent = false) => {
+    if (!launch.sessionId || !launch.turnId) { clear(); setRunResolved(true); return; }
     if (!silent) clear();
     let resolved = launch.runId;
     try {
@@ -445,16 +453,19 @@ export default function ExecutionDetails({ apiKey, workspace, roomId, memberId, 
         after = result.entries.at(-1)!.id;
       }
       if (!live()) return;
-      // 服务端按 id 升序返回；倒序后最新投递排第一。只取本成员的投递，绝不混入其他成员的记录。
+      // UUID 不表示创建顺序；保留未启动投递，并优先使用服务端创建时间。
       const mine: MemberLaunch[] = entries
-        .filter(entry => entry.targetId === memberId && entry.launch !== null)
-        .map(entry => ({ deliveryId: entry.id, status: entry.status, code: entry.code, ...entry.launch! }))
-        .reverse();
+        .filter(entry => entry.targetId === memberId)
+        .reverse().sort((left, right) => left.createdAt !== null && right.createdAt !== null ? right.createdAt - left.createdAt : 0)
+        .map(entry => ({ ...EMPTY_LAUNCH, deliveryId: entry.id, status: entry.status, code: entry.code, ...entry.launch }));
+      const requestedIndex = requestedDeliveryId ? mine.findIndex(item => item.deliveryId === requestedDeliveryId) : -1;
+      if (requestedDeliveryId && requestedIndex < 0) throw new Error("记录格式无效");
       setLaunches(mine); setLaunchesOwner(scope);
       if (!mine.length) { clear(); return; }
       const previousDelivery = preserve ? previous.current.deliveryId : "";
       const previousIndex = mine.findIndex(item => item.deliveryId === previousDelivery);
-      const index = previousIndex >= 0 ? previousIndex : Math.min(pick ?? previous?.selected ?? 0, mine.length - 1);
+      const activeIndex = mine.findIndex(item => item.sessionId && ["running", "queued"].includes(item.status));
+      const index = previousIndex >= 0 ? previousIndex : requestedIndex >= 0 ? requestedIndex : Math.min(pick ?? Math.max(activeIndex, 0), mine.length - 1);
       setSelected(index);
       const sameDelivery = preserve && mine[index]!.deliveryId === previousDelivery;
       await loadDetail(sameDelivery ? { ...mine[index]!, sessionId: previous.current.sessionId, turnId: previous.current.turnId, runId: previous.current.runId } : mine[index]!, controller.signal, live, sameDelivery);
@@ -463,7 +474,7 @@ export default function ExecutionDetails({ apiKey, workspace, roomId, memberId, 
       setLaunches(null); setLaunchesOwner("");
       setError(failure(requestError));
     }
-  }, [apiKey, workspace, roomId, memberId, begin, loadDetail]);
+  }, [apiKey, workspace, roomId, memberId, requestedDeliveryId, begin, loadDetail]);
 
   useEffect(() => {
     void load();
@@ -639,14 +650,15 @@ export default function ExecutionDetails({ apiKey, workspace, roomId, memberId, 
           <div className="collab-select-wrap">
             <select id="collab-execution-select" value={selected} onChange={event => select(Number(event.target.value))}>
               {launches.map((item, index) => <option key={item.deliveryId} value={index}>
-                {statusLabels[item.status] ?? item.status}{item.runId ? " · " + item.runId.slice(0, 8) : ""}
+                {statusLabels[item.status] ?? item.status}{!item.sessionId ? " · 未启动" : item.runId ? " · " + item.runId.slice(0, 8) : ""}{item.code ? " · " + item.code : ""}
               </option>)}
             </select>
             <ChevronDown aria-hidden="true" />
           </div>
         </div>}
 
-        {launches !== null && launches.length > 0 && runResolved && !runId && !error
+        {current.deliveryId && !current.sessionId && <div className="collab-callout is-warn" role="status"><span>投递尚未启动{current.code ? `：${reasonLabel(current.code)}（${current.code}）` : "，尚未生成执行会话。"}</span></div>}
+        {launches !== null && launches.length > 0 && current.sessionId && runResolved && !runId && !error
           ? <div className="collab-callout" role="status"><span>投递已启动，运行尚未开始；开始后此处显示配置记录。</span></div>
           : null}
         {launches === null && !error && <p className="collab-hint" role="status">正在读取执行记录…</p>}
@@ -707,6 +719,10 @@ export default function ExecutionDetails({ apiKey, workspace, roomId, memberId, 
           <Section title="运行配置与环境" icon={<Cpu aria-hidden="true" />} badge={<span className="collab-badge is-plain">{record.environmentLabel}</span>}>
             <Facts rows={rows}/>
           </Section>
+
+          {record.environment?.kind === "development" && record.projectId && runId && <Section title="项目预览">
+            <ExecutionPreviews key={`${scope}:${current.deliveryId}:${runId}`} apiKey={apiKey} workspace={workspace} roomId={roomId} memberId={memberId} deliveryId={current.deliveryId} runId={runId} refresh={refresh}/>
+          </Section>}
 
           {record.rolePrompt && <Section title="冻结角色提示词" icon={<Bot aria-hidden="true" />}>
             <pre className="collab-code-pre" style={{ fontFamily: "var(--krim-font-sans)" }}>{record.rolePrompt}</pre>

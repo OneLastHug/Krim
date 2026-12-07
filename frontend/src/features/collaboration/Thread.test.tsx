@@ -6,6 +6,7 @@ import type { Delivery, Message } from "./contracts";
 
 const state = vi.hoisted(() => ({ thread: null as unknown }));
 vi.mock("./use-collaboration", () => ({ useRoom: () => ({ thread: state.thread, error: "" }) }));
+vi.mock("./ExecutionDetails", () => ({ default: (props: { deliveryId?: string }) => <div data-testid="selected-delivery">{props.deliveryId}</div> }));
 let root: Root, host: HTMLDivElement;
 const names = ["架构师", "分析", "审阅", "执行"];
 function message(index: number, targets: string[]): Message {
@@ -44,6 +45,29 @@ test("多人接收的 @ 来自投递记录，普通文字 @ 不伪造接收者",
   const messages = [...host.querySelectorAll(".collab-msg")];
   expect([...messages[0]!.querySelectorAll(".collab-mention-chip")].map(item => item.textContent)).toEqual(["@分析", "@审阅", "@执行"]);
   expect(messages[1]!.querySelectorAll(".collab-mention-chip")).toHaveLength(0);
+});
+
+test("失败提示的详情按钮携带所点投递，不只携带成员", async () => {
+  await mount([message(0, ["agent-1"])], [{ id: "failed-before-launch", message_id: "message-0", target: { agent_id: "agent-1" }, status: "failed", reply_message_id: null, code: "execution_unknown" }]);
+  const inspect = [...host.querySelectorAll<HTMLButtonElement>("button")].find(item => item.textContent === "查看执行详情")!;
+  await act(async () => inspect.click());
+  expect(host.querySelector('[data-testid="selected-delivery"]')?.textContent).toBe("failed-before-launch");
+});
+
+test("最终回复定位实际产生该回复的执行，后续回报不覆盖预览来源", async () => {
+  await mount([message(0, [])], [
+    { id: "original-task", message_id: "source", target: { agent_id: "agent-0" }, status: "completed", reply_message_id: "message-0", code: null },
+    { id: "later-report", message_id: "report", target: { agent_id: "agent-0" }, status: "running", reply_message_id: null, code: null },
+  ]);
+  const inspect = [...host.querySelectorAll<HTMLButtonElement>("button")].find(item => item.textContent === "执行详情")!;
+  await act(async () => inspect.click());
+  expect(host.querySelector('[data-testid="selected-delivery"]')?.textContent).toBe("original-task");
+});
+
+test("常驻服务冲突明确显示资源占用原因", async () => {
+  await mount([message(0, ["agent-1"])], [{ id: "service-blocked", message_id: "message-0", target: { agent_id: "agent-1" }, status: "failed", reply_message_id: null, code: "project_service_running", failure_stage: "resource_conflict" }]);
+  expect(host.textContent).toContain("项目资源占用阶段");
+  expect(host.textContent).toContain("项目常驻服务占用工作区，请先停止对应服务");
 });
 
 test("失败任务显示阶段且仅显式重试目标成员，未知回执沿用原请求", async () => {

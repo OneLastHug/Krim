@@ -134,6 +134,39 @@ async def test_different_files_parallel_same_file_waits_and_follows_release(tmp_
         assert {r["status"] for r in await rows(store)} == {"released"}
 
 
+async def test_blocked_poll_skips_full_authorization_but_rechecks_before_grant(tmp_path):
+    async with setup(tmp_path) as (store, coordinator, host, ids):
+        async with coordinator.acquire(request(ids[0], "holder")):
+            waiter = request(ids[1], "waiter")
+            await coordinator._reserve(waiter, "queued-poll", None)
+            before = len(host.calls)
+            host.epochs[ids[1]] = 2
+            for _ in range(3):
+                assert await asyncio.wait_for(coordinator._try_grant("queued-poll"), 1) is None
+            assert len(host.calls) == before
+            assert any(row["id"] == "queued-poll" and row["status"] == "waiting"
+                       for row in await rows(store))
+        with pytest.raises(ServiceError, match="permission_denied"):
+            await coordinator._try_grant("queued-poll")
+        assert len(host.calls) == before + 1
+        await coordinator._cancel_waiter("queued-poll")
+
+
+async def test_blocked_poll_still_checks_run_stop_without_full_authorization(tmp_path):
+    async with setup(tmp_path) as (store, coordinator, host, ids):
+        async with coordinator.acquire(request(ids[0], "holder")):
+            await coordinator._reserve(request(ids[1], "waiter"), "stopped-poll", None)
+            before = len(host.calls)
+            async with store.engine.begin() as connection:
+                await connection.execute(update(runs).where(
+                    runs.c.id == ids[1],
+                ).values(stop_requested=True))
+            with pytest.raises(ServiceError, match="run_closed"):
+                await coordinator._try_grant("stopped-poll")
+            assert len(host.calls) == before
+            await coordinator._cancel_waiter("stopped-poll")
+
+
 async def test_root_shell_excludes_child_reads_and_writes(tmp_path):
     async with setup(tmp_path) as (store, coordinator, _, ids):
         async with coordinator.acquire(request(ids[0], "shell", path="")):
@@ -259,6 +292,27 @@ async def test_job_transfer_retains_lock_and_requires_actual_stop(tmp_path):
         await coordinator.complete_job(job, stopped=True)
         async with coordinator.acquire(request(ids[1], "after-stop")):
             pass
+
+
+async def test_known_perpetual_holder_reports_block_instead_of_waiting_forever(tmp_path):
+    async with setup(tmp_path) as (store, coordinator, _, ids):
+        async with coordinator.acquire(request(ids[0], "service-launch")) as original:
+            job = await coordinator.transfer_to_job(original, job_id="persistent-service")
+
+        async def conflict(claim, holder, connection):
+            assert claim.owner_run_id == ids[1]
+            assert holder["job_id"] == "persistent-service"
+            return "project_service_running"
+
+        coordinator.conflict_error = conflict
+        async with asyncio.timeout(2):
+            with pytest.raises(ServiceError, match="project_service_running"):
+                async with coordinator.acquire(request(ids[1], "blocked-review")):
+                    pytest.fail("perpetual holder must report the resource blocker")
+        assert (await coordinator.inspect(job.id))["status"] == "job"
+        assert any(row["request_key"] == "blocked-review" and row["status"] == "cancelled"
+                   for row in await rows(store))
+        await coordinator.complete_job(job, stopped=True)
 
 
 async def test_expiry_does_not_release_and_reconciliation_fences_old_handle(tmp_path):

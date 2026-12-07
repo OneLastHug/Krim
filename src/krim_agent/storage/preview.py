@@ -192,20 +192,22 @@ class PreviewRecords:
 
     async def get(self, preview_id: str) -> PreviewRecord:
         self.db.require()
-        async with self.db.store.lock, self.db.store.engine.connect() as conn:
-            return await self.db.record(conn, preview_id)
+        return await self.db.store.work_read(lambda conn: self.db.record(conn, preview_id))
 
     async def get_by_host_key(self, key: str) -> PreviewRecord:
         self.db.require()
         if not re.fullmatch(r"[0-9a-f]{40}", key):
             raise ServiceError("not_found", 404)
-        async with self.db.store.lock, self.db.store.engine.connect() as conn:
+
+        async def read(conn: AsyncConnection) -> PreviewRecord:
             row = (await conn.execute(select(records).where(
                 records.c.host_key == key,
             ))).mappings().first()
             if row is None:
                 raise ServiceError("not_found", 404)
             return _record(row)
+
+        return await self.db.store.work_read(read)
 
     async def save(self, expected: PreviewRecord, updated: PreviewRecord) -> PreviewRecord:
         self.db.require(write=True)
@@ -309,7 +311,8 @@ class PreviewAuthority:
         self.db.require()
         if principal is None and action != "serve":
             raise ServiceError("permission_denied", 403)
-        async with self.db.store.lock, self.db.store.engine.connect() as conn, conn.begin():
+
+        async def read(conn: AsyncConnection) -> None:
             if action != "register":
                 current = await self.db.record(conn, record.handle.preview_id)
                 if current != record:
@@ -320,13 +323,16 @@ class PreviewAuthority:
                    else await self.db.live(conn, record))
             await self._check(conn, row, principal, write=action in {"register", "stop"})
 
+        await self.db.store.work_read(read)
+
     async def registration(
         self, process: ProcessHandle, port: int, principal: PrincipalContext,
     ) -> ProcessRecord:
         self.db.require()
         if type(port) is not int or not 1 <= port <= 65535 or principal is None:
             raise ServiceError("invalid_input", 422)
-        async with self.db.store.lock, self.db.store.engine.connect() as conn, conn.begin():
+
+        async def read(conn: AsyncConnection) -> ProcessRecord:
             row = await self.db.process(conn, process)
             env = await self.db.development.current_environment(conn, row.request.environment)
             if (row.handle.state != "running" or row.request.lifecycle != "project_service"
@@ -335,17 +341,22 @@ class PreviewAuthority:
             await self._check(conn, row, principal, write=True)
             return row
 
+        return await self.db.store.work_read(read)
+
     async def resolve(
         self, target: RouteBinding, principal: PrincipalContext | None,
     ) -> ProcessRecord:
         self.db.require()
-        async with self.db.store.lock, self.db.store.engine.connect() as conn, conn.begin():
+
+        async def read(conn: AsyncConnection) -> ProcessRecord:
             record = await self.db.record(conn, target.preview_id)
             if record.handle.state not in _ACTIVE or binding(record) != target:
                 raise ServiceError("tool_binding_changed")
             row = await self.db.live(conn, record)
             await self._check(conn, row, principal)
             return row
+
+        return await self.db.store.work_read(read)
 
 
 class PreviewCredentials:
@@ -385,7 +396,7 @@ class PreviewCredentials:
             return True
 
         async def confirm() -> bool | None:
-            async with self.db.store.lock, self.db.store.engine.connect() as conn:
+            async def read(conn: AsyncConnection) -> bool | None:
                 row = (await conn.execute(select(credentials).where(
                     credentials.c.digest == digest,
                 ))).mappings().first()
@@ -394,6 +405,8 @@ class PreviewCredentials:
                                 and row["principal"] == principal
                                 and row["expires_at"] == grant.expires_at
                                 and row["consumed_at"] is None) else None
+
+            return await self.db.store.work_read(read)
 
         await self.db.store._eval_write(write, confirm)
 
@@ -445,5 +458,6 @@ class PreviewCredentials:
 
     async def get_session(self, digest: str, preview_id: str, now: float) -> BrowserGrant:
         self.db.require()
-        async with self.db.store.lock, self.db.store.engine.connect() as conn, conn.begin():
-            return await self._get(conn, digest, preview_id, now, "session")
+        return await self.db.store.work_read(
+            lambda conn: self._get(conn, digest, preview_id, now, "session"),
+        )

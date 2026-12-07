@@ -32,6 +32,33 @@ from krim_agent.subagents.types import AcceptSpawn, ReserveAgent, StartTask, Tre
 from krim_agent.tools.pipeline import _calling
 
 
+async def test_project_service_conflict_is_explicit_even_without_tool_deadline(tmp_path):
+    async with setup(tmp_path) as state:
+        command = spec()
+        first = invocation(state.ids[0], command)
+        async with producing(state.runtime, state.ids[0]):
+            with _calling(first):
+                async with state.host.effect_scope(first, command, Parameters(), context()):
+                    await dev_process(state, state.ids[0], lifecycle="project_service")
+                    job = await state.host.bind_job(kind="development", operation_id="operation")
+        read = spec("read", risk="read", capability="read")
+        other = invocation(state.ids[1], read, "review")
+        async with producing(state.runtime, state.ids[1]):
+            with _calling(other):
+                async with asyncio.timeout(2):
+                    with pytest.raises(ServiceError, match="project_service_running"):
+                        async with state.host.effect_scope(
+                            other, read, Parameters(), context(None),
+                        ):
+                            pytest.fail("persistent service conflict cannot wait without an end")
+            control = spec("process_status", risk="read", capability="read")
+            query = invocation(state.ids[1], control, "status")
+            with _calling(query):
+                async with state.host.effect_scope(query, control, Parameters(), context(None)):
+                    pass
+        assert (await state.host.coordinator.inspect(job.id))["status"] == "job"
+
+
 async def test_new_producer_detaches_inherited_effect_but_still_waits_for_parent_lock(
     tmp_path, monkeypatch,
 ):

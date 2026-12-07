@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from functools import partial
 from typing import Any
 
 from sqlalchemy import insert, select, update
@@ -51,6 +52,7 @@ class ExecutionService(WorkspaceConsumerMixin, WorkModeLifecycleMixin, BindingMi
         self.messages = collaboration.messages
         self.deliveries = collaboration.deliveries
         self.deliveries.terminal_hook = self.queue_failure_notice
+        self.deliveries.control_hook = self._check_delivery_controller
         self.authorizer = collaboration.authorizer
         # C0 injects the real bootstrap receipt, stop proof and action-run host.
         self.workspace_host: Any | None = None
@@ -262,9 +264,11 @@ class ExecutionService(WorkspaceConsumerMixin, WorkModeLifecycleMixin, BindingMi
                 if launch is None:
                     try:
                         launch = await self.bind(claim)
+                        claim = await self._refresh_binding_claim(claim)
                     except ServiceError as error:
                         if error.code != "capacity":
                             raise
+                        claim = await self._refresh_binding_claim(claim)
                         await self._wait_for_recheck(wake, claim)
                         continue
                 turn = await self._owned_turn(claim, launch.turn_id)
@@ -278,16 +282,21 @@ class ExecutionService(WorkspaceConsumerMixin, WorkModeLifecycleMixin, BindingMi
                 if turn.status not in {"queued", "running"}:
                     advanced = await self._advance_work_mode(claim, turn)
                     if advanced is not None:
+                        claim = await self._refresh_binding_claim(claim)
                         launch = advanced
                         continue
                     if turn.status == "completed":
                         from .consumer_binding import bind_workspace_consumer
 
                         try:
-                            advanced = await bind_workspace_consumer(self, claim)
+                            advanced = await self._with_preparation_lease(
+                                claim, partial(bind_workspace_consumer, self, claim),
+                            )
+                            claim = await self._refresh_binding_claim(claim)
                         except ServiceError as error:
                             if error.code not in {"workspace_busy", "capacity"}:
                                 raise
+                            claim = await self._refresh_binding_claim(claim)
                             await self._wait_for_recheck(wake, claim)
                             continue
                         if advanced is not None and advanced.turn_id != turn.id:
@@ -389,6 +398,22 @@ class ExecutionService(WorkspaceConsumerMixin, WorkModeLifecycleMixin, BindingMi
             "cancelled" if turn.status == "cancelled" else "failed"
         )
         await self._check_owned(claim)
+        code = turn.code
+        if status == "completed":
+            from krim_agent.storage.collaboration_execution_models import execution_continuations
+
+            async def missing_choice(conn: AsyncConnection) -> bool:
+                phase = await phases.current(conn, claim.delivery.id)
+                if phase is None or phase["phase"] != 0 or phase["turn_id"] != turn.id:
+                    return False
+                row = (await conn.execute(select(execution_continuations).where(
+                    execution_continuations.c.delivery_id == claim.delivery.id,
+                ))).mappings().first()
+                return bool(row is not None and row["state"] == "planning"
+                            and row["planner"].get("format") == "peer-work-mode-planning/1")
+
+            if await self.store.work_read(missing_choice):
+                status, code = "failed", "work_mode_selection_required"
         reply_id = None
         if status == "completed" and turn.run_id is not None:
             snapshot = await self.store.snapshot(turn.run_id)
@@ -420,7 +445,7 @@ class ExecutionService(WorkspaceConsumerMixin, WorkModeLifecycleMixin, BindingMi
                 finally:
                     permit.active = False
                     _COMPLETION.reset(token)
-        await self.deliveries.finish(claim, status, code=turn.code, reply_message_id=reply_id)
+        await self.deliveries.finish(claim, status, code=code, reply_message_id=reply_id)
 
         async def save(conn: AsyncConnection) -> bool:
             await conn.execute(update(executions).where(

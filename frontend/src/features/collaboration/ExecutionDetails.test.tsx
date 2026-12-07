@@ -197,6 +197,32 @@ test("run_id 为 null 时先经 turn 解析，能力请求携带解析出的运�
   expect(body().textContent).not.toContain("dev_shell");
 });
 
+test("成员入口优先打开已启动的活跃任务，排队回报仍可精确查看", async () => {
+  const original = mockFetch();
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input instanceof Request ? input.url : input);
+    if (url.includes("/collaboration/conversations/room-1/deliveries?")) {
+      calls.push({ url, method: "GET" });
+      return { ok: true, status: 200, json: async () => [
+        { ...capturedDelivery("d-live", "alpha", "running", "sess-live", "turn-live"), created_at: 1 },
+        { id: "waiting-report", target: { agent_id: "alpha", version: 1 }, status: "running", launch: null, code: null, created_at: 2 },
+      ] };
+    }
+    return original(input, init);
+  }));
+  await render();
+  expect(urls("/execution-environment")[0]).toContain("/sessions/sess-live/execution-environment?run_id=run-live");
+  expect(body().textContent).not.toContain("投递尚未启动");
+  const select = body().querySelector<HTMLSelectElement>("#collab-execution-select")!;
+  expect(select.value).toBe("1");
+  await render({ refresh: 1 });
+  expect(select.value).toBe("1");
+  calls.length = 0;
+  await render({ deliveryId: "waiting-report" });
+  expect(body().textContent).toContain("投递尚未启动");
+  expect(urls("/execution-environment")).toHaveLength(0);
+});
+
 test("网页创建的角色能够读取工作区并启用当前运行的审批与停止", async () => {
   const agentId = "agent-00000000-0000-4000-8000-000000000001";
   const original = mockFetch();
@@ -274,6 +300,52 @@ test("owner-only 视图返回 404 时显示无权并清空记录", async () => {
   expect(body().textContent).toContain("当前身份无权读取此执行记录。");
   expect(body().textContent).not.toContain("脚本沙箱");
   expect(body().textContent).not.toContain("样本子代理");
+});
+
+test("最新未启动投递按创建时间展示，不借用 UUID 较大的旧运行", async () => {
+  const original = mockFetch();
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input instanceof Request ? input.url : input);
+    if (url.includes("/deliveries?")) return { ok: true, status: 200, json: async () => [
+      { ...capturedDelivery("z-old", "alpha", "failed", ALPHA.sessionId, ALPHA.turnId), created_at: 10, code: "permission_denied" },
+      { id: "a-new", target: { agent_id: "alpha", version: 1 }, status: "failed", code: "execution_unknown", launch: null, created_at: 20 },
+    ] };
+    return original(input, init);
+  }));
+  await render();
+  expect(body().textContent).toContain("投递尚未启动");
+  expect(body().textContent).toContain("execution_unknown");
+  expect(body().textContent).not.toContain("脚本沙箱");
+  expect(calls.some(call => call.url.includes("/turns/"))).toBe(false);
+  expect(calls.some(call => call.url.includes("/execution-environment"))).toBe(false);
+  expect(urls("/workspace-review")[0]).toContain("delivery_id=a-new");
+});
+
+test("明确打开未启动投递时保持该记录，历史投递仍可手动选择", async () => {
+  const original = mockFetch();
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input instanceof Request ? input.url : input);
+    if (url.includes("/deliveries?")) return { ok: true, status: 200, json: async () => [
+      { id: "failed", target: { agent_id: "alpha", version: 1 }, status: "failed", code: "workspace_initialization_failed", launch: null, created_at: 10 },
+      { ...capturedDelivery(ALPHA.deliveryId, "alpha", "completed", ALPHA.sessionId, ALPHA.turnId), created_at: 20 },
+    ] };
+    return original(input, init);
+  }));
+  await render({ deliveryId: "failed" });
+  expect(body().textContent).toContain("工作区初始化未能启动");
+  expect(calls.some(call => call.url.includes("/execution-environment"))).toBe(false);
+  const select = body().querySelector<HTMLSelectElement>("#collab-execution-select")!;
+  expect(select.value).toBe("1");
+  await act(async () => { select.value = "0"; select.dispatchEvent(new Event("change", { bubbles: true })); });
+  await settle();
+  expect(urls("/execution-environment")[0]).toContain(ALPHA.runId);
+});
+
+test("找不到所点投递时不回落到其他执行", async () => {
+  await render({ deliveryId: "missing" });
+  expect(body().textContent).toContain("服务端返回的记录格式无效");
+  expect(calls.some(call => call.url.includes("/turns/"))).toBe(false);
+  expect(calls.some(call => call.url.includes("/execution-environment"))).toBe(false);
 });
 
 test("turn 与所选投递不一致时不显示记录", async () => {

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from typing import Any, cast
 
 from sqlalchemy import func, insert, select, update
@@ -20,6 +22,7 @@ from krim_agent.collaboration.contracts import (
 from krim_agent.contracts import ServiceError, fingerprint
 from krim_agent.execution_environments.contracts import EnvironmentDecision
 from krim_agent.project_access.policy import resolve_project_access
+from krim_agent.runtime.contracts import settled
 from krim_agent.sessions.types import SessionCreate, TurnRequest
 from krim_agent.storage import sessions as session_sql
 from krim_agent.storage.collaboration_execution_models import (
@@ -45,14 +48,80 @@ from .workspace_contracts import PeerWorkspaceIntent, workspace_copy_id
 
 
 class BindingMixin(AuthorityMixin):
+    lease_seconds: float
+
+    async def _binding_claim(
+        self, conn: AsyncConnection, claim: DeliveryClaim,
+    ) -> DeliveryClaim:
+        row = await self.deliveries._row(conn, claim.delivery.id)
+        if (row["worker_id"] != claim.worker_id or row["epoch"] != claim.epoch
+                or row["expires_at"] is None):
+            raise ServiceError("revision_conflict")
+        current = claim.model_copy(update={"expires_at": row["expires_at"]})
+        await self.deliveries._owned(conn, current)
+        return current
+
+    async def _refresh_binding_claim(self, claim: DeliveryClaim) -> DeliveryClaim:
+        async def read(conn: AsyncConnection) -> DeliveryClaim:
+            return await self._binding_claim(conn, claim)
+        return cast(DeliveryClaim, await self.store.work_read(read))
+
     async def bind(
         self, claim: DeliveryClaim, *, continuation: bool = False,
+    ) -> TurnLaunch:
+        return await self._with_preparation_lease(
+            claim, lambda: self._bind(claim, continuation=continuation),
+        )
+
+    async def _with_preparation_lease[T](
+        self: Any, claim: DeliveryClaim, factory: Callable[[], Awaitable[T]],
+    ) -> T:
+        await self.store.work_read(lambda conn: self.deliveries._owned(conn, claim))
+        stop = asyncio.Event()
+
+        async def keepalive() -> None:
+            current = claim
+            while not stop.is_set():
+                try:
+                    await asyncio.wait_for(stop.wait(), self.lease_seconds / 3)
+                    return
+                except TimeoutError:
+                    current = await self.deliveries.renew(
+                        current, lease_seconds=self.lease_seconds,
+                    )
+                    await self._save_claim(current)
+
+        async def execute() -> T:
+            return await factory()
+
+        operation = asyncio.create_task(execute())
+        renewal = asyncio.create_task(keepalive())
+        try:
+            done, _pending = await asyncio.wait(
+                (operation, renewal), return_when=asyncio.FIRST_COMPLETED,
+            )
+            if renewal in done:
+                renewal.result()
+                raise ServiceError("closed")
+            return operation.result()
+        finally:
+            if not operation.done():
+                operation.cancel()
+            try:
+                await settled(asyncio.gather(operation, return_exceptions=True))
+            finally:
+                stop.set()
+                await settled(asyncio.gather(renewal, return_exceptions=True))
+
+    async def _bind(
+        self, initial_claim: DeliveryClaim, *, continuation: bool = False,
     ) -> TurnLaunch:
         """Create a Session first, then atomically admit exactly one Turn + launch.
 
         Session creation has a deterministic key and no executable input. A crash
         before the final transaction leaves at most an empty, recoverable Session.
         """
+        claim = initial_claim
         grant = claim.delivery.grant
         await self.authorizer.recheck(grant)
         await self.authorizer.target(grant, claim.delivery.target, operation="wake")
@@ -67,6 +136,7 @@ class BindingMixin(AuthorityMixin):
                           if gateways is not None else None)
 
         async def prepare(conn: AsyncConnection) -> dict[str, Any]:
+            claim = await self._binding_claim(conn, initial_claim)
             await self.deliveries._owned(conn, claim)
             old = await phases.current(conn, claim.delivery.id)
             continuation_row = None
@@ -186,6 +256,7 @@ class BindingMixin(AuthorityMixin):
             if continuation:
                 workspace_policy["continuation"] = claim.delivery.id
             key = fingerprint({
+                "collaboration_protocol": "peer-execution/2",
                 "project_policy": "explicit-grant-project/1", **workspace_policy,
                 "grant": grant.context_key(), "agent": body, "project_revision": project_revision,
                 "environment": environment.environment_revision,
@@ -241,6 +312,7 @@ class BindingMixin(AuthorityMixin):
                     if recovery is not None:
                         consumer_row, source = recovery
                         variant = fingerprint({
+                            "collaboration_protocol": "peer-execution/2",
                             # Mirror the key composition above; the continuation
                             # entry is the only difference (the writer segment of
                             # a propose→continuation flow froze under it).
@@ -365,6 +437,7 @@ class BindingMixin(AuthorityMixin):
                 )
                 async def check_baseline() -> None:
                     async def read(conn: AsyncConnection) -> None:
+                        claim = await self._binding_claim(conn, initial_claim)
                         await self.deliveries._owned(conn, claim)
                         await self.recheck_capability_source(conn, claim)
                         await self.collaboration.environments.validate_decision(
@@ -458,6 +531,7 @@ class BindingMixin(AuthorityMixin):
             raise ServiceError("input_limit", 422)
 
         async def admit(conn: AsyncConnection) -> TurnLaunch:
+            claim = await self._binding_claim(conn, initial_claim)
             await self.deliveries._owned(conn, claim)
             await self._check_grant_chain(conn, grant)
             old = await phases.current(conn, claim.delivery.id)

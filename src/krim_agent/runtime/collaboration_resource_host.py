@@ -154,6 +154,7 @@ class CollaborationResourceHost:
         self.coordinator = DurableResourceCoordinator(
             store, authorize=self._authorize, canonicalize=self._canonicalize,
             legacy_busy=self._legacy_busy, fine_grained_project_locks=False,
+            conflict_error=self._conflict_error,
             lease_seconds=lease_seconds, poll_seconds=poll_seconds, clock=clock,
         )
 
@@ -342,6 +343,27 @@ class CollaborationResourceHost:
 
     async def _legacy_busy(self, resource: ResourceKey, connection: AsyncConnection) -> bool:
         return await SandboxLeaseBusy()(resource, connection)
+
+    async def _conflict_error(
+        self, claim: ResourceClaim, holder: Any, connection: AsyncConnection,
+    ) -> str | None:
+        job = holder["job_id"]
+        if not isinstance(job, str) or not job.startswith("development:"):
+            return None
+        row = (await connection.execute(select(
+            processes.c.lifecycle, processes.c.state, processes.c.project_id, processes.c.run_id,
+        ).where(processes.c.operation_id == job.removeprefix("development:")))).mappings().first()
+        if row is None:
+            return None
+        if (row["run_id"] != holder["owner_run_id"] or not any(
+            lock.resource.namespace == "project" and lock.resource.resource_id == row["project_id"]
+            for lock in claim.locks
+        )):
+            raise ServiceError("sandbox_cleanup_required")
+        if (row["lifecycle"] == "project_service"
+                and row["state"] in {"accepted", "running", "unknown"}):
+            return "project_service_running"
+        return None
 
     @staticmethod
     def _mode(spec: ToolSpec) -> Literal["shared", "exclusive"] | None:

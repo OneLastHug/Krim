@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import logging
 import re
 import uuid
 import zlib
@@ -39,6 +40,7 @@ from krim_agent.subagents.workspace import (
 )
 from krim_agent.subagents.workspace_snapshot import GIT_SNAPSHOT_SCRIPT
 
+logger = logging.getLogger(__name__)
 _MAX_FILES = 8192
 _MAX_REPLY = 2 * 1024 * 1024
 _UNIT_SECONDS = 40
@@ -241,7 +243,7 @@ class _ReadUnit:
             declared, = host["Mounts"]
             if (declared["Type"] != "bind" or declared["Source"] != str(self.spec.mount.path)
                     or declared["Target"] != "/workspace"
-                    or declared.get("ReadOnly") is not (not self.initialize)
+                    or declared.get("ReadOnly", False) is not (not self.initialize)
                     or declared.get("BindOptions", {}).get("Propagation") != "rprivate"
                     or declared.get("BindOptions", {}).get("NonRecursive") is not True
                     or set(value["NetworkSettings"]["Networks"]) != {"none"}):
@@ -276,10 +278,23 @@ async def _inspect(runner: docker.Runner, unit: _ReadUnit) -> dict[str, Any] | N
         raise ServiceError("environment_binding_changed") from None
 
 
-async def _cleanup(runner: docker.Runner, unit: _ReadUnit) -> None:
+def _never_started(value: dict[str, Any]) -> bool:
+    state = value.get("State", {})
+    return (
+        state.get("Status") == "created" and state.get("Running") is False
+        and type(state.get("Pid")) is int and state["Pid"] == 0
+        and state.get("StartedAt") == "0001-01-01T00:00:00Z"
+    )
+
+
+async def _cleanup(
+    runner: docker.Runner, unit: _ReadUnit, *, unstarted_only: bool = False,
+) -> None:
     value = await _inspect(runner, unit)
     if value is None:
         return  # no unit to remove, not a claim that a write did/did not occur
+    if unstarted_only and not _never_started(value):
+        raise ServiceError("workspace_busy")
     cid = str(value["Id"])
     if unit.verify(value, cid=cid) == "running":
         reply = await runner.run(("stop", "--time=1", cid))
@@ -341,10 +356,16 @@ class DevelopmentGitSnapshotAdapter:
             )
             prior = await _inspect(runner, unit)
             if prior is not None:
-                if unit.verify(prior) not in {"exited", "dead"}:
+                state = unit.verify(prior)
+                if state not in {"exited", "dead"} and not _never_started(prior):
                     raise ServiceError("workspace_busy")
-                await _joined(asyncio.create_task(_cleanup(runner, unit)))
+                await check()
+                await self.application.sandbox.project(actor, project_id, write=True)
+                await _joined(asyncio.create_task(_cleanup(
+                    runner, unit, unstarted_only=state == "created",
+                )))
             result = False
+            started = False
             primary: BaseException | None = None
             try:
                 await docker.check_image(runner, initial)
@@ -357,6 +378,7 @@ class DevelopmentGitSnapshotAdapter:
                     raise ServiceError("execution_unknown")
                 await check()
                 await self.application.sandbox.project(actor, project_id, write=True)
+                started = True
                 reply = await _joined(asyncio.create_task(runner.run(("start", "--attach", cid))))
                 after = await _inspect(runner, unit)
                 if (after is None or unit.verify(after, cid=cid) != "exited"
@@ -370,9 +392,27 @@ class DevelopmentGitSnapshotAdapter:
                 primary = error
             try:
                 await _joined(asyncio.create_task(_cleanup(runner, unit)))
-            except BaseException:
-                raise ServiceError("execution_unknown") from None
+            except BaseException as cleanup_error:
+                logger.error(
+                    "Git initialization cleanup failed: "
+                    "project=%s started=%s primary=%s cleanup=%s",
+                    project_id, started, getattr(primary, "code", type(primary).__name__),
+                    getattr(cleanup_error, "code", type(cleanup_error).__name__),
+                )
+                if isinstance(primary, asyncio.CancelledError):
+                    raise primary from None
+                if not started and isinstance(primary, ServiceError) \
+                        and primary.code != "execution_unknown":
+                    raise primary from None
+                raise ServiceError(
+                    "execution_unknown" if started else "workspace_initialization_failed",
+                ) from None
             if primary is not None:
+                if not started and isinstance(primary, ServiceError) \
+                        and primary.code == "execution_unknown":
+                    logger.error("Git initialization did not start: project=%s code=%s",
+                                 project_id, primary.code)
+                    raise ServiceError("workspace_initialization_failed") from None
                 raise primary
             await self._bound(actor, project_id, environment, check)
             await self.application.sandbox.project(actor, project_id, write=True)

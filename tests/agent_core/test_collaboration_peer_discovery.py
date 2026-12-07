@@ -13,12 +13,78 @@ from krim_agent.contracts import ServiceError
 from krim_agent.providers.types import ModelText, ModelToolCall
 from krim_agent.security import LOCAL
 from tests.agent_core.test_collaboration_execution import (
+    deliveries,
     install,
     seed,
     send,
     wait_terminal,
 )
 from tests.support.fake_provider import FakeProvider
+
+
+async def test_human_controls_peer_delivery_descended_from_own_request(tmp_path, monkeypatch):
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    class Peers:
+        async def stream(self, messages, tools):
+            if any(message.role == "system" and "Role beta" in message.content
+                   for message in messages):
+                entered.set()
+                await release.wait()
+                yield ModelText(text="beta completed")
+                return
+            called = {call.get("name") for message in messages for call in message.tool_calls or ()}
+            if "collab_send" not in called:
+                yield ModelToolCall(id="delegate", name="collab_send", arguments={
+                    "request_key": "delegate-beta", "conversation_id": "room",
+                    "text": "Complete the delegated work", "audience": {
+                        "kind": "agents", "agent_ids": ["beta"],
+                    },
+                })
+            else:
+                yield ModelText(text="alpha delegated")
+
+        async def close(self):
+            pass
+
+    app = await open_application(
+        tmp_path / "control-peer.sqlite", provider=Peers(),
+        collaboration_configuration=CollaborationConfiguration(enabled=True),
+    )
+    try:
+        service = await install(app)
+        grant = await seed(app, tools=("collab_send",))
+        await send(app, grant, targets=("alpha",))
+        await service.start()
+        async with asyncio.timeout(20):
+            await entered.wait()
+        child = next(row for row in await deliveries(app) if row["target_agent_id"] == "beta")
+        from krim_agent.collaboration.contracts import DeliveryIntent
+
+        source = DeliveryIntent.model_validate(child["intent"]).grant
+        assert source.requester == ParticipantRef(kind="agent", id="alpha")
+        reader = await app.collaboration.resolve_human_grant(LOCAL, "local", "room", "control")
+        with pytest.raises(ServiceError):
+            await app.store.work_read(lambda conn: service._check_delivery_controller(
+                conn, reader, source.model_copy(update={"grant_id": "forged-parent"}),
+            ))
+        async def changed_environment(*args, **kwargs):
+            raise ServiceError("environment_binding_changed")
+
+        with monkeypatch.context() as context:
+            context.setattr(app.environments, "check_session", changed_environment)
+            await app.collaboration.deliveries.cancel(reader, child["id"])
+        assert next(row for row in await deliveries(app) if row["id"] == child["id"])[
+            "status"
+        ] == "cancelled"
+        await service.reconcile_cancellations()
+        turn = await app.sessions.turn(LOCAL, "local", child["launch"]["session_id"],
+                                       child["launch"]["turn_id"])
+        assert turn.status in {"cancelled", "failed"}
+    finally:
+        release.set()
+        await app.close()
 
 
 async def test_roster_lists_silent_group_peers_without_private_configuration(tmp_path):

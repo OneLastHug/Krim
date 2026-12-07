@@ -7,6 +7,7 @@ import fcntl
 import json
 import logging
 import os
+import re
 import secrets
 import stat
 import time
@@ -129,15 +130,21 @@ MEMORY_SCOPE_COLUMNS = {
 T = TypeVar("T")
 
 
-def _log_write_failure(error: BaseException) -> None:
+def _log_write_failure(error: BaseException, *, stage: str | None = None) -> None:
     """Report bounded code locations, never exception text, SQL, or parameter values."""
     frames: list[tuple[str, str, int]] = []
     kinds: list[str] = []
+    sqlite_codes: list[tuple[int, str]] = []
     seen: set[int] = set()
     current: BaseException | None = error
     while current is not None and id(current) not in seen and len(kinds) < 4:
         seen.add(id(current))
         kinds.append(type(current).__name__)
+        code = getattr(current, "sqlite_errorcode", None)
+        name = getattr(current, "sqlite_errorname", None)
+        if (type(code) is int and isinstance(name, str)
+                and re.fullmatch(r"SQLITE_[A-Z_]{1,48}", name)):
+            sqlite_codes.append((code, name))
         frames.extend([
             (Path(frame.f_code.co_filename).name, frame.f_code.co_name, line)
             for frame, line in traceback.walk_tb(current.__traceback__)
@@ -145,7 +152,8 @@ def _log_write_failure(error: BaseException) -> None:
         ][-12:])
         current = current.__cause__ or current.__context__
     logging.getLogger(__name__).error(
-        "Storage write failed: exception_types=%s frames=%s", kinds, frames,
+        "Storage write failed: stage=%s sqlite_codes=%s exception_types=%s frames=%s",
+        stage, sqlite_codes, kinds, frames,
     )
 
 
@@ -477,15 +485,19 @@ class SQLiteStore:
     async def _write(self, operation: Callable[[AsyncConnection], Awaitable[T]]) -> T:
         if self.readonly or self.closed:
             raise ServiceError("readonly" if self.readonly else "closed")
+        stage = "begin"
         try:
             async with self.lock, self.engine.begin() as conn:
-                return await operation(conn)
+                stage = "operation"
+                result = await operation(conn)
+                stage = "commit"
+                return result
         except ServiceError:
             raise
         except asyncio.CancelledError:
             raise
         except Exception as error:
-            _log_write_failure(error)
+            _log_write_failure(error, stage=stage)
             self.healthy = False
             raise ServiceError("storage_unavailable", 503) from None
 

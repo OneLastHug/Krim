@@ -26,9 +26,11 @@ from .workspace_consumer import ConsumerRecord
 async def bind_workspace_consumer(execution: Any, claim: DeliveryClaim) -> TurnLaunch | None:
     """Reserve, create an inert Session, then atomically submit the fixed phase2 Turn."""
     grant = claim.delivery.grant
+    initial_claim = claim
     actor = execution.collaboration.resolve_principal(grant.principal.principal_id)
 
     async def prepare(conn: AsyncConnection) -> dict[str, Any] | None:
+        claim = await execution._binding_claim(conn, initial_claim)
         await execution.deliveries._owned(conn, claim)
         phase = await phases.current(conn, claim.delivery.id)
         if phase is None:
@@ -125,6 +127,7 @@ async def bind_workspace_consumer(execution: Any, claim: DeliveryClaim) -> TurnL
     )
 
     async def admit(conn: AsyncConnection) -> TurnLaunch:
+        claim = await execution._binding_claim(conn, initial_claim)
         await execution.deliveries._owned(conn, claim)
         phase = await phases.current(conn, claim.delivery.id)
         if phase is not None and phase["phase"] == 2:
@@ -210,6 +213,7 @@ async def bind_workspace_consumer(execution: Any, claim: DeliveryClaim) -> TurnL
 
     async def confirm() -> TurnLaunch | None:
         async def read(conn: AsyncConnection) -> TurnLaunch | None:
+            claim = await execution._binding_claim(conn, initial_claim)
             await execution.deliveries._owned(conn, claim)
             phase = await phases.current(conn, claim.delivery.id)
             if phase is None or phase["phase"] != 2:

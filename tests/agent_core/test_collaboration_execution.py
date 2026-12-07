@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import func, insert, select
 
 from krim_agent.collaboration.agents import AgentConfiguration
 from krim_agent.collaboration.configuration import CollaborationConfiguration
@@ -18,6 +18,7 @@ from krim_agent.collaboration.contracts import (
     MessageRequest,
     ParticipantRef,
     TextBlock,
+    TurnLaunch,
 )
 from krim_agent.collaboration.conversations import ConversationCreate
 from krim_agent.collaboration.execution import ExecutionService
@@ -25,7 +26,7 @@ from krim_agent.composition import open_application
 from krim_agent.contracts import ServiceError
 from krim_agent.security import LOCAL
 from krim_agent.storage import sessions as session_sql
-from krim_agent.storage.collaboration_execution_models import execution_segments
+from krim_agent.storage.collaboration_execution_models import execution_segments, execution_threads
 from krim_agent.storage.collaboration_models import collab_deliveries, collab_messages
 from krim_agent.storage.models import turns
 from tests.support.fake_provider import FakeProvider
@@ -256,6 +257,92 @@ async def test_bind_replay_and_expired_claim_reuse_original_turn(tmp_path: Path)
     finally:
         await app.close()
         assert service.closed
+
+
+async def test_slow_preparation_renews_delivery_and_thread_without_loosening_claims(
+    tmp_path: Path, monkeypatch,
+):
+    app = await open_application(
+        tmp_path / "preparation-lease.sqlite", provider=FakeProvider(),
+        collaboration_configuration=CollaborationConfiguration(
+            enabled=True, delivery_lease_seconds=1,
+        ),
+    )
+    service = await install(app)
+    try:
+        grant = await seed(app, names=("alpha",))
+        await send(app, grant, targets=("alpha",))
+        claim = await service.deliveries.claim("worker", now=time.time(), lease_seconds=1)
+
+        async def reserve(conn):
+            await conn.execute(insert(execution_threads).values(
+                id="lease-thread", conversation_id="room", agent_id="alpha", topic_key="",
+                generation=1, preparing_delivery_id=claim.delivery.id,
+                preparing_epoch=claim.epoch, preparing_until=claim.expires_at,
+            ))
+
+        await app.store.work_write(reserve, lambda: asyncio.sleep(0, result=None))
+
+        async def slow(_claim, *, continuation=False):
+            await asyncio.sleep(2.4)
+            current = await app.store.work_read(lambda conn: service._binding_claim(conn, _claim))
+            until = await app.store.work_read(lambda conn: conn.scalar(select(
+                execution_threads.c.preparing_until,
+            ).where(execution_threads.c.id == "lease-thread")))
+            assert current.epoch == claim.epoch and current.expires_at > time.time()
+            assert until == current.expires_at
+            assert await service.deliveries.claim(
+                "other", now=time.time(), lease_seconds=1,
+            ) is None
+            return TurnLaunch(delivery_id=claim.delivery.id, agent_thread_id="lease-thread",
+                              context_segment_id="segment", session_id="session", turn_id="turn")
+
+        monkeypatch.setattr(service, "_bind", slow)
+        launch = await asyncio.wait_for(service.bind(claim), 6)
+        assert launch.delivery_id == claim.delivery.id
+        with pytest.raises(ServiceError, match="revision_conflict"):
+            await service.deliveries.finish(claim, "completed")
+        current = await app.store.work_read(lambda conn: service._binding_claim(conn, claim))
+        await service.deliveries.finish(current, "completed")
+    finally:
+        await app.close()
+
+
+async def test_preparation_lease_loss_cancels_and_joins_inflight_preparation(
+    tmp_path: Path, monkeypatch,
+):
+    app = await open_application(
+        tmp_path / "lost-preparation-lease.sqlite", provider=FakeProvider(),
+        collaboration_configuration=CollaborationConfiguration(
+            enabled=True, delivery_lease_seconds=1,
+        ),
+    )
+    service = await install(app)
+    started, cleaned = asyncio.Event(), asyncio.Event()
+    try:
+        grant = await seed(app, names=("alpha",))
+        await send(app, grant, targets=("alpha",))
+        claim = await service.deliveries.claim("worker", now=time.time(), lease_seconds=1)
+
+        async def blocked(_claim, *, continuation=False):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await asyncio.sleep(0.05)
+                cleaned.set()
+
+        monkeypatch.setattr(service, "_bind", blocked)
+        operation = asyncio.create_task(service.bind(claim))
+        await started.wait()
+        await service.deliveries.release(claim)
+        with pytest.raises(ServiceError, match="revision_conflict"):
+            await asyncio.wait_for(operation, 4)
+        assert cleaned.is_set()
+        row = (await deliveries(app))[0]
+        assert row["status"] == "queued" and row["worker_id"] is None
+    finally:
+        await app.close()
 
 
 async def test_forged_agent_origin_rejected_without_live_producer(tmp_path: Path):

@@ -320,6 +320,15 @@ class WorkModeService:
                                 or context.selection.request.selection_source == "agent"
                                 else context.selection.request.mode),
             "available_modes": sorted(await self.available_modes(scope)),
+            **({"planning_guidance": {
+                "required_next_tool": "collab_propose_work_mode",
+                "source_message_id": context.message.id,
+                "expected_selection_revision": context.selection.revision
+                if context.selection is not None else 0,
+                "task_not_started": True,
+                "temporary_restrictions": "Write, shell and peer messaging are withheld "
+                "until a legal workspace proposal; this is not a project permission denial.",
+            }} if context.planning else {}),
         }
 
     async def available_modes(self, scope: SessionToolScope) -> frozenset[str]:

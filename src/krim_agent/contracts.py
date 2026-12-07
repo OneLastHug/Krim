@@ -62,6 +62,8 @@ ERROR_CODES = frozenset(
         "compaction_budget",
         "workspace_contract_required",
         "workspace_unavailable",
+        "workspace_initialization_failed",
+        "work_mode_selection_required",
         "workspace_busy",
         "workspace_conflict",
         # Execution-environment resolution: never a silent switch to another
@@ -154,6 +156,7 @@ ERROR_CODES = frozenset(
         "capacity",
         "closed",
         "self_wait",
+        "project_service_running",
         "invalid_cursor",
         "database_invalid",
         "database_busy",

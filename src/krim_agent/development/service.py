@@ -1767,7 +1767,11 @@ class DevelopmentService:
                 "Run project Shell commands (wait_seconds <= 20; cwd is project-relative, "
                 "'.' for root). Inspect exit_code and use "
                 "read_output to read logs. Use write/edit for file changes; project_service "
-                "retains explicitly requested services.",
+                "retains explicitly requested services and their project resource lease. "
+                "Finish file changes and workspace checks before starting a persistent service. "
+                "While it runs, use process_status/read_output/preview_status; stop that service "
+                "before conflicting file or shell operations. Each command has its own container: "
+                "localhost in a new shell is not another service's localhost.",
             ),
             ("process_status", ProcessInput, "read", "Read process status without restarting it."),
             ("read_output", OutputInput, "read", "Read process output using a byte cursor."),
@@ -1799,7 +1803,8 @@ class DevelopmentService:
         if self.previews is not None:
             specs.extend([
                 ("preview_register", PreviewRegisterInput, "write",
-                 "Register a running project_service port for an authorized preview."),
+                 "Register a running project_service port for an authorized preview. "
+                 "Use the product preview UI; access_path is a POST API, not a public GET link."),
                 ("preview_status", PreviewStatusInput, "read",
                  "Inspect or wait for an authorized preview; returns no browser ticket."),
                 ("preview_stop", PreviewInput, "write",

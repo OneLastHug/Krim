@@ -155,7 +155,9 @@ def bundle(execution: Any, resolve: SessionScopeResolver) -> ToolBundle:
          "Requires the current revision and host verification of quiet processes/resources. "
          "Never deletes files or repeats the rejected preparation."),
         ("collab_propose_work_mode", WorkModeProposal,
-         "Propose shared or isolated during this peer's read-only planning turn. "
+         "Required when status.planning=true: choose shared or isolated to leave the "
+         "temporary read-only planning phase and start the original task. Missing execution "
+         "tools in that phase are not a permission denial. "
          "Use the addressed source_message_id and current selection revision. The host "
          "applies current-user preferences and permissions; working_tree requires this "
          "message's explicit instruction. A transition starts a new frozen segment."),
@@ -163,7 +165,10 @@ def bundle(execution: Any, resolve: SessionScopeResolver) -> ToolBundle:
          "Read this peer's selected mode, baseline source, preparation and artifact status."),
         ("collab_workspace_collect", WorkspaceCollect,
          "Collect a quiet, authorized copy into a read-only patch artifact. Active writers "
-         "or unknown operations block collection. Collection never integrates the patch."),
+         "or unknown operations block collection. During the writer phase, finish writing "
+         "and report completion so the host can start its read-only consumer phase; do not "
+         "treat your own active-writer guard as permanent missing authorization. "
+         "Collection never integrates the patch."),
         ("collab_workspace_integrate", WorkspaceOperation,
          "Request explicit host integration of a collected artifact. The fixed control Run "
          "handles approval and per-file CAS. Preserve conflicts and unknown outcomes; "

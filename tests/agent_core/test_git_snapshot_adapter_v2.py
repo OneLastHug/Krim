@@ -25,10 +25,12 @@ from test_workspace_cas_v2 import FilePort
 from krim_agent.collaboration.workspaces.git_snapshot_adapter import (
     _FIXED_COMMAND,
     DevelopmentGitSnapshotAdapter,
+    _cleanup,
     _ReadUnit,
 )
-from krim_agent.contracts import ServiceError
+from krim_agent.contracts import ServiceError, fingerprint
 from krim_agent.dev_environment.docker import Reply
+from krim_agent.dev_environment.locking import ProjectLocks
 from krim_agent.dev_environment.model import RuntimeSpec
 from krim_agent.development.contracts import EnvironmentHandle
 from krim_agent.development.ports import EnvironmentRecord
@@ -54,6 +56,7 @@ class LocalReadRunner:
         self.value = None
         self.on_started = None
         self.forge_mount = False
+        self.declared_readonly = "omitted"
         self.fail_creation_reply = False
         self.block_started = None
         self.started = asyncio.Event()
@@ -85,13 +88,14 @@ class LocalReadRunner:
                     "RestartPolicy": {"Name": "no"}, "LogConfig": {"Type": "none"},
                     "Tmpfs": {"/tmp": "rw,nosuid,nodev,size=33554432,mode=1777"},
                     "Mounts": [{"Type": "bind", "Source": str(self.root),
-                                "Target": "/workspace", "ReadOnly": readonly,
+                                "Target": "/workspace", **({"ReadOnly": True} if readonly else {}),
                                 "BindOptions": {"Propagation": "rprivate", "NonRecursive": True}}],
                 },
                 "Mounts": [{"Type": "bind", "Source": str(self.root),
                             "Destination": "/workspace", "RW": not readonly,
                             "Propagation": "rprivate"}],
-                "State": {"Status": "created", "ExitCode": 0},
+                "State": {"Status": "created", "ExitCode": 0, "Running": False,
+                          "Pid": 0, "StartedAt": "0001-01-01T00:00:00Z"},
                 "NetworkSettings": {"Networks": {"none": {}}},
             }
             if self.fail_creation_reply:
@@ -103,6 +107,8 @@ class LocalReadRunner:
             value = copy.deepcopy(self.value)
             if self.forge_mount:
                 value["Mounts"][0]["RW"] = True
+            if self.declared_readonly != "omitted":
+                value["HostConfig"]["Mounts"][0]["ReadOnly"] = self.declared_readonly
             return Reply(0, json.dumps([value]))
         if args[0] == "start":
             assert args == ("start", "--attach", CID)
@@ -270,6 +276,82 @@ async def test_empty_project_initializes_local_git_and_one_real_baseline(tmp_pat
             world.actor, PROJECT, world.decision, world.check, source="git_head",
         )
         assert raw["head"] == head and raw["manifest"] == []
+
+
+def initialization_unit(world):
+    return _ReadUnit(
+        RuntimeSpec(world.record), "krim-git-init-" + fingerprint({
+            "project": PROJECT, "environment": world.decision.environment_revision,
+        })[:32], "git_head", None, initialize=True,
+    )
+
+
+async def test_initialization_recovers_verified_never_started_unit_under_project_lock(tmp_path):
+    async with adapter_world(tmp_path) as world:
+        await world.runner.run(initialization_unit(world).create_args())
+        assert await world.adapter.initialize_git(
+            world.actor, PROJECT, world.decision, world.check,
+        ) is True
+        assert world.runner.value is None
+        assert sum(call[0] == "start" for call in world.runner.calls) == 1
+        assert sum(call[0] == "rm" for call in world.runner.calls) == 2
+        assert await git_output(world.root, "rev-list", "--count", "HEAD") == "1"
+
+
+@pytest.mark.parametrize("change", [
+    {"Status": "running"}, {"Running": True}, {"Pid": 123},
+    {"StartedAt": "2026-12-07T02:36:38Z"}, {"Pid": False},
+])
+async def test_initialization_never_reclaims_started_or_uncertain_unit(tmp_path, change):
+    async with adapter_world(tmp_path) as world:
+        unit = initialization_unit(world)
+        await world.runner.run(unit.create_args())
+        world.runner.value["State"].update(change)
+        with pytest.raises(ServiceError, match="workspace_busy"):
+            await world.adapter.initialize_git(
+                world.actor, PROJECT, world.decision, world.check,
+            )
+        with pytest.raises(ServiceError, match="workspace_busy"):
+            await _cleanup(world.runner, unit, unstarted_only=True)
+        assert not any(call[0] in {"start", "stop", "rm"} for call in world.runner.calls)
+
+
+@pytest.mark.parametrize("value", [True, None, 0, "false"])
+async def test_initialization_rejects_nonmatching_or_nonboolean_mount_flag(tmp_path, value):
+    async with adapter_world(tmp_path) as world:
+        world.runner.declared_readonly = value
+        with pytest.raises(ServiceError, match="environment_binding_changed"):
+            await world.adapter.initialize_git(
+                world.actor, PROJECT, world.decision, world.check,
+            )
+        assert not any(call[0] in {"start", "rm"} for call in world.runner.calls)
+
+
+async def test_three_members_initialize_one_git_baseline_with_real_project_lock(tmp_path):
+    async with adapter_world(tmp_path) as world:
+        locks = tmp_path / "private-locks"
+        locks.mkdir(mode=0o700)
+        world.adapter.application.development.environments.locks = ProjectLocks(locks)
+        initialized = await asyncio.gather(*(
+            world.adapter.initialize_git(world.actor, PROJECT, world.decision, world.check)
+            for _member in range(3)
+        ))
+        assert initialized.count(True) == 1
+        assert initialized.count(False) == 2
+        assert await git_output(world.root, "rev-list", "--count", "HEAD") == "1"
+        assert world.runner.value is None
+
+
+async def test_initialization_lost_create_reply_reports_not_started_and_cleans(tmp_path):
+    async with adapter_world(tmp_path) as world:
+        world.runner.fail_creation_reply = True
+        with pytest.raises(ServiceError, match="workspace_initialization_failed"):
+            await world.adapter.initialize_git(
+                world.actor, PROJECT, world.decision, world.check,
+            )
+        assert world.runner.value is None
+        assert not any(call[0] == "start" for call in world.runner.calls)
+        assert not (world.root / ".git").exists()
 
 
 @pytest.mark.asyncio

@@ -35,6 +35,7 @@ from .workspace_lifecycle import _action, _artifact
 async def _delivery(
     execution: Any, conn: Any, grant: GrantContext, conversation_id: str,
     agent_id: str, delivery_id: str,
+    *, check_environment: bool = True,
 ) -> Any:
     await execution._workspace_lifecycle().check(
         conn, grant, conversation_id, agent_id, "read",
@@ -64,12 +65,16 @@ async def _delivery(
         if (claim.delivery.conversation_id != conversation_id
                 or claim.delivery.target.agent_id != agent_id):
             raise ServiceError("permission_denied", 403)
-        await execution._check_workspace_reader(conn, grant, source)
+        await execution._check_workspace_reader(
+            conn, grant, source, check_environment=check_environment,
+        )
         segment = (await conn.execute(select(execution_segments).where(
             execution_segments.c.id == phase["segment_id"],
         ))).mappings().one()
-        await execution._project_identity(conn, segment["session_id"], source)
-    await execution._check_grant_chain(conn, grant)
+        await execution._project_identity(
+            conn, segment["session_id"], source, check_environment=check_environment,
+        )
+    await execution._check_grant_chain(conn, grant, check_environment=check_environment)
     return row
 
 
@@ -101,6 +106,47 @@ async def _artifact_context(
         raise ServiceError("permission_denied", 403)
     await execution._check_grant_chain(conn, grant)
     return preparation, artifact
+
+
+def _preview_index(row: Any) -> dict[str, Any]:
+    state = row["state"]
+    if state in {"pending", "ready"} and row["process_state"] != "running":
+        state = ("stopped" if row["process_state"] in {"exited", "cancelled", "failed"}
+                 else "unknown")
+    return {"preview_id": row["preview_id"], "port": row["port"], "state": state}
+
+
+async def execution_previews(
+    execution: Any, grant: GrantContext, conversation_id: str, agent_id: str,
+    delivery_id: str, run_id: str,
+) -> dict[str, Any]:
+    from krim_agent.storage.development_models import development_processes
+    from krim_agent.storage.preview_models import preview_records
+
+    async def read(conn: Any) -> dict[str, Any]:
+        await _delivery(execution, conn, grant, conversation_id, agent_id, delivery_id,
+                        check_environment=False)
+        history = await phases.history(conn, delivery_id)
+        if not any(phase["run_id"] == run_id for phase in history):
+            raise ServiceError("not_found", 404)
+        entries: list[dict[str, Any]] = []
+        if grant.project_id is not None:
+            rows = (await conn.execute(select(
+                preview_records.c.preview_id, preview_records.c.port, preview_records.c.state,
+                development_processes.c.state.label("process_state"),
+            ).join(development_processes,
+                   development_processes.c.process_id == preview_records.c.process_id).where(
+                preview_records.c.owner_id == grant.owner_id,
+                preview_records.c.project_id == grant.project_id,
+                development_processes.c.owner_id == grant.owner_id,
+                development_processes.c.project_id == grant.project_id,
+                development_processes.c.run_id == run_id,
+            ).order_by(preview_records.c.created_at.desc()).limit(100))).mappings().all()
+            entries = [_preview_index(row) for row in rows]
+        await execution._check_grant_chain(conn, grant, check_environment=False)
+        return {"run_id": run_id, "previews": entries}
+
+    return cast(dict[str, Any], await execution.store.work_read(read))
 
 
 async def artifact_detail(

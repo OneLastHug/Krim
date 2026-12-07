@@ -49,6 +49,7 @@ class DeliveryService:
         self.authorizer = authorizer
         self.repository = CollaborationRepository(store)
         self.terminal_hook: Any = None
+        self.control_hook: Any = None
 
     async def _allowed(self, conn: AsyncConnection, intent: DeliveryIntent) -> bool:
         await self.repository.check_target_in_transaction(conn, intent.grant, intent.target)
@@ -449,6 +450,13 @@ class DeliveryService:
                 )
                 .values(expires_at=renewed.expires_at)
             )
+            if self.store.schema_version >= 25:
+                from krim_agent.storage.collaboration_execution_models import execution_threads
+
+                await conn.execute(update(execution_threads).where(
+                    execution_threads.c.preparing_delivery_id == claim.delivery.id,
+                    execution_threads.c.preparing_epoch == claim.epoch,
+                ).values(preparing_until=renewed.expires_at))
             return renewed
 
         async def confirm() -> DeliveryClaim | None:
@@ -560,11 +568,12 @@ class DeliveryService:
                 raise ServiceError("permission_denied", 403)
             intent = delivery_intent(row)
             # Group management never confers control of another requester's execution.
-            if (
-                grant.principal != intent.grant.principal
-                or grant.requester != intent.grant.requester
-            ):
+            if grant.principal != intent.grant.principal:
                 raise ServiceError("permission_denied", 403)
+            if grant.requester != intent.grant.requester:
+                if self.control_hook is None:
+                    raise ServiceError("permission_denied", 403)
+                await self.control_hook(conn, grant, intent.grant)
             if row["status"] in TERMINAL_DELIVERIES:
                 return
             await conn.execute(
@@ -672,13 +681,18 @@ class DeliveryService:
                                 run_events.c.run_id == run_id, run_events.c.kind == "model_start",
                             ).limit(1)) is not None:
                                 failure_stage = "model_execution"
+                if row["code"] == "project_service_running":
+                    failure_stage = "resource_conflict"
                 projected.append({
                     "id": row["id"], "message_id": row["message_id"],
+                    "created_at": row["created_at"],
                     "target": row["intent"]["target"], "status": row["status"],
                     "launch": next_launch or row["launch"],
                     **({"planning_launch": row["launch"]} if next_launch else {}),
                     "code": row["code"], "reply_message_id": row["reply_message_id"],
-                    **({"failure_stage": failure_stage} if failure_stage is not None else {}),
+                    **({"failure_stage": "workspace_planning"
+                        if row["code"] == "work_mode_selection_required" else failure_stage}
+                       if failure_stage is not None else {}),
                 })
             return tuple(projected)
 

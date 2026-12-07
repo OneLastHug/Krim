@@ -3,8 +3,8 @@
   "scripts": [
     {
       "path": "assets/app.js",
-      "size_bytes": 1519722,
-      "sha256": "f7818d903617fede34814127b0ec525897c9915ddf07092034bcedb6bbbd1fbc"
+      "size_bytes": 1524669,
+      "sha256": "9638f72532a0fee4cfb5d02424519e38c39861e55ae71f296c7ac2a90167b3f1"
     },
     {
       "path": "assets/observability.js",

@@ -13,7 +13,7 @@ from sqlalchemy import select, update
 from test_collaboration_e2e_authority import send, wait_delivery
 from test_execution_environment_resolution import environment_application, open_room
 
-from krim_agent.contracts import fingerprint
+from krim_agent.contracts import ServiceError, fingerprint
 from krim_agent.providers.types import ModelText, ModelToolCall
 from krim_agent.storage import execution_environments as environment_sql
 from krim_agent.storage.collaboration_execution_models import execution_deliveries
@@ -30,6 +30,22 @@ async def prepare(world):
         world.app.store, principal=world.actor, project_id=world.project,
         mode="development", expected_revision=0,
     )
+
+
+@pytest.mark.parametrize("preview_state,process_state,expected", [
+    ("ready", "cancelled", "stopped"), ("pending", "exited", "stopped"),
+    ("ready", "failed", "stopped"), ("ready", "unknown", "unknown"),
+    ("ready", "running", "ready"), ("revoked", "running", "revoked"),
+])
+def test_preview_index_never_presents_terminated_service_as_ready(
+    preview_state, process_state, expected,
+):
+    from krim_agent.collaboration.execution.workspace_review import _preview_index
+
+    assert _preview_index({"preview_id": "preview", "port": 8000, "state": preview_state,
+                           "process_state": process_state}) == {
+        "preview_id": "preview", "port": 8000, "state": expected,
+    }
 
 
 def addressed_message(messages):
@@ -138,6 +154,50 @@ async def test_current_user_shared_instruction_skips_auto_planning_round(tmp_pat
         assert selected.request.source_message_id == accepted.message.id
 
 
+async def test_peer_preview_listing_is_bound_to_authorized_delivery_and_run(tmp_path, monkeypatch):
+    class Script:
+        async def stream(self, messages, tools):
+            yield ModelText(text="Shared execution finished.")
+
+        async def close(self):
+            pass
+
+    from krim_agent.collaboration.execution import phases
+    from krim_agent.collaboration.execution.workspace_review import _delivery, execution_previews
+
+    async with environment_application(tmp_path, monkeypatch, Script(), sandbox=False) as world:
+        await prepare(world)
+        grant = await open_room(world.app, world.actor, world.workspace, world.project)
+        accepted = await send(world.app, grant, "preview-scope", "room", targets=("alpha",),
+                              text="Use shared mode.")
+        delivery_id = accepted.deliveries[0].id
+        await wait_delivery(delivery_id, world.app)
+        history = await world.app.store.work_read(lambda conn: phases.history(conn, delivery_id))
+        run_id = history[0]["run_id"]
+        execution = world.app.collaboration.execution
+        assert await execution_previews(execution, grant, "room", "alpha", delivery_id, run_id) == {
+            "run_id": run_id, "previews": [],
+        }
+        with pytest.raises(ServiceError, match="not_found"):
+            await execution_previews(execution, grant, "room", "alpha", delivery_id, "other-run")
+        with pytest.raises(ServiceError):
+            await execution_previews(execution, grant, "room", "other-agent", delivery_id, run_id)
+        with pytest.raises(ServiceError):
+            await execution_previews(execution, grant, "other-room", "alpha", delivery_id, run_id)
+
+        async def changed_environment(*args, **kwargs):
+            raise ServiceError("environment_binding_changed")
+
+        monkeypatch.setattr(world.app.environments, "check_session", changed_environment)
+        assert await execution_previews(execution, grant, "room", "alpha", delivery_id, run_id) == {
+            "run_id": run_id, "previews": [],
+        }
+        with pytest.raises(ServiceError, match="environment_binding_changed"):
+            await world.app.store.work_read(lambda conn: _delivery(
+                execution, conn, grant, "room", "alpha", delivery_id,
+            ))
+
+
 @pytest.mark.parametrize("readonly", [False, True])
 async def test_automatic_preference_replans_each_new_task_with_live_modes(
     tmp_path, monkeypatch, readonly,
@@ -157,6 +217,13 @@ async def test_automatic_preference_replans_each_new_task_with_live_modes(
                 else:
                     status = _result(messages, "current-mode")
                     assert status["configured_mode"] == "auto"
+                    assert status["planning_guidance"]["required_next_tool"] == (
+                        "collab_propose_work_mode"
+                    )
+                    assert status["planning_guidance"]["task_not_started"] is True
+                    assert status["planning_guidance"]["source_message_id"] == (
+                        addressed_message(messages)
+                    )
                     expected_modes = ["shared"] if readonly else ["isolated", "shared"]
                     assert status["available_modes"] == expected_modes
                     mode = "isolated" if not readonly and plans else "shared"
@@ -194,3 +261,27 @@ async def test_automatic_preference_replans_each_new_task_with_live_modes(
         )
         assert selected.request.selection_source == "agent"
         assert selected.request.access == ("read" if readonly else "write")
+
+
+async def test_finishing_readonly_planning_without_choice_never_completes_task(
+    tmp_path, monkeypatch,
+):
+    class MissingChoice:
+        async def stream(self, messages, tools):
+            assert "collab_propose_work_mode" in {tool["name"] for tool in tools}
+            assert any("temporary planning restrictions" in message.content for message in messages)
+            yield ModelText(text="No write or shell tools, cannot implement the task.")
+
+        async def close(self):
+            pass
+
+    async with environment_application(
+        tmp_path, monkeypatch, MissingChoice(), sandbox=True,
+    ) as world:
+        await prepare(world)
+        grant = await open_room(world.app, world.actor, world.workspace, world.project)
+        accepted = await send(world.app, grant, "missing-mode", "room", targets=("alpha",),
+                              text="Implement the requested application.")
+        row = await wait_delivery(accepted.deliveries[0].id, world.app, status="failed")
+        assert row["code"] == "work_mode_selection_required"
+        assert row["reply_message_id"] is None

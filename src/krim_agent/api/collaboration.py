@@ -571,6 +571,18 @@ def mount_collaboration(
             execution_service(request), grant, conversation_id, agent_id, delivery_id,
         )
 
+    @router.get("/conversations/{conversation_id}/agents/{agent_id}/previews")
+    async def get_peer_previews(
+        request: Request, workspace_id: str, conversation_id: str, agent_id: str,
+        delivery_id: Key, run_id: Key,
+    ) -> Any:
+        from krim_agent.collaboration.execution.workspace_review import execution_previews
+
+        grant = await grant_for(request, workspace_id, conversation_id, "read")
+        return await execution_previews(
+            execution_service(request), grant, conversation_id, agent_id, delivery_id, run_id,
+        )
+
     @router.get(
         "/conversations/{conversation_id}/executions/{delivery_id}"
         "/workspace/artifacts/{artifact_id}",
