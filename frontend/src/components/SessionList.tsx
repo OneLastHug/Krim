@@ -4,6 +4,7 @@ import { Archive, ChevronDown, ChevronRight, CodeXml, Ellipsis, FolderInput, Git
 import { request } from "../api";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
+import { KrimSelect } from "./ui/krim-select";
 import { Label } from "./ui/label";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "./ui/dialog";
 import { PopoverMenu } from "./popover-menu";
@@ -132,7 +133,7 @@ export function SessionList({ chat, apiKey = "", beforeSelect, onCreateInGroup }
   const manageable = !!menuSession && chat.canWrite && !chat.busy && menuSession.owner_id === chat.actor?.principal_id;
   const lifecycleAllowed = manageable && menuSession?.status === "closed";
   return <section className="chat-sidebar" aria-label="对话列表">
-    {chat.actor && chat.actor.workspaces.length > 1 && <div className="chat-workspace-select"><Label htmlFor="chat-workspace">工作区</Label><select id="chat-workspace" value={chat.workspace} onChange={event => { beforeSelect?.(event.target.value, ""); chat.select(event.target.value, ""); }}>{chat.actor.workspaces.map(workspace => <option key={workspace.workspace_id} value={workspace.workspace_id}>{workspace.workspace_id}</option>)}</select></div>}
+    {chat.actor && chat.actor.workspaces.length > 1 && <div className="chat-workspace-select"><Label htmlFor="chat-workspace">工作区</Label><KrimSelect id="chat-workspace" compact label="工作区" value={chat.workspace} options={chat.actor.workspaces.map(workspace => [workspace.workspace_id, workspace.workspace_id] as const)} onChange={value => { beforeSelect?.(value, ""); chat.select(value, ""); }} /></div>}
     <div className="session-tree-toolbar"><button type="button" aria-haspopup="menu" aria-expanded={!!viewMenu} onClick={event => setViewMenu(event.currentTarget)}>{views[chat.listView]}<ChevronDown aria-hidden="true"/></button>{sidebar.saving && <span role="status">保存中…</span>}</div>
     {(notice || sidebar.message) && <div className="session-sidebar-notice" role="status">{notice || sidebar.message}{sidebar.message && <button onClick={sidebar.reload}>重新读取</button>}</div>}
     <nav ref={tree} className={`chat-session-list session-tree${dragUI?.active ? " is-sorting" : ""}`} aria-label="已存对话" onLostPointerCapture={event => { if (drag.current?.pointerId === event.pointerId) cancelDrag(); }} onScroll={event => { scroll.current = event.currentTarget.scrollTop; if (drag.current?.active) { drag.current.drop = null; setDragUI({ ...drag.current }); } }} onDragStart={event => event.preventDefault()} onClickCapture={event => { if (suppress.current) { event.preventDefault(); event.stopPropagation(); } }}>
@@ -216,12 +217,14 @@ export function SessionList({ chat, apiKey = "", beforeSelect, onCreateInGroup }
         }
         else { void chat.lifecycle(dialog.kind, dialog.id); setDialog(null); }
       }}>
-        {(dialog?.kind === "rename" || dialog?.kind === "group" || dialog?.kind === "group-rename") ? <><Label htmlFor={dialog.kind === "rename" ? "rename-session-title" : dialog.kind === "group-rename" ? "sidebar-group-title" : "sidebar-title"}>名称</Label><Input id={dialog.kind === "rename" ? "rename-session-title" : dialog.kind === "group-rename" ? "sidebar-group-title" : "sidebar-title"} value={text} maxLength={dialog.kind === "group-rename" ? 256 : 128} required disabled={!!submitted || !!pendingRename || dialog.kind === "group" && projectBusy} onChange={event => setText(event.target.value)}/></> : dialog?.kind === "move" ? <><Label htmlFor="sidebar-group">项目</Label><select id="sidebar-group" value={group} onChange={event => setGroup(event.target.value)}>{layout.groups.map(item => <option key={item.id} value={item.id}>{item.title}</option>)}{group === UNGROUPED && <option value={UNGROUPED} disabled>未分组（历史无绑定）</option>}</select></> : <p>{dialog?.kind === "trash" ? "移入回收站后可恢复。" : "确认操作此会话？"}<strong>{edited?.title}</strong></p>}
-        {dialog?.kind === "rename" && chat.notice && <p role="alert">{chat.notice}</p>}
-        {submitted && <p role="status">{pendingRename ? "操作结果尚未确认，请查找原操作。" : "等待名称同步。"}</p>}
-        {submitted && !pendingRename && <Button type="button" variant="outline" onClick={chat.refresh}>重新读取名称</Button>}
-        {pendingRename && <Button type="button" variant="outline" onClick={() => void chat.recoverControl(pendingRename)}>查找操作结果</Button>}
-        <div className="dialog-actions"><Button type="button" variant="outline" disabled={!!submitted} onClick={() => setDialog(null)}>取消</Button><Button type="submit" disabled={!!submitted || !!pendingRename || sidebar.saving || moving || dialog?.kind === "group" && projectBusy}>{dialog?.kind === "rename" || dialog?.kind === "group" || dialog?.kind === "group-rename" || dialog?.kind === "move" ? "保存" : "确认"}</Button></div>
+        <div className="krim-dialog-body">
+          {(dialog?.kind === "rename" || dialog?.kind === "group" || dialog?.kind === "group-rename") ? <div className="krim-dialog-field"><Label htmlFor={dialog.kind === "rename" ? "rename-session-title" : dialog.kind === "group-rename" ? "sidebar-group-title" : "sidebar-title"}>名称</Label><Input id={dialog.kind === "rename" ? "rename-session-title" : dialog.kind === "group-rename" ? "sidebar-group-title" : "sidebar-title"} value={text} maxLength={dialog.kind === "group-rename" ? 256 : 128} required disabled={!!submitted || !!pendingRename || dialog.kind === "group" && projectBusy} onChange={event => setText(event.target.value)}/></div> : dialog?.kind === "move" ? <div className="krim-dialog-field"><Label htmlFor="sidebar-group">项目</Label><KrimSelect id="sidebar-group" label="项目" value={group} options={[...layout.groups.map(item => ({ value: item.id, label: item.title })), ...(group === UNGROUPED ? [{ value: UNGROUPED, label: "未分组（历史无绑定）", disabled: true }] : [])]} onChange={setGroup} /></div> : <div className="session-confirm-target"><p>{dialog?.kind === "trash" ? "移入回收站后可随时恢复。" : "确认执行此会话操作？"}</p><strong>{edited?.title}</strong></div>}
+          {dialog?.kind === "rename" && chat.notice && <p className="krim-dialog-alert" role="alert">{chat.notice}</p>}
+          {submitted && <p className="krim-dialog-hint" role="status">{pendingRename ? "操作结果尚未确认，请查找原操作。" : "等待名称同步。"}</p>}
+          {submitted && !pendingRename && <Button type="button" variant="outline" size="sm" onClick={chat.refresh}>重新读取名称</Button>}
+          {pendingRename && <Button type="button" variant="outline" size="sm" onClick={() => void chat.recoverControl(pendingRename)}>查找操作结果</Button>}
+        </div>
+        <div className="dialog-actions"><Button type="button" variant="outline" size="sm" disabled={!!submitted} onClick={() => setDialog(null)}>取消</Button><Button type="submit" size="sm" variant={dialog?.kind === "trash" ? "destructive" : "default"} disabled={!!submitted || !!pendingRename || sidebar.saving || moving || dialog?.kind === "group" && projectBusy}>{dialog?.kind === "rename" || dialog?.kind === "group" || dialog?.kind === "group-rename" || dialog?.kind === "move" ? "保存" : "确认"}</Button></div>
       </form></DialogContent></Dialog>
   </section>;
 }

@@ -4,7 +4,7 @@ import type { SessionExecutionState } from "../hooks/use-execution-policy";
 import { modeDescriptions, modeLabels, type ExecutionMode } from "../lib/execution-policy";
 import { PopoverMenu } from "./popover-menu";
 import { Button } from "./ui/button";
-import { Dialog, DialogContent, DialogHeader, DialogTitle } from "./ui/dialog";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "./ui/dialog";
 import "./session-execution.css";
 
 const environmentLabels: Record<string, string> = {
@@ -56,17 +56,21 @@ export function SessionExecutionControl({ execution, canChange }: {
     </PopoverMenu>
     <Dialog open={execution.projectOpen} onOpenChange={value => { if (!value) execution.closeProject(); }}>
       <DialogContent className="session-project-permission-dialog" aria-describedby={undefined}>
-        <DialogHeader><DialogTitle>项目详情</DialogTitle></DialogHeader>
-        {!execution.project && !execution.projectError && <p role="status">正在读取项目详情</p>}
-        {execution.project && <dl className="session-project-permission-grid">
-          <dt>项目名称</dt><dd>{execution.project.title}</dd>
-          <dt>创建者</dt><dd>{execution.project.is_creator ? "当前账号" : execution.project.owner_id}</dd>
-          <dt>我的权限</dt><dd>{execution.project.project_access === "read" ? "只读" : execution.project.is_creator ? "写入 · 创建者" : "写入"}</dd>
-          <dt>沙箱状态</dt><dd>{environmentLabels[execution.project.sandbox_status] ?? "状态未知"}</dd>
-        </dl>}
-        {execution.projectError && <div className="session-execution-error" role="alert"><p>{execution.projectError}</p>
-          <Button type="button" variant="outline" size="sm" onClick={() => void execution.openProject()}>重新读取</Button></div>}
-        <div className="dialog-actions"><Button type="button" variant="outline" onClick={execution.closeProject}>关闭</Button></div>
+        <DialogHeader>
+          <DialogTitle>项目详情</DialogTitle>
+          <DialogDescription>当前会话绑定的项目权限与沙箱状态。</DialogDescription>
+        </DialogHeader>
+        <div className="krim-dialog-body">
+          {!execution.project && !execution.projectError && <p className="krim-dialog-hint" role="status">正在读取项目详情…</p>}
+          {execution.project && <dl className="krim-stat-grid session-project-permission-grid">
+            <div className="krim-stat-cell"><dt>项目名称</dt><dd>{execution.project.title}</dd></div>
+            <div className="krim-stat-cell"><dt>创建者</dt><dd>{execution.project.is_creator ? "当前账号" : execution.project.owner_id}</dd></div>
+            <div className="krim-stat-cell"><dt>我的权限</dt><dd>{execution.project.project_access === "read" ? "只读" : execution.project.is_creator ? "写入 · 创建者" : "写入"}</dd></div>
+            <div className="krim-stat-cell"><dt>沙箱状态</dt><dd>{environmentLabels[execution.project.sandbox_status] ?? "状态未知"}</dd></div>
+          </dl>}
+          {execution.projectError && <div className="krim-dialog-alert session-execution-error" role="alert"><p>{execution.projectError}</p>
+            <Button type="button" variant="outline" size="sm" onClick={() => void execution.openProject()}>重新读取</Button></div>}
+        </div>
       </DialogContent>
     </Dialog>
   </>;

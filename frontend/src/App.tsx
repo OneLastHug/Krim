@@ -17,6 +17,7 @@ import { EvaluationWorkbench } from "./components/EvaluationWorkbench";
 import { EvaluationProductWorkbench } from "./components/EvaluationProductWorkbench";
 import { EvaluationAutomationPanel } from "./components/EvaluationAutomationPanel";
 import { Button } from "./components/ui/button";
+import { KrimSelect } from "./components/ui/krim-select";
 import { WorkbenchLayout } from "./components/WorkbenchLayout";
 import { WorkbenchInspector } from "./components/WorkbenchInspector";
 import { parseActor, type Actor } from "./lib/session-contracts";
@@ -416,7 +417,7 @@ export function App() {
       collaboration={agentActive ? { canCreate: agentCanWrite, create: () => setAgentDialog("create"), search: () => { if (agentReady) setAgentDialog("search"); }, customize: () => { if (agentReady) setAgentDialog("roles"); }, content: close => agentReady ? <Rooms rooms={agentRooms} error={agentRoomsError} selected={agentRoomId} onSelect={id => { navigateAgent(agentWorkspace, id); close?.(); }}/> : null } : undefined}
       collaborationTitle={agentRoom?.title}
       collaborationActions={agentReady && <>
-        {identity && identity.workspaces.length > 1 && <select className="workbench-workspace-select" aria-label="协作工作区" value={agentWorkspace} onChange={event => navigateAgent(event.target.value)}>{identity.workspaces.map(item => <option key={item.workspace_id} value={item.workspace_id}>{workspaceNames[item.workspace_id] ?? item.workspace_id}</option>)}</select>}
+        {identity && identity.workspaces.length > 1 && <KrimSelect compact className="workbench-workspace-select" label="协作工作区" value={agentWorkspace} options={identity.workspaces.map(item => [item.workspace_id, workspaceNames[item.workspace_id] ?? item.workspace_id] as const)} onChange={value => navigateAgent(value)} />}
         <Button variant="ghost" className="icon-button" aria-label="新建协作会话" title="新建协作会话" disabled={!agentCanWrite} onClick={() => setAgentDialog("create")}><SquarePlus aria-hidden="true"/></Button>
         {agentRoom && <Button variant="ghost" className="icon-button" aria-label="项目执行环境" title={agentRoom.project_id ? "项目执行环境" : "绑定项目"} onClick={() => setAgentDialog("project")}><Folder aria-hidden="true"/></Button>}
         {agentRoom && <Button variant="ghost" className="icon-button" aria-label="查看渠道" title="消息渠道" onClick={() => setAgentDialog("channels")}><Globe aria-hidden="true"/></Button>}
@@ -446,9 +447,7 @@ export function App() {
       onOpenTask={() => setTaskOpen(true)}
       canOpenTask={isLegacyRouteAvailable}
       actions={<>
-        {mode !== "chat" && identity && identity.workspaces.length > 1 && <select className="workbench-workspace-select" aria-label="当前工作区" value={productWorkspace} onChange={event => chooseWorkspace(event.target.value)}>
-          {identity.workspaces.map(value => <option key={value.workspace_id} value={value.workspace_id}>{workspaceNames[value.workspace_id] ?? "工作区"}</option>)}
-        </select>}
+        {mode !== "chat" && identity && identity.workspaces.length > 1 && <KrimSelect compact className="workbench-workspace-select" label="当前工作区" value={productWorkspace} options={identity.workspaces.map(value => [value.workspace_id, workspaceNames[value.workspace_id] ?? "工作区"] as const)} onChange={value => chooseWorkspace(value)} />}
       </>}
       inspector={<WorkbenchInspector view={mode} objectId={objectId} identity={identity} accountName={accountName} gatewayName={gatewayName} workspaceNames={workspaceNames}/>}
     >

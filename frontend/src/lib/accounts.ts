@@ -418,6 +418,7 @@ export interface AccountCreateInput {
 }
 export interface ProfileUpdateInput {
   display_name: string;
+  avatar_url?: string | null;
   expected_revision: number;
 }
 export interface AccountUpdateInput {
@@ -499,7 +500,8 @@ export const accountsApi = {
   updateProfile(apiKey: string, input: ProfileUpdateInput, requestKey: string, signal?: AbortSignal): Promise<AccountUpdated> {
     requireKey(requestKey);
     if (!count(input.expected_revision)) throw new Error("修订号无效");
-    const body = { display_name: displayName(input.display_name), expected_revision: input.expected_revision, request_key: requestKey };
+    const body: Record<string, unknown> = { display_name: displayName(input.display_name), expected_revision: input.expected_revision, request_key: requestKey };
+    if (input.avatar_url !== undefined) body.avatar_url = input.avatar_url;
     return accountRequest(PROFILE_PATH, apiKey, { method: "PATCH", body, signal }).then(raw => decided(parseAccountUpdated, raw));
   },
   create(apiKey: string, input: AccountCreateInput, requestKey: string, signal?: AbortSignal): Promise<AccountCreated> {

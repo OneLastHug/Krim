@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { Check, ChevronDown, ChevronRight, Cpu, Download, Eye, EyeOff, Network, Plus, Search, Server, Trash2, X } from "lucide-react";
+import { Check, ChevronRight, Cpu, Download, Eye, EyeOff, Network, Plus, Search, Server, Trash2, X } from "lucide-react";
 import { useModelGateways, type ModelGatewayContext } from "../hooks/use-model-gateways";
 import { Button } from "./ui/button";
+import { KrimSelect } from "./ui/krim-select";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle } from "./ui/dialog";
 import { gatewayDiscoveryError, type Gateway, type GatewayModel, type GatewayModelLevel, type GatewayProtocol, type GatewayThinking } from "../lib/model-gateways";
 import { appendReasoningPreset, OUTPUT_TOKEN_PRESETS, PROTOCOL_HINTS, REASONING_EFFORTS, REASONING_PRESETS, reasoningWirePreview } from "../lib/model-gateway-presets";
@@ -40,20 +41,24 @@ function ProviderIcon({ url = "" }: { url?: string }) {
   return <Icon className="mp-provider-icon" aria-hidden="true" />;
 }
 
-function Select({ label, value, options, onChange, disabled }: {
+function Select({ label, value, options, onChange, disabled, compact = false }: {
   label: string;
   value: string;
   options: readonly (readonly [string, string])[];
   onChange: (value: string) => void;
   disabled?: boolean;
+  compact?: boolean;
 }) {
   return (
-    <span className="mp-select">
-      <select aria-label={label} value={value} disabled={disabled} onChange={event => onChange(event.target.value)}>
-        {options.map(([optionValue, text]) => <option key={optionValue} value={optionValue}>{text}</option>)}
-      </select>
-      <ChevronDown aria-hidden="true" />
-    </span>
+    <KrimSelect
+      className="mp-select"
+      label={label}
+      value={value}
+      options={options}
+      disabled={disabled}
+      compact={compact}
+      onChange={onChange}
+    />
   );
 }
 
@@ -415,7 +420,7 @@ function ProviderEditor({ api, initial, preset, onClose, onSaved, onReloaded, on
                     {reasoningOpen[model.id] && (
                       <div className="mp-reasoning">
                         <div className="mp-reasoning-presets">
-                          <Select label="推理参数预设" value={REASONING_PRESETS.find(item => item.id === reasoningPreset[model.id] && (protocol === "chat_completions" || !item.chatOnly))?.id ?? "common"} options={REASONING_PRESETS.filter(preset => protocol === "chat_completions" || !preset.chatOnly).map(preset => [preset.id, preset.name] as const)} disabled={formBusy} onChange={value => setReasoningPreset(previous => ({ ...previous, [model.id]: value }))} />
+                          <Select compact label="推理参数预设" value={REASONING_PRESETS.find(item => item.id === reasoningPreset[model.id] && (protocol === "chat_completions" || !item.chatOnly))?.id ?? "common"} options={REASONING_PRESETS.filter(preset => protocol === "chat_completions" || !preset.chatOnly).map(preset => [preset.id, preset.name] as const)} disabled={formBusy} onChange={value => setReasoningPreset(previous => ({ ...previous, [model.id]: value }))} />
                           <button type="button" className="mp-text" disabled={formBusy} onClick={() => { const preset = REASONING_PRESETS.find(item => item.id === reasoningPreset[model.id] && (protocol === "chat_completions" || !item.chatOnly)) ?? REASONING_PRESETS[0]!; patchModel(model.id, { levels: appendReasoningPreset(model.levels, preset) }); }}>添加预设档位</button>
                         </div>
                         <p className="mp-hint">{(REASONING_PRESETS.find(item => item.id === reasoningPreset[model.id] && (protocol === "chat_completions" || !item.chatOnly)) ?? REASONING_PRESETS[0]!).hint} 按端点支持选择，可继续修改。</p>
@@ -426,7 +431,7 @@ function ProviderEditor({ api, initial, preset, onClose, onSaved, onReloaded, on
                             <input aria-label={`档位 ${index + 1} 名称`} placeholder="高" maxLength={32} value={level.label} disabled={formBusy} onChange={event => patchLevel(model, index, { label: event.target.value })} />
                             <input aria-label={`档位 ${index + 1} 标识`} placeholder="high" maxLength={32} value={level.id} disabled={formBusy} onChange={event => patchLevel(model, index, { id: event.target.value })} />
                             <input aria-label={`档位 ${index + 1} effort`} placeholder="不发送" list="mp-effort-values" maxLength={64} value={level.effort} disabled={formBusy} onChange={event => patchLevel(model, index, { effort: event.target.value })} />
-                            <Select label={`档位 ${index + 1} thinking`} value={level.thinking} options={THINKING} disabled={formBusy} onChange={value => patchLevel(model, index, { thinking: value as GatewayThinking })} />
+                            <Select compact label={`档位 ${index + 1} thinking`} value={level.thinking} options={THINKING} disabled={formBusy} onChange={value => patchLevel(model, index, { thinking: value as GatewayThinking })} />
                             <button type="button" className="mp-icon-button" aria-label={`删除档位 ${level.label || index + 1}`} disabled={formBusy} onClick={() => patchModel(model.id, { levels: model.levels.filter((_, levelIndex) => levelIndex !== index) })}><Trash2 aria-hidden="true" /></button>
                           </div>
                           <code className="mp-level-preview" aria-label={`档位 ${index + 1} 请求参数`}>{reasoningWirePreview(level, protocol)}</code>

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { Activity, ArrowUpRight, Database, Eye, FlaskConical, Folder, Globe, MessageSquare, MoreVertical, PanelLeft, PanelRight, RefreshCw, SquarePlus } from "lucide-react";
+import { Activity, ArrowUpRight, Database, Eye, FlaskConical, Folder, Globe, MessageSquare, MoreVertical, PanelLeft, PanelRight, RefreshCw, Search, SquarePlus } from "lucide-react";
 import type { AccountTab } from "./AccountSettings";
 import type { Actor } from "../lib/session-contracts";
 import type { SessionState } from "../hooks/use-session";
@@ -192,14 +192,22 @@ export function WorkbenchLayout({ collaboration, collaborationTitle, collaborati
       onCreate={() => openCreate()} className="drawer-sidebar" /></DialogContent></Dialog>
     <Dialog open={searchOpen && !collaboration} onOpenChange={setSearchOpen}><DialogContent className="session-search-dialog" aria-label="查找对话" aria-describedby={undefined}>
       <DialogHeader><DialogTitle>查找对话</DialogTitle></DialogHeader>
-      <Input aria-label="搜索当前列表" placeholder="按名称查找当前列表…" value={query} onChange={event => { setQuery(event.target.value); setSearchIndex(0); }} onKeyDown={event => {
-        if (event.nativeEvent.isComposing) return;
-        if (event.key === "ArrowDown") { event.preventDefault(); setSearchIndex(value => Math.max(0, Math.min(value + 1, results.length - 1))); }
-        if (event.key === "ArrowUp") { event.preventDefault(); setSearchIndex(value => Math.max(0, value - 1)); }
-        if (event.key === "Enter" && results[searchIndex]) { event.preventDefault(); selectSearch(results[searchIndex]!.id); }
-      }} />
-      <div className="session-search-results search-results">{results.map((item, index) => <Button key={item.id} variant="ghost" className={`search-result-btn${index === searchIndex ? " is-highlighted" : ""}`} onMouseEnter={() => setSearchIndex(index)} onClick={() => selectSearch(item.id)}><span className="search-result-main"><strong>{item.title}</strong><small className="session-search-group">{searchGroups[item.id] ?? workspaceNames[chat?.workspace ?? ""] ?? "当前工作区"}</small></span>{item.status === "closed" && <span>已关闭</span>}</Button>)}{!results.length && <p>{chat?.ready ? "当前列表中没有匹配的对话" : "正在读取对话列表"}</p>}</div>
-      <p className="session-search-scope">仅查找当前工作区已加载的对话</p>
+      <div className="krim-dialog-body">
+        <div className="session-search-bar">
+          <Search aria-hidden="true" />
+          <Input aria-label="搜索当前列表" placeholder="按名称查找当前列表…" value={query} onChange={event => { setQuery(event.target.value); setSearchIndex(0); }} onKeyDown={event => {
+            if (event.nativeEvent.isComposing) return;
+            if (event.key === "ArrowDown") { event.preventDefault(); setSearchIndex(value => Math.max(0, Math.min(value + 1, results.length - 1))); }
+            if (event.key === "ArrowUp") { event.preventDefault(); setSearchIndex(value => Math.max(0, value - 1)); }
+            if (event.key === "Enter" && results[searchIndex]) { event.preventDefault(); selectSearch(results[searchIndex]!.id); }
+          }} />
+        </div>
+        <div className="session-search-results search-results">{results.map((item, index) => <Button key={item.id} variant="ghost" className={`search-result-btn${index === searchIndex ? " is-highlighted" : ""}`} onMouseEnter={() => setSearchIndex(index)} onClick={() => selectSearch(item.id)}><span className="search-result-main"><strong>{item.title}</strong><small className="session-search-group">{searchGroups[item.id] ?? workspaceNames[chat?.workspace ?? ""] ?? "当前工作区"}</small></span>{item.status === "closed" && <span>已关闭</span>}</Button>)}{!results.length && <p className="session-search-empty">{chat?.ready ? "当前列表中没有匹配的对话" : "正在读取对话列表…"}</p>}</div>
+      </div>
+      <div className="session-search-foot">
+        <span className="session-search-scope">仅查找当前工作区已加载的对话</span>
+        <span className="session-search-kbd" aria-hidden="true"><kbd>↑</kbd><kbd>↓</kbd><span>选择</span><kbd>↵</kbd><span>打开</span></span>
+      </div>
     </DialogContent></Dialog>
     <Dialog open={inspectorOpen && !collaboration && view !== "chat" && narrow} onOpenChange={setInspectorOpen}><DialogContent className="mobile-inspector-content" aria-label="对象详情" aria-describedby={undefined}><DialogHeader className="drawer-heading"><DialogTitle>对象详情</DialogTitle></DialogHeader>{inspector}</DialogContent></Dialog>
   </div>;

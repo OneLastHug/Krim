@@ -1,0 +1,1602 @@
+/* Krim 统一弹窗与非主界面视觉体系：
+   兼容暖纸（warm）、浅色（bright）、深色（dark）三套主题变量，
+   不触碰 Krim Code 主聊天输入框、消息流与侧栏会话树结构。 */
+
+/* 1. 统一遮罩与弹窗壳体 */
+[data-slot="dialog-overlay"] {
+  background: var(--overlay);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+}
+
+/* 所有标准业务弹窗（排除移动端抽屉、Agent 协作弹窗、模型供应商大弹窗、Scoped 子代理弹窗） */
+:where([data-slot="dialog-content"]:not(.mobile-drawer-content):not(.mobile-inspector-content):not(.collab-dialog):not(.mp-dialog):not(.scoped-child-dialog)) {
+  display: flex;
+  flex-direction: column;
+  width: min(460px, calc(100vw - 28px));
+  max-width: calc(100vw - 28px);
+  max-height: calc(100dvh - 36px);
+  padding: 0;
+  gap: 0;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--input-surface, var(--background));
+  color: var(--foreground);
+  box-shadow:
+    0 24px 56px -14px rgb(0 0 0 / 24%),
+    0 4px 14px -4px rgb(0 0 0 / 8%),
+    0 0 0 1px color-mix(in srgb, var(--foreground) 4%, transparent);
+  font: 12px/1.55 var(--font-sans);
+  text-align: left;
+}
+
+:root[data-theme="dark"] :where([data-slot="dialog-content"]:not(.mobile-drawer-content):not(.mobile-inspector-content):not(.collab-dialog):not(.mp-dialog):not(.scoped-child-dialog)) {
+  background: #181b1e;
+  border-color: color-mix(in srgb, var(--foreground) 12%, var(--border));
+  box-shadow:
+    0 28px 64px -12px rgb(0 0 0 / 62%),
+    0 0 0 1px rgb(255 255 255 / 5%);
+}
+
+/* 宽尺寸与场景化比例分层（并确保覆盖旧适配器 padding/gap，使 Header 与 Footer 通栏贴边） */
+:is(.dev-dialog, .new-session-project-dialog, .session-sidebar-dialog, .session-search-dialog, .session-project-permission-dialog, .access-dialog, .account-dialog-content, .sa-confirm)[data-slot="dialog-content"] {
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+  gap: 0;
+  border-radius: 14px;
+  overflow: hidden;
+}
+
+:is(.dev-dialog.is-wide, .new-session-project-dialog, .account-dialog-content.account-dialog-wide, .session-search-dialog)[data-slot="dialog-content"] {
+  width: min(600px, calc(100vw - 28px));
+  max-width: calc(100vw - 28px);
+}
+
+:is(.dev-dialog, .session-project-permission-dialog)[data-slot="dialog-content"] {
+  width: min(520px, calc(100vw - 28px));
+  max-width: calc(100vw - 28px);
+}
+
+:is(.session-sidebar-dialog, .access-dialog, .sa-confirm)[data-slot="dialog-content"] {
+  width: min(432px, calc(100vw - 28px));
+  max-width: calc(100vw - 28px);
+}
+
+/* 统一关闭按钮：精巧 28×28，对齐 Header */
+[data-slot="dialog-content"]:not(.mobile-drawer-content):not(.mobile-inspector-content):not(.collab-dialog):not(.mp-dialog):not(.scoped-child-dialog) > [data-slot="dialog-close"] {
+  position: absolute;
+  top: 14px;
+  right: 14px;
+  width: 28px;
+  min-width: 28px;
+  height: 28px;
+  min-height: 28px;
+  padding: 0;
+  border-radius: 7px;
+  color: var(--muted-foreground);
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+[data-slot="dialog-content"]:not(.mobile-drawer-content):not(.mobile-inspector-content):not(.collab-dialog):not(.mp-dialog):not(.scoped-child-dialog) > [data-slot="dialog-close"]:hover {
+  background: var(--muted);
+  color: var(--foreground);
+}
+
+[data-slot="dialog-content"]:not(.mobile-drawer-content):not(.mobile-inspector-content):not(.collab-dialog):not(.mp-dialog):not(.scoped-child-dialog) > [data-slot="dialog-close"] svg {
+  width: 15px;
+  height: 15px;
+}
+
+/* 2. 三段式结构：Header / Body / Footer */
+[data-slot="dialog-content"]:not(.mobile-drawer-content):not(.mobile-inspector-content):not(.collab-dialog):not(.mp-dialog):not(.scoped-child-dialog) > [data-slot="dialog-header"] {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  flex: 0 0 auto;
+  padding: 16px 46px 14px 20px;
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 82%, transparent);
+  background: transparent;
+}
+
+[data-slot="dialog-content"]:not(.mobile-drawer-content):not(.mobile-inspector-content):not(.collab-dialog):not(.mp-dialog):not(.scoped-child-dialog) [data-slot="dialog-title"] {
+  margin: 0;
+  padding-right: 0;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.4;
+  letter-spacing: -0.015em;
+  color: var(--foreground);
+}
+
+[data-slot="dialog-content"]:not(.mobile-drawer-content):not(.mobile-inspector-content):not(.collab-dialog):not(.mp-dialog):not(.scoped-child-dialog) [data-slot="dialog-description"] {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--muted-foreground);
+}
+
+.krim-dialog-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  padding: 16px 20px;
+  display: grid;
+  align-content: start;
+  gap: 12px;
+}
+
+.krim-dialog-body:empty {
+  display: none;
+}
+
+/* 统一底栏：单排、分隔线、微浅底色 */
+.krim-dialog-footer,
+:is(.dev-dialog, .new-session-project-dialog) .dev-dialog-footer,
+:is(.session-sidebar-dialog, .session-project-permission-dialog, .access-dialog, .sa-confirm) .dialog-actions {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+  flex: 0 0 auto;
+  margin: 0;
+  padding: 12px 20px;
+  border-top: 1px solid color-mix(in srgb, var(--border) 82%, transparent);
+  background: color-mix(in srgb, var(--muted) 42%, var(--input-surface, var(--background)));
+}
+
+/* 统一弹窗与设置页按钮质感：彻底消除粗重双层焦点框，优化禁用态与按压层次 */
+:is([data-slot="dialog-content"], .accounts-settings, .capability-page) button[data-slot="button"] {
+  height: 32px;
+  min-height: 32px;
+  padding-inline: 13px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  font-weight: 500;
+  letter-spacing: -0.005em;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease, box-shadow 120ms ease;
+}
+
+:is([data-slot="dialog-content"], .accounts-settings, .capability-page) button[data-slot="button"]:focus-visible {
+  outline: none !important;
+  box-shadow:
+    0 0 0 2px var(--input-surface, var(--background)),
+    0 0 0 4px color-mix(in srgb, var(--ring) 42%, transparent) !important;
+}
+
+:is([data-slot="dialog-content"], .accounts-settings, .capability-page) button[data-slot="button"][class*="border-border"] {
+  border-color: color-mix(in srgb, var(--foreground) 13%, var(--border));
+  background: var(--input-surface, var(--background));
+  color: var(--foreground);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 4%);
+}
+
+:is([data-slot="dialog-content"], .accounts-settings, .capability-page) button[data-slot="button"][class*="border-border"]:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--foreground) 22%, var(--border));
+  background: color-mix(in srgb, var(--muted) 52%, var(--input-surface, var(--background)));
+}
+
+:is([data-slot="dialog-content"], .accounts-settings, .capability-page) button[data-slot="button"][class*="bg-primary"] {
+  box-shadow: 0 1px 2px rgb(0 0 0 / 12%), inset 0 1px 0 rgb(255 255 255 / 12%);
+}
+
+:is([data-slot="dialog-content"], .accounts-settings, .capability-page) button[data-slot="button"][class*="bg-primary"]:disabled {
+  opacity: 1;
+  background: color-mix(in srgb, var(--muted) 92%, var(--border));
+  color: color-mix(in srgb, var(--muted-foreground) 76%, transparent);
+  border: 1px solid color-mix(in srgb, var(--border) 90%, transparent);
+  box-shadow: none;
+}
+
+:is([data-slot="dialog-content"], .accounts-settings, .capability-page) button[data-slot="button"][class*="bg-destructive"] {
+  border: 1px solid color-mix(in srgb, var(--destructive) 22%, transparent);
+}
+
+:is([data-slot="dialog-content"], .accounts-settings, .capability-page) button[data-slot="button"][data-slot="dialog-close"],
+:is([data-slot="dialog-content"], .accounts-settings) button[data-slot="button"][class*="size-7"],
+:is([data-slot="dialog-content"], .accounts-settings) button[data-slot="button"][class*="size-8"] {
+  padding-inline: 0;
+}
+
+.krim-dialog-footer-start {
+  margin-right: auto;
+}
+
+.krim-dialog-footer-hint {
+  margin-right: auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11.5px;
+  color: var(--muted-foreground);
+}
+
+.krim-dialog-title-with-icon {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.krim-dialog-title-with-icon > svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+
+.krim-dialog-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--muted);
+  color: var(--muted-foreground);
+  font-size: 11px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 环境状态头条与两列结构化指标卡（替代呆板竖排 <dl>） */
+.dev-env-hero {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 13px 15px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--muted) 36%, var(--input-surface, var(--background)));
+}
+
+.dev-env-hero-main {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.dev-env-hero-main strong {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--foreground);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dev-env-hero-main span {
+  font-size: 11px;
+  color: var(--muted-foreground);
+}
+
+.dev-status-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--input-surface, var(--background));
+  color: var(--muted-foreground);
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.dev-status-badge i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--muted-foreground);
+  opacity: 0.6;
+}
+
+.dev-status-badge.is-ready {
+  border-color: color-mix(in srgb, #15804f 28%, var(--border));
+  color: #15804f;
+}
+
+.dev-status-badge.is-ready i {
+  background: #15804f;
+  opacity: 1;
+}
+
+:root[data-theme="dark"] .dev-status-badge.is-ready {
+  color: #5dd39e;
+}
+
+:root[data-theme="dark"] .dev-status-badge.is-ready i {
+  background: #5dd39e;
+}
+
+.dev-status-badge.is-failed {
+  border-color: color-mix(in srgb, var(--destructive) 30%, var(--border));
+  color: var(--destructive);
+}
+
+.dev-status-badge.is-failed i {
+  background: var(--destructive);
+  opacity: 1;
+}
+
+:is(.dev-dialog, .session-project-permission-dialog) .krim-stat-grid {
+  display: grid !important;
+  grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+  gap: 8px !important;
+  margin: 0;
+  padding: 0;
+  border: 0 !important;
+  background: transparent !important;
+  overflow: visible !important;
+}
+
+:is(.dev-dialog, .session-project-permission-dialog) .krim-stat-cell {
+  display: grid;
+  gap: 4px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--muted) 28%, var(--input-surface, var(--background)));
+  min-width: 0;
+}
+
+:is(.dev-dialog, .session-project-permission-dialog) .krim-stat-cell.is-full {
+  grid-column: 1 / -1;
+}
+
+:is(.dev-dialog, .session-project-permission-dialog) .krim-stat-cell dt {
+  margin: 0 !important;
+  padding: 0 !important;
+  border: 0 !important;
+  font-size: 11px !important;
+  font-weight: 500;
+  color: var(--muted-foreground);
+}
+
+:is(.dev-dialog, .session-project-permission-dialog) .krim-stat-cell dd {
+  margin: 0 !important;
+  padding: 0 !important;
+  border: 0 !important;
+  font-size: 12.5px !important;
+  font-weight: 500;
+  color: var(--foreground);
+  overflow-wrap: anywhere;
+}
+
+/* 统一表单控件（弹窗内；使用 :where 保持低优先级，不覆盖搜索栏等无边框内嵌输入） */
+:where([data-slot="dialog-content"]:not(.collab-dialog):not(.mp-dialog)) input[data-slot="input"] {
+  margin-top: 0;
+  height: 36px;
+  min-height: 36px;
+  padding: 0 11px;
+  border: 1px solid color-mix(in srgb, var(--foreground) 16%, var(--border));
+  border-radius: 8px;
+  background: var(--input-surface, var(--background));
+  color: var(--foreground);
+  font-size: 13px;
+  line-height: 1.45;
+  transition: border-color 120ms ease, box-shadow 120ms ease;
+}
+
+:where([data-slot="dialog-content"]:not(.collab-dialog):not(.mp-dialog)) input[data-slot="input"]:focus-visible {
+  outline: none !important;
+  border-color: color-mix(in srgb, var(--foreground) 30%, var(--border));
+  box-shadow: none !important;
+}
+
+:where([data-slot="dialog-content"]:not(.collab-dialog):not(.mp-dialog)) select {
+  width: 100%;
+  min-width: 0;
+  height: 36px;
+  min-height: 0;
+  line-height: 34px;
+  padding: 0 30px 0 11px;
+  border: 1px solid color-mix(in srgb, var(--foreground) 16%, var(--border));
+  border-radius: 8px;
+  background: var(--input-surface, var(--background));
+  color: var(--foreground);
+  font: inherit;
+  font-size: 13px;
+}
+
+:where([data-slot="dialog-content"]:not(.collab-dialog):not(.mp-dialog)) select:focus-visible {
+  outline: none !important;
+  border-color: color-mix(in srgb, var(--foreground) 30%, var(--border));
+  box-shadow: none !important;
+}
+
+/* 通用弹窗表单字段与信息卡 */
+.krim-dialog-field {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+.krim-dialog-field > label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--foreground);
+}
+
+.krim-dialog-hint {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--muted-foreground);
+}
+
+.krim-dialog-card {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--muted) 36%, var(--input-surface, var(--background)));
+  padding: 12px 14px;
+}
+
+.krim-dialog-alert {
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--destructive) 26%, var(--border));
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--destructive) 6%, var(--input-surface, var(--background)));
+  color: var(--destructive);
+  font-size: 12px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.krim-dialog-success {
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--status-ok-fg, #136845) 28%, var(--border));
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--status-ok-fg, #136845) 7%, var(--input-surface, var(--background)));
+  color: var(--status-ok-fg, #136845);
+  font-size: 12px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+/* 结构化键值列表卡片（环境、上下文、工具、MCP、项目详情） */
+:is(.dev-dialog, .session-project-permission-dialog) :is(.g-description-list, .g-source-details, .session-project-permission-grid) {
+  display: grid;
+  grid-template-columns: 96px minmax(0, 1fr);
+  gap: 0;
+  margin: 0;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--muted) 32%, var(--input-surface, var(--background)));
+  overflow: hidden;
+  font-size: 12px;
+}
+
+:is(.dev-dialog, .session-project-permission-dialog) :is(.g-description-list, .g-source-details, .session-project-permission-grid) dt,
+:is(.dev-dialog, .session-project-permission-dialog) :is(.g-description-list, .g-source-details, .session-project-permission-grid) dd {
+  margin: 0;
+  padding: 10px 14px;
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 75%, transparent);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+:is(.dev-dialog, .session-project-permission-dialog) :is(.g-description-list, .g-source-details, .session-project-permission-grid) dt {
+  color: var(--muted-foreground);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+:is(.dev-dialog, .session-project-permission-dialog) :is(.g-description-list, .g-source-details, .session-project-permission-grid) dd {
+  color: var(--foreground);
+  font-size: 12.5px;
+}
+
+:is(.dev-dialog, .session-project-permission-dialog) :is(.g-description-list, .g-source-details, .session-project-permission-grid) dt:last-of-type,
+:is(.dev-dialog, .session-project-permission-dialog) :is(.g-description-list, .g-source-details, .session-project-permission-grid) dd:last-of-type {
+  border-bottom: 0;
+}
+
+/* 3. 项目选择弹窗重构：顶部筛选工具栏 + 单框分组行列表 + 底部已选摘要 */
+:is(.dev-dialog, .new-session-project-dialog) .dev-project-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+:is(.dev-dialog, .new-session-project-dialog) .dev-project-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid color-mix(in srgb, var(--foreground) 13%, var(--border));
+  border-radius: 8px;
+  background: var(--input-surface, var(--background));
+  color: var(--muted-foreground);
+  transition: border-color 120ms ease, box-shadow 120ms ease;
+}
+
+:is(.dev-dialog, .new-session-project-dialog) .dev-project-search:focus-within {
+  border-color: color-mix(in srgb, var(--foreground) 28%, var(--border));
+  box-shadow: none !important;
+}
+
+:is(.dev-dialog, .new-session-project-dialog) .dev-project-search > svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+
+:is(.dev-dialog, .new-session-project-dialog) .dev-project-search input[data-slot="input"] {
+  flex: 1 1 auto;
+  width: 100%;
+  min-width: 0;
+  height: 100%;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  font-size: 12.5px;
+}
+
+:is(.dev-dialog, .new-session-project-dialog) .dev-project-search input[data-slot="input"]:focus-visible {
+  outline: none !important;
+  box-shadow: none !important;
+  border: 0;
+}
+
+:is(.dev-dialog, .new-session-project-dialog) .g-project-list-frame {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--input-surface, var(--background));
+  overflow: hidden;
+}
+
+:is(.dev-dialog, .new-session-project-dialog) .g-project-options {
+  display: grid;
+  gap: 0;
+  margin: 0;
+  max-height: min(300px, 44dvh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+:is(.dev-dialog, .new-session-project-dialog) .g-project-option {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-height: 46px;
+  padding: 9px 14px;
+  border: 0;
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 72%, transparent);
+  border-radius: 0;
+  background: transparent;
+  cursor: pointer;
+  transition: background-color 110ms ease;
+}
+
+:is(.dev-dialog, .new-session-project-dialog) .g-project-option:last-child {
+  border-bottom: 0;
+}
+
+:is(.dev-dialog, .new-session-project-dialog) .g-project-option:hover {
+  background: color-mix(in srgb, var(--muted) 48%, transparent);
+}
+
+:is(.dev-dialog, .new-session-project-dialog) .g-project-option:has(input:focus-visible) {
+  outline: none;
+  box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--ring) 45%, transparent);
+}
+
+:is(.dev-dialog, .new-session-project-dialog) .g-project-option:has(input:checked),
+:is(.dev-dialog, .new-session-project-dialog) .g-project-option.is-selected {
+  background: color-mix(in srgb, var(--muted) 72%, transparent);
+  box-shadow: none;
+}
+
+:is(.dev-dialog, .new-session-project-dialog) .g-project-option > input.g-project-radio-native {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  border: 0;
+  opacity: 0;
+}
+
+:is(.dev-dialog, .new-session-project-dialog) .g-project-icon-glyph {
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+
+:is(.dev-dialog, .new-session-project-dialog) .g-project-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+:is(.dev-dialog, .new-session-project-dialog) .g-project-meta strong {
+  font-size: 13px;
+  font-weight: 550;
+  color: var(--foreground);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+:is(.dev-dialog, .new-session-project-dialog) .g-project-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--muted) 80%, transparent);
+  font-size: 11px;
+  color: var(--muted-foreground);
+  line-height: 1.5;
+}
+
+:is(.dev-dialog, .new-session-project-dialog) .g-project-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--muted-foreground);
+  opacity: 0.55;
+}
+
+:is(.dev-dialog, .new-session-project-dialog) .g-project-dot.is-ready {
+  background: #15804f;
+  opacity: 1;
+}
+
+:root[data-theme="dark"] :is(.dev-dialog, .new-session-project-dialog) .g-project-dot.is-ready {
+  background: #5dd39e;
+}
+
+:is(.dev-dialog, .new-session-project-dialog) .g-project-time {
+  flex: none;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted-foreground);
+  white-space: nowrap;
+}
+
+:is(.dev-dialog, .new-session-project-dialog) .g-project-check {
+  display: grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  flex: none;
+  color: var(--brand-accent, var(--foreground));
+}
+
+:is(.dev-dialog, .new-session-project-dialog) .g-project-check svg {
+  width: 14px;
+  height: 14px;
+  stroke-width: 2.4;
+}
+
+:is(.dev-dialog, .new-session-project-dialog) .dev-create-form-shell {
+  display: contents;
+}
+
+:is(.dev-dialog, .new-session-project-dialog) .dev-create-panel {
+  display: grid;
+  gap: 12px;
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--muted) 32%, var(--input-surface, var(--background)));
+}
+
+:is(.dev-dialog, .new-session-project-dialog) .dev-create-panel-head {
+  display: grid;
+  gap: 3px;
+}
+
+:is(.dev-dialog, .new-session-project-dialog) .dev-create-panel-head strong {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--foreground);
+}
+
+:is(.dev-dialog, .new-session-project-dialog) .dev-create-panel-head span {
+  font-size: 11.5px;
+  color: var(--muted-foreground);
+}
+
+/* Secret 引用卡片与列表 */
+.dev-dialog .dev-secret-list {
+  display: grid;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--input-surface, var(--background));
+}
+
+.dev-dialog .dev-secret-list .g-row {
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+}
+
+.dev-dialog .dev-secret-list .g-row:last-child {
+  border-bottom: 0;
+}
+
+.dev-dialog .dev-secret-form {
+  display: grid;
+  gap: 12px;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--muted) 30%, var(--input-surface, var(--background)));
+}
+
+.dev-dialog .g-inline-confirm {
+  margin: 0;
+  padding: 12px 14px;
+  border: 1px solid color-mix(in srgb, var(--destructive) 28%, var(--border));
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--destructive) 5%, var(--input-surface, var(--background)));
+}
+
+.dev-dialog .g-inline-confirm p {
+  margin: 0 0 10px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--foreground);
+}
+
+.dev-dialog .g-mcp-connections {
+  display: grid;
+  gap: 8px;
+}
+
+.dev-dialog .g-mcp-connection {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 11px 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--input-surface, var(--background));
+  color: var(--foreground);
+  font-size: 12.5px;
+  text-align: left;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.dev-dialog .g-mcp-connection:hover {
+  border-color: color-mix(in srgb, var(--foreground) 24%, var(--border));
+  background: var(--muted);
+}
+
+.dev-dialog .g-mcp-connection > svg:first-child {
+  width: 16px;
+  height: 16px;
+  color: var(--muted-foreground);
+}
+
+.dev-dialog .g-mcp-connection > span {
+  flex: 1;
+  min-width: 0;
+  font-weight: 500;
+}
+
+.dev-dialog .g-mcp-connection > small {
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--muted);
+  color: var(--muted-foreground);
+  font-size: 11px;
+}
+
+/* 4. 查找对话（命令面板风格） */
+.session-search-dialog[data-slot="dialog-content"] {
+  width: min(560px, calc(100vw - 28px));
+}
+
+.session-search-dialog .session-search-bar {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 0 12px;
+  height: 40px;
+  border: 1px solid color-mix(in srgb, var(--foreground) 16%, var(--border));
+  border-radius: 9px;
+  background: var(--input-surface, var(--background));
+  color: var(--muted-foreground);
+  transition: border-color 120ms ease, box-shadow 120ms ease;
+}
+
+.session-search-dialog .session-search-bar:focus-within {
+  border-color: color-mix(in srgb, var(--foreground) 28%, var(--border));
+  box-shadow: none !important;
+}
+
+.session-search-dialog .session-search-bar > svg {
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+}
+
+.session-search-dialog .session-search-bar input[data-slot="input"] {
+  flex: 1 1 auto;
+  width: 100%;
+  min-width: 0;
+  border: 0;
+  border-radius: 0;
+  height: 100%;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  box-shadow: none;
+  outline: none;
+}
+
+.session-search-dialog .session-search-bar input[data-slot="input"]:focus-visible {
+  border: 0;
+  box-shadow: none !important;
+  outline: none !important;
+}
+
+.session-search-dialog .session-search-results {
+  display: grid;
+  gap: 3px;
+  max-height: min(340px, 48dvh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.session-search-dialog .session-search-results > button {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 48px;
+  padding: 8px 11px;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  text-align: left;
+}
+
+.session-search-dialog .session-search-results > button.is-highlighted {
+  background: var(--muted);
+  border-color: color-mix(in srgb, var(--border) 80%, transparent);
+}
+
+.session-search-dialog .session-search-empty {
+  padding: 28px 12px;
+  text-align: center;
+  color: var(--muted-foreground);
+  font-size: 12px;
+}
+
+.session-search-dialog .session-search-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 22px;
+  border-top: 1px solid var(--border);
+  background: color-mix(in srgb, var(--muted) 45%, var(--input-surface, var(--background)));
+  color: var(--muted-foreground);
+  font-size: 11px;
+}
+
+.session-search-dialog .session-search-kbd {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.session-search-dialog .session-search-kbd kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 5px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--input-surface, var(--background));
+  color: var(--foreground);
+  font-family: var(--font-sans);
+  font-size: 10px;
+}
+
+/* 5. 侧栏会话弹窗 & 登录弹窗 & 子代理确认弹窗 */
+.session-sidebar-dialog form,
+.access-dialog form {
+  display: contents;
+}
+
+.session-sidebar-dialog .session-confirm-target {
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--muted) 36%, var(--input-surface, var(--background)));
+  display: grid;
+  gap: 4px;
+}
+
+.session-sidebar-dialog .session-confirm-target p {
+  margin: 0;
+  color: var(--muted-foreground);
+  font-size: 12px;
+}
+
+.session-sidebar-dialog .session-confirm-target strong {
+  margin: 0;
+  color: var(--foreground);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.sa-confirm .krim-dialog-body p {
+  margin: 0;
+  color: var(--muted-foreground);
+  font-size: 12.5px;
+  line-height: 1.65;
+}
+
+/* 6. 非主界面公共状态页（登录引导 / 加载 / 能力不可用） */
+.capability-page {
+  width: min(520px, 100%);
+  margin: clamp(32px, 10vh, 92px) auto;
+  padding: 28px 28px 26px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--input-surface, var(--background));
+  box-shadow: 0 1px 2px rgb(0 0 0 / 3%), 0 8px 24px -12px rgb(0 0 0 / 8%);
+  display: grid;
+  justify-items: start;
+  gap: 10px;
+}
+
+.capability-page .page-section-label {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--muted);
+  color: var(--muted-foreground);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.capability-page h2 {
+  margin: 2px 0 0;
+  font-size: 18px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  color: var(--foreground);
+}
+
+.capability-page p {
+  margin: 0;
+  color: var(--muted-foreground);
+  font-size: 12.5px;
+  line-height: 1.7;
+}
+
+.capability-page button[data-slot="button"] {
+  margin-top: 8px;
+}
+
+/* 7. 右侧对象详情栏（非主对话页） */
+.workbench-inspector {
+  gap: 14px;
+  padding: 16px;
+}
+
+.workbench-inspector .inspector-heading {
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.workbench-inspector .inspector-kicker {
+  font-size: 11px;
+  font-weight: 500;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted-foreground);
+}
+
+.workbench-inspector .inspector-section {
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--input-surface, var(--background));
+  gap: 8px;
+}
+
+.workbench-inspector .inspector-object-id {
+  display: block;
+  padding: 7px 9px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--muted);
+  font-size: 11.5px;
+}
+
+.workbench-inspector .inspector-workspaces li {
+  padding: 6px 8px;
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--muted) 55%, transparent);
+  color: var(--foreground);
+}
+
+.workbench-inspector .inspector-workspaces li > span:last-child {
+  color: var(--muted-foreground);
+  font-size: 11px;
+}
+
+/* 8. 旧版设置兜底页 */
+.settings-page {
+  max-width: 820px;
+  margin: 22px auto;
+  padding: 0;
+  display: grid;
+  gap: 16px;
+}
+
+.settings-page .settings-section {
+  padding: 18px 20px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--input-surface, var(--background));
+}
+
+/* 9. 统一自定义下拉选择器（KrimSelect）：柔和分层、精准垂直居中、替代原生刺眼弹窗 */
+.krim-select {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.krim-select-native {
+  position: absolute !important;
+  width: 1px !important;
+  height: 1px !important;
+  min-height: 0 !important;
+  padding: 0 !important;
+  margin: -1px !important;
+  overflow: hidden !important;
+  clip: rect(0 0 0 0) !important;
+  white-space: nowrap !important;
+  border: 0 !important;
+  pointer-events: none !important;
+  opacity: 0 !important;
+}
+
+.krim-select-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  height: 32px;
+  min-height: 32px;
+  padding: 0 10px 0 12px;
+  border: 1px solid color-mix(in srgb, var(--foreground) 12%, var(--border));
+  border-radius: 8px;
+  background: var(--input-surface, var(--background));
+  color: var(--foreground);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 4%);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 450;
+  line-height: 1;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease, box-shadow 120ms ease;
+}
+
+:root[data-theme="dark"] .krim-select-trigger {
+  background: color-mix(in srgb, var(--muted) 55%, #16191c);
+  border-color: color-mix(in srgb, var(--foreground) 14%, var(--border));
+  box-shadow: 0 1px 2px rgb(0 0 0 / 28%);
+}
+
+.krim-select.is-compact .krim-select-trigger {
+  height: 28px;
+  min-height: 28px;
+  padding: 0 8px 0 10px;
+  border-radius: 7px;
+  font-size: 11.5px;
+  gap: 6px;
+}
+
+.krim-select-trigger:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--foreground) 22%, var(--border));
+  background: color-mix(in srgb, var(--muted) 42%, var(--input-surface, var(--background)));
+}
+
+.krim-select.is-open .krim-select-trigger,
+.krim-select-trigger:focus-visible {
+  outline: none !important;
+  border-color: color-mix(in srgb, var(--foreground) 28%, var(--border));
+  box-shadow: 0 1px 2px rgb(0 0 0 / 5%);
+}
+
+.krim-select-trigger:disabled {
+  opacity: 0.48;
+  cursor: default;
+  box-shadow: none;
+}
+
+.krim-select-value {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  line-height: 1.3;
+}
+
+.krim-select-chevron {
+  width: 13px;
+  height: 13px;
+  flex: none;
+  color: var(--muted-foreground);
+  transition: transform 140ms ease, color 120ms ease;
+}
+
+.krim-select.is-open .krim-select-chevron {
+  transform: rotate(180deg);
+  color: var(--foreground);
+}
+
+.krim-select-menu {
+  position: fixed;
+  z-index: 95;
+  display: grid;
+  gap: 2px;
+  max-width: min(360px, calc(100vw - 16px));
+  max-height: min(296px, calc(100dvh - 24px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 5px;
+  border: 1px solid color-mix(in srgb, var(--foreground) 11%, var(--border));
+  border-radius: 10px;
+  background: var(--input-surface, var(--background));
+  color: var(--foreground);
+  box-shadow:
+    0 14px 36px -8px rgb(0 0 0 / 18%),
+    0 2px 8px -2px rgb(0 0 0 / 7%);
+  font: 12px/1.4 var(--font-sans);
+}
+
+:root[data-theme="dark"] .krim-select-menu {
+  background: #1c2024;
+  border-color: color-mix(in srgb, var(--foreground) 14%, var(--border));
+  box-shadow:
+    0 18px 42px -8px rgb(0 0 0 / 60%),
+    0 0 0 1px rgb(255 255 255 / 4%);
+}
+
+.krim-select-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  min-height: 32px;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--foreground);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 100ms ease, color 100ms ease;
+}
+
+.krim-select-option:hover:not(:disabled),
+.krim-select-option.is-highlighted:not(:disabled) {
+  background: color-mix(in srgb, var(--muted) 75%, transparent);
+}
+
+.krim-select-option.is-selected {
+  background: color-mix(in srgb, var(--muted) 65%, transparent);
+  font-weight: 550;
+}
+
+.krim-select-option:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.krim-select-option-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.krim-select-check {
+  width: 13px;
+  height: 13px;
+  flex: none;
+  color: var(--brand-accent, var(--foreground));
+}
+
+/* 工作区选择器（侧栏与顶栏） */
+.workbench-workspace-select.krim-select {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  height: auto;
+  min-height: 0;
+  max-width: 196px;
+}
+
+.chat-workspace-select .krim-select {
+  width: 100%;
+}
+
+.account-select-wrap.krim-select {
+  min-width: 112px;
+}
+
+.account-pagination-controls .account-select-wrap.krim-select {
+  min-width: 96px;
+}
+
+.account-pagination-controls .account-select-wrap .krim-select-trigger {
+  height: 28px;
+  min-height: 28px;
+  padding: 0 8px 0 10px;
+  font-size: 11.5px;
+}
+
+/* 10. 全局统一语义彩色图标（纯图标线条着色，无彩色方块底色，全站同类图标严格同色） */
+:root {
+  --ic-folder: #c97316;
+  --ic-terminal: #15804f;
+  --ic-globe: #0e78b5;
+  --ic-shield: #3b5bdb;
+  --ic-key: #c93b5a;
+  --ic-cpu: #7048c6;
+  --ic-create: #c45735;
+  --ic-search: #2f66b8;
+  --ic-settings: #6350c4;
+  --ic-trace: #0d838a;
+  --ic-database: #4257c9;
+  --ic-eval: #a33b7e;
+  --ic-download: #127d6e;
+  --ic-file-code: #2f66b8;
+  --ic-file-text: #7048c6;
+  --ic-user: #44589c;
+}
+
+:root[data-theme="dark"] {
+  --ic-folder: #f0b35c;
+  --ic-terminal: #5dd39e;
+  --ic-globe: #6ac4f5;
+  --ic-shield: #8ba7ff;
+  --ic-key: #f48aa0;
+  --ic-cpu: #b698ff;
+  --ic-create: #eb9275;
+  --ic-search: #7eabfa;
+  --ic-settings: #a999f7;
+  --ic-trace: #5cced4;
+  --ic-database: #8ea0fa;
+  --ic-eval: #e386c0;
+  --ic-download: #60d0bf;
+  --ic-file-code: #7eabfa;
+  --ic-file-text: #b698ff;
+  --ic-user: #8da3e8;
+}
+
+/* 统一作用于侧栏、引导卡片、顶栏、底部控制芯片、右侧开发栏、弹出菜单与弹窗标题 */
+:is(.app-sidebar, .chat-empty-guide, .chat-toolbar, .chat-controls, .g-info, .popover-menu, [data-slot="dialog-content"]) svg.lucide-folder,
+:is(.app-sidebar, .chat-empty-guide, .chat-toolbar, .chat-controls, .g-info, .popover-menu, [data-slot="dialog-content"]) svg.lucide-folder-open {
+  color: var(--ic-folder) !important;
+}
+
+:is(.app-sidebar, .chat-empty-guide, .chat-toolbar, .chat-controls, .g-info, .popover-menu, [data-slot="dialog-content"]) svg.lucide-terminal,
+:is(.app-sidebar, .chat-empty-guide, .chat-toolbar, .chat-controls, .g-info, .popover-menu, [data-slot="dialog-content"]) svg.lucide-code-xml {
+  color: var(--ic-terminal) !important;
+}
+
+:is(.app-sidebar, .chat-empty-guide, .chat-toolbar, .chat-controls, .g-info, .popover-menu, [data-slot="dialog-content"]) svg.lucide-globe {
+  color: var(--ic-globe) !important;
+}
+
+:is(.app-sidebar, .chat-empty-guide, .chat-toolbar, .chat-controls, .g-info, .popover-menu, [data-slot="dialog-content"]) svg.lucide-shield {
+  color: var(--ic-shield) !important;
+}
+
+:is(.app-sidebar, .chat-empty-guide, .chat-toolbar, .chat-controls, .g-info, .popover-menu, [data-slot="dialog-content"]) svg.lucide-key-round {
+  color: var(--ic-key) !important;
+}
+
+:is(.app-sidebar, .chat-empty-guide, .chat-toolbar, .chat-controls, .g-info, .popover-menu, [data-slot="dialog-content"]) svg.lucide-cpu {
+  color: var(--ic-cpu) !important;
+}
+
+:is(.app-sidebar, .chat-empty-guide, .chat-toolbar, .chat-controls, .g-info, .popover-menu, [data-slot="dialog-content"]) svg.lucide-square-pen,
+:is(.app-sidebar, .chat-empty-guide, .chat-toolbar, .chat-controls, .g-info, .popover-menu, [data-slot="dialog-content"]) svg.lucide-square-plus {
+  color: var(--ic-create) !important;
+}
+
+:is(.app-sidebar, .chat-empty-guide, .chat-toolbar, .chat-controls, .g-info, .popover-menu, [data-slot="dialog-content"]) svg.lucide-search {
+  color: var(--ic-search) !important;
+}
+
+:is(.app-sidebar, .chat-empty-guide, .chat-toolbar, .chat-controls, .g-info, .popover-menu, [data-slot="dialog-content"]) svg.lucide-settings-2 {
+  color: var(--ic-settings) !important;
+}
+
+:is(.app-sidebar, .chat-empty-guide, .chat-toolbar, .chat-controls, .g-info, .popover-menu, [data-slot="dialog-content"]) svg.lucide-eye,
+:is(.app-sidebar, .chat-empty-guide, .chat-toolbar, .chat-controls, .g-info, .popover-menu, [data-slot="dialog-content"]) svg.lucide-activity {
+  color: var(--ic-trace) !important;
+}
+
+:is(.app-sidebar, .chat-empty-guide, .chat-toolbar, .chat-controls, .g-info, .popover-menu, [data-slot="dialog-content"]) svg.lucide-database {
+  color: var(--ic-database) !important;
+}
+
+:is(.app-sidebar, .chat-empty-guide, .chat-toolbar, .chat-controls, .g-info, .popover-menu, [data-slot="dialog-content"]) svg.lucide-flask-conical {
+  color: var(--ic-eval) !important;
+}
+
+:is(.app-sidebar, .chat-empty-guide, .chat-toolbar, .chat-controls, .g-info, .popover-menu, [data-slot="dialog-content"]) svg.lucide-download {
+  color: var(--ic-download) !important;
+}
+
+:is(.app-sidebar, .chat-empty-guide, .chat-toolbar, .chat-controls, .g-info, .popover-menu, [data-slot="dialog-content"]) svg.lucide-file-code {
+  color: var(--ic-file-code) !important;
+}
+
+:is(.app-sidebar, .chat-empty-guide, .chat-toolbar, .chat-controls, .g-info, .popover-menu, [data-slot="dialog-content"]) svg.lucide-file-text {
+  color: var(--ic-file-text) !important;
+}
+
+:is(.app-sidebar, .popover-menu) svg.lucide-user-round,
+:is(.app-sidebar, .popover-menu) svg.lucide-users {
+  color: var(--ic-user) !important;
+}
+
+:is(.app-sidebar, .popover-menu) svg.lucide-log-out {
+  color: var(--destructive) !important;
+}
+
+/* 新任务空态引导卡片图标：柔和同色系浅底、细描边与轻彩色环境阴影 */
+.workbench-shell .chat-empty-guide .empty-setup-card {
+  gap: 12px;
+}
+
+.workbench-shell .chat-empty-guide .empty-setup-icon {
+  width: 34px;
+  height: 34px;
+  margin-top: 2px;
+  border-radius: 9px;
+  background: var(--muted);
+  border: 1px solid color-mix(in srgb, var(--foreground) 7%, transparent);
+  box-shadow: 0 2px 8px -2px rgb(0 0 0 / 8%);
+}
+
+.workbench-shell .chat-empty-guide .empty-setup-icon:has(svg.lucide-folder) {
+  background: color-mix(in srgb, var(--ic-folder) 11%, var(--input-surface, var(--background)));
+  border-color: color-mix(in srgb, var(--ic-folder) 20%, transparent);
+  box-shadow:
+    0 4px 12px -3px color-mix(in srgb, var(--ic-folder) 26%, transparent),
+    inset 0 1px 0 rgb(255 255 255 / 50%);
+}
+
+.workbench-shell .chat-empty-guide .empty-setup-icon:has(svg.lucide-terminal) {
+  background: color-mix(in srgb, var(--ic-terminal) 11%, var(--input-surface, var(--background)));
+  border-color: color-mix(in srgb, var(--ic-terminal) 20%, transparent);
+  box-shadow:
+    0 4px 12px -3px color-mix(in srgb, var(--ic-terminal) 26%, transparent),
+    inset 0 1px 0 rgb(255 255 255 / 50%);
+}
+
+:root[data-theme="dark"] .workbench-shell .chat-empty-guide .empty-setup-icon:has(svg.lucide-folder) {
+  background: color-mix(in srgb, var(--ic-folder) 15%, var(--input-surface, #181b1e));
+  border-color: color-mix(in srgb, var(--ic-folder) 26%, transparent);
+  box-shadow:
+    0 4px 14px -3px color-mix(in srgb, var(--ic-folder) 30%, transparent),
+    inset 0 1px 0 rgb(255 255 255 / 8%);
+}
+
+:root[data-theme="dark"] .workbench-shell .chat-empty-guide .empty-setup-icon:has(svg.lucide-terminal) {
+  background: color-mix(in srgb, var(--ic-terminal) 15%, var(--input-surface, #181b1e));
+  border-color: color-mix(in srgb, var(--ic-terminal) 26%, transparent);
+  box-shadow:
+    0 4px 14px -3px color-mix(in srgb, var(--ic-terminal) 30%, transparent),
+    inset 0 1px 0 rgb(255 255 255 / 8%);
+}
+
+.workbench-shell .chat-empty-guide .empty-setup-icon svg {
+  width: 17px;
+  height: 17px;
+}
+
+/* 右侧开发信息栏（.g-info）：干净纯色图标 + 胶囊状态 + 精简密度 */
+.g-info {
+  padding-inline: 14px 12px;
+}
+
+.g-info .g-info-head h2 {
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--muted-foreground);
+}
+
+.g-info .g-environment-body {
+  gap: 2px;
+  padding-top: 7px;
+}
+
+.g-info .g-env-row,
+.g-info .g-output-row {
+  min-height: 31px;
+  padding: 5px 7px;
+  margin-inline: -7px;
+  width: calc(100% + 14px);
+  border-radius: 7px;
+  gap: 9px;
+  transition: background-color 120ms ease;
+}
+
+.g-info .g-env-row > svg,
+.g-info .g-output-row > svg {
+  width: 15px;
+  height: 15px;
+  padding: 0;
+  background: transparent;
+  border-radius: 0;
+  flex-shrink: 0;
+}
+
+.g-info .g-env-value {
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--muted) 72%, transparent);
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--muted-foreground);
+}
+
+.g-info .g-env-row:has(.g-state-mini.ready) .g-env-value {
+  background: color-mix(in srgb, var(--ic-terminal) 12%, transparent);
+  color: var(--ic-terminal);
+  font-weight: 500;
+}
+
+.g-info .g-context-empty-track {
+  height: 5px;
+  border-radius: 999px;
+  background: var(--muted);
+  overflow: hidden;
+  margin: 6px 0 6px;
+}
+
+.g-info .g-context-empty-track > span {
+  display: block;
+  width: 0%;
+  height: 100%;
+}
+
+.g-info .g-context-end {
+  margin-top: 10px;
+  padding-top: 9px;
+}
+
+.g-info .g-detail > summary .g-detail-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--muted);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.g-info .g-info-section.outputs {
+  gap: 2px;
+}
+
+.g-info .g-info-section.outputs .g-info-head {
+  margin-bottom: 4px;
+}
+
+/* 11. 移动端弹窗适配 */
+/* 防止触屏设备 / 全局媒体查询把紧凑下拉框强行拉高导致文字偏顶 */
+.mp-select select {
+  height: 30px;
+  min-height: 30px;
+  line-height: 28px;
+}
+.mp-level-row .mp-select select {
+  height: 28px;
+  min-height: 28px;
+  line-height: 26px;
+}
+.account-select-wrap select {
+  height: 34px;
+  min-height: 34px;
+  line-height: 32px;
+}
+.account-pagination-controls .account-select-wrap select {
+  height: 28px;
+  min-height: 28px;
+  line-height: 26px;
+}
+.chat-workspace-select select,
+.workbench-workspace-select {
+  height: 30px;
+  min-height: 30px;
+  line-height: 28px;
+}
+
+@media (max-width: 480px) {
+  [data-slot="dialog-content"]:not(.mobile-drawer-content):not(.mobile-inspector-content):not(.collab-dialog):not(.mp-dialog):not(.scoped-child-dialog) {
+    width: calc(100vw - 20px);
+    max-width: calc(100vw - 20px);
+    padding: 0;
+    border-radius: 12px;
+  }
+
+  [data-slot="dialog-content"]:not(.mobile-drawer-content):not(.mobile-inspector-content):not(.collab-dialog):not(.mp-dialog):not(.scoped-child-dialog) > [data-slot="dialog-header"] {
+    padding: 15px 44px 12px 16px;
+  }
+
+  .krim-dialog-body {
+    padding: 14px 16px;
+  }
+
+  .krim-dialog-footer,
+  :is(.dev-dialog, .new-session-project-dialog) .dev-dialog-footer,
+  :is(.session-sidebar-dialog, .session-project-permission-dialog, .access-dialog, .sa-confirm) .dialog-actions {
+    padding: 10px 16px;
+  }
+
+  :is(.session-sidebar-dialog, .session-project-permission-dialog, .access-dialog, .sa-confirm) .dialog-actions > button {
+    width: auto;
+  }
+
+  :is(.dev-dialog, .session-project-permission-dialog) :is(.g-description-list, .g-source-details, .session-project-permission-grid) {
+    grid-template-columns: 82px minmax(0, 1fr);
+  }
+
+  .capability-page {
+    padding: 20px 18px;
+  }
+}
