@@ -38,6 +38,7 @@ jobs:
           src/krim_agent/account_mcp/service.py
           src/krim_agent/agent_sdk/response.py
           src/krim_agent/api/boundary.py
+          src/krim_agent/api/errors.py
           src/krim_agent/api/observations.py
           src/krim_agent/api/server.py
           src/krim_agent/api/web.py
@@ -78,6 +79,7 @@ jobs:
           tests/core/test_phase2_optimizations.py
           tests/core/test_composition_refactor.py
           tests/core/test_workspace_isolation_layer.py
+          tests/core/test_batch1_stability_and_errors.py
           tests/core/test_observability_o0_and_eval_e0.py
           tests/core/test_model_gateway_settings.py
           tests/core/test_model_gateway_api.py::test_missing_vault_returns_specific_service_error_without_saving

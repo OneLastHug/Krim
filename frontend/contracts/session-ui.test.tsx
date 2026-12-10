@@ -256,7 +256,7 @@ test("身份GET失败后刷新只读恢复且零POST", async () => {
   let reject = true;
   override = path => path === "/v2/me" && reject ? json({ error: { code: "execution_error" } }, 503) : undefined;
   await act(async () => root.render(<StrictMode><App /></StrictMode>));
-  await until(() => expect(container.textContent).toContain("读取失败，请刷新"));
+  await until(() => expect(container.textContent).toContain("服务端内部执行异常"));
   reject = false;
   await act(async () => (document.querySelector('[aria-label="刷新对话"]') as HTMLButtonElement).click());
   await until(() => expect(createButton().disabled).toBe(false));

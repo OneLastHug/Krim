@@ -80,6 +80,7 @@ def project_facts(snapshot: RunSnapshot) -> RunFacts:
         )
     )
     total: dict[str, JsonValue] | None = None
+    observed: dict[str, JsonValue] | None = None
     if usages:
         total = {
             key: sum(cast(int, getattr(usage, key)) for usage, _ in usages.values())
@@ -87,6 +88,16 @@ def project_facts(snapshot: RunSnapshot) -> RunFacts:
             else None
             for key in ("input_tokens", "output_tokens", "total_tokens")
         }
+        if not complete:
+            partial: dict[str, JsonValue] = {"steps": len(usages)}
+            for key in ("input_tokens", "output_tokens", "total_tokens"):
+                values = [
+                    cast(int, getattr(usage, key))
+                    for usage, _ in usages.values()
+                    if getattr(usage, key) is not None
+                ]
+                partial[key] = sum(values) if values else None
+            observed = partial
     return RunFacts(
         run=snapshot.run,
         text=text,
@@ -95,4 +106,5 @@ def project_facts(snapshot: RunSnapshot) -> RunFacts:
         events=list(snapshot.events),
         token_usage=total,
         usage_complete=complete,
+        observed_token_usage=observed,
     )

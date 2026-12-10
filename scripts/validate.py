@@ -19,6 +19,7 @@ CI_TESTS = (
     "tests/core/test_phase2_optimizations.py",
     "tests/core/test_composition_refactor.py",
     "tests/core/test_workspace_isolation_layer.py",
+    "tests/core/test_batch1_stability_and_errors.py",
     "tests/core/test_observability_o0_and_eval_e0.py",
     "tests/core/test_storage.py",
     "tests/coding_agent/test_external_acceptance.py",

@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import logging
 import secrets
 import time
+import traceback
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -982,7 +984,17 @@ class RunService:
             except ServiceError as error:
                 status = "aborted" if error.code == "cancelled" else "failed"
                 code = error.code
-            except Exception:
+            except Exception as error:
+                logging.getLogger(__name__).error(
+                    "Run failed with unhandled %s: run_id=%s frames=%s",
+                    type(error).__name__,
+                    run.id,
+                    [
+                        (frame.f_code.co_filename.rsplit("/", 1)[-1].rsplit("\\", 1)[-1],
+                         frame.f_code.co_name, line)
+                        for frame, line in traceback.walk_tb(error.__traceback__)
+                    ][-12:],
+                )
                 status, code = "failed", "execution_error"
             finally:
                 if run_tools is not None:

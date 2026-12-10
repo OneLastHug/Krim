@@ -36,6 +36,7 @@ from krim_agent.security import PrincipalContext
 from krim_agent.tools.runtime import ToolRuntimeConfig
 
 from .boundary import LocalBoundary
+from .errors import format_service_error, format_validation_error
 from .web import mount_browser_ui
 
 
@@ -183,14 +184,14 @@ def create_app(
     @app.exception_handler(ServiceError)
     async def service_error(_request: Request, error: ServiceError) -> JSONResponse:
         return JSONResponse(
-            {"error": {"code": error.code, "message": "请求未完成，请检查操作及运行状态。"}},
+            format_service_error(error),
             status_code=error.status,
         )
 
     @app.exception_handler(RequestValidationError)
-    async def validation_error(_request: Request, _error: RequestValidationError) -> JSONResponse:
+    async def validation_error(_request: Request, error: RequestValidationError) -> JSONResponse:
         return JSONResponse(
-            {"error": {"code": "invalid_input", "message": "输入不符合此接口要求。"}},
+            format_validation_error(error),
             status_code=422,
         )
 

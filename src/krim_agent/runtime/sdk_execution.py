@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import traceback
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, cast
@@ -288,11 +290,26 @@ async def execute_sdk(plan: SDKExecutionPlan) -> ProbeResult:
         cause = first(group)
         if isinstance(cause, (ServiceError, asyncio.CancelledError, TimeoutError)):
             raise cause from None
+        logging.getLogger(__name__).error(
+            "SDK execution failed with unhandled %s: run_id=%s frames=%s",
+            type(cause).__name__,
+            plan.run_id,
+            [
+                (frame.f_code.co_filename.rsplit("/", 1)[-1].rsplit("\\", 1)[-1],
+                 frame.f_code.co_name, line)
+                for frame, line in traceback.walk_tb(cause.__traceback__)
+            ][-12:],
+        )
         raise ServiceError("execution_error") from None
 
     if result.status == "awaiting":
         raise Parked()
     if result.status not in {"completed", "host_completed"}:
+        logging.getLogger(__name__).error(
+            "SDK execution returned unexpected status=%s run_id=%s",
+            result.status,
+            plan.run_id,
+        )
         raise ServiceError("execution_error")
     plan.check()
     if plan.on_completed is not None:

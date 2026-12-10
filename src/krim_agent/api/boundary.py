@@ -17,6 +17,7 @@ from krim_agent.config import Settings
 from krim_agent.contracts import ServiceError, parse_json
 from krim_agent.security import LOCAL, AccessPolicy
 
+from .errors import format_service_error
 from .web import PUBLIC_UI_PATHS
 
 logger = logging.getLogger(__name__)
@@ -133,7 +134,7 @@ class LocalBoundary:
 
         async def reject(code: str, status: int) -> None:
             await JSONResponse(
-                {"error": {"code": code, "message": "请求未完成，请检查操作及运行状态。"}},
+                format_service_error(ServiceError(code, status)),
                 status_code=status,
             )(scope, receive, send)
 

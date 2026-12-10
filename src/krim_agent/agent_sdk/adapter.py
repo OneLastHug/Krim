@@ -141,9 +141,12 @@ class _Entry:
     predecessors: tuple[asyncio.Event, ...] = ()
     input_request: dict[str, Any] | None = None
     startup_gate: asyncio.Lock | None = None
+    slot_held: bool = False
     input_error: dict[str, JsonValue] | None = None
     # 会话启动闸门：ordered() 在最新判定前获取；execute() 移交 StartupHandoff
     # 后置 None，executor 在 entered 边界释放。停靠/异常路径由 ordered() 兜底。
+    # 锁序不变量：永远先获取 _ExecutionSlots 槽位再获取 startup_gate，绝不持有
+    # startup_gate 时等待 slots.enter()，彻底避免并发 AB-BA 死锁。
 
 
 class _ExecutionSlots:
@@ -256,6 +259,13 @@ class _OrderedAgent(ai.Agent):
                         tool_call_id=part.tool_call_id,
                         tool_name=part.tool_name,
                     )
+                if (
+                    owner._slots is not None
+                    and part.cached_result is None
+                    and entry.admission.decision == "allow"
+                ):
+                    await owner._slots.enter(entry, owner.check_stop)
+                    entry.slot_held = True
                 startup_gate = owner.dispatch_gate()
                 if startup_gate is not None and part.cached_result is None:
                     # 会话启动闸门：与模式CAS提交同锁排序，覆盖最新判定重读、
@@ -296,6 +306,16 @@ class _OrderedAgent(ai.Agent):
                             code=None if approval.granted else "approval_denied",
                         )
                         if approval.granted:
+                            if owner._slots is not None and not entry.slot_held:
+                                # 保持单调锁序：先释放 startup_gate 再等待槽位，避免 AB-BA 死锁。
+                                held_lock, entry.startup_gate = entry.startup_gate, None
+                                if held_lock is not None:
+                                    held_lock.release()
+                                await owner._slots.enter(entry, owner.check_stop)
+                                entry.slot_held = True
+                                if startup_gate is not None:
+                                    await startup_gate.acquire()
+                                    entry.startup_gate = startup_gate
                             # 批准回程不覆盖新权限：放行前按当前项目访问重验，
                             # 停靠期间撤权时该调用以 deny 落账，不重放副作用。
                             entry.admission = await owner.revalidate(
@@ -347,7 +367,11 @@ class _OrderedAgent(ai.Agent):
                         startup_lock.release()
             finally:
                 if owner._slots is not None:
-                    await settled(owner._slots.skip(entry))
+                    if entry.slot_held:
+                        entry.slot_held = False
+                        await settled(owner._slots.leave(entry))
+                    else:
+                        await settled(owner._slots.skip(entry))
                 entry.gate.set()
 
         # The SDK runner deduplicates by this id *within this run only*.
@@ -870,11 +894,21 @@ class SDKAdapter:
             await self.check_stop()
             return observation.model_dump(mode="json")
         slots = self._slots
-        needs_slot = entry.admission.decision != "deny"
+        acquired_here = False
+        needs_slot = entry.admission.decision != "deny" and not entry.slot_held
         if needs_slot:
             if slots is None:
                 raise ValueError("tool execution has no response admission gate")
+            # 兜底防御：直接调用 execute() 时若持有 startup_gate，先释放再等槽位。
+            reacquire_lock: asyncio.Lock | None = None
+            if handoff is not None and handoff.gate is not None:
+                reacquire_lock, handoff.gate = handoff.gate, None
+                reacquire_lock.release()
             await slots.enter(entry, self.check_stop)
+            acquired_here = True
+            if reacquire_lock is not None:
+                await reacquire_lock.acquire()
+                handoff = StartupHandoff(reacquire_lock)
         token = CURRENT_OPERATION.set(identity)
         try:
             await self.check_stop()
@@ -902,13 +936,13 @@ class SDKAdapter:
         finally:
             CURRENT_OPERATION.reset(token)
             try:
-                if needs_slot and slots is not None:
-                    await settled(slots.leave(entry))
-            finally:
                 if handoff is not None and handoff.gate is not None:
                     # executor 未到达 entered 边界（lookup 短路/前置异常）：兜底释放。
                     unreleased, handoff.gate = handoff.gate, None
                     unreleased.release()
+            finally:
+                if acquired_here and slots is not None:
+                    await settled(slots.leave(entry))
         # Existing RunStore tool_end is the result record; the C0 receipt stores
         # only its reference. A crash before this receipt leaves accepted/unknown,
         # which lookup will not dispatch again.

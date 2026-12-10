@@ -340,7 +340,7 @@ async def build_development_runtime(
         application = get_application()
         collaboration = application.collaboration if application is not None else None
         if collaboration is None:
-            raise ServiceError("workspace_contract_required")
+            return {}
         recovery = await collaboration.workspace_recovery.start(run_id)
         if recovery is not None:
             return await collaboration.workspace_recovery.facts(run_id)
