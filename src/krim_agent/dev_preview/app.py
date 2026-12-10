@@ -13,7 +13,7 @@ from urllib.parse import parse_qs
 
 import httpx
 from starlette.requests import Request
-from starlette.responses import JSONResponse, RedirectResponse
+from starlette.responses import HTMLResponse, JSONResponse
 from starlette.types import Message, Receive, Scope, Send
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
@@ -212,14 +212,18 @@ class PreviewApp:
         token = secrets.token_urlsafe(32)
         session = BrowserGrant(preview_id, grant.principal, self.clock() + self.session_seconds)
         await self.credentials.put_session(digest(token), session)
-        response = RedirectResponse(
-            "/",
-            status_code=303,
+        nonce = secrets.token_urlsafe(18)
+        response = HTMLResponse(
+            '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
+            '<title>正在打开预览</title></head><body>'
+            f'<script nonce="{nonce}">window.location.replace("/");</script>'
+            '<noscript><a href="/">继续打开预览</a></noscript></body></html>',
             headers={
                 "cache-control": "no-store",
                 "referrer-policy": "no-referrer",
                 "content-security-policy": (
-                    "default-src 'none'; frame-ancestors "
+                    "default-src 'none'; base-uri 'none'; form-action 'none'; "
+                    f"script-src 'nonce-{nonce}'; frame-ancestors "
                     + (self.origins.control_origin
                        if self.origins.allow_same_site_subdomains else "'none'")
                 ),

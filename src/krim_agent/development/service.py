@@ -173,9 +173,21 @@ class ShellInput(StrictModel):
                      "use '.' for the root, never '/workspace'."),
     )
     pty: bool = False
-    lifecycle: Literal["run", "project_service"] = "run"
-    timeout_seconds: float | None = Field(default=None, gt=0)
-    wait_seconds: float = Field(default=1.0, ge=0, le=20)
+    lifecycle: Literal["run", "project_service"] = Field(
+        default="run", description="Use project_service for a user-requested preview server.",
+    )
+    timeout_seconds: float | None = Field(
+        default=None, gt=0,
+        description=("Hard lifetime of the entire command/container; expiry kills the service "
+                     "and invalidates its preview. For a persistent preview omit this or use null, "
+                     "unless a bounded lifetime is explicitly needed. Secret references still "
+                     "require a finite lifetime. This is not the startup wait."),
+    )
+    wait_seconds: float = Field(
+        default=1.0, ge=0, le=20,
+        description=("How long this tool call waits for initial output/status before returning. "
+                     "A running process continues afterward; this does not limit its lifetime."),
+    )
     download_policy: str | None = Field(
         default=None, min_length=1, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
     )
@@ -1347,10 +1359,13 @@ class DevelopmentService:
             request = await self._command(scope, values, identity, approval)
             await self.repositories.operations.bind_command(identity, request)
             if isinstance(parameters, ShellInput):
-                from krim_agent.development.output import shell_receipt
+                from krim_agent.development.output import service_lifetime, shell_receipt
 
                 command_handle = await self.terminal.submit(request)
-                return await shell_receipt(command_handle, self.terminal.read_output)
+                receipt = await shell_receipt(command_handle, self.terminal.read_output)
+                if request.lifecycle == "project_service":
+                    receipt["service_lifetime"] = service_lifetime(request)
+                return receipt
             # Terminal admission owns the once-only stdin send. An existing or
             # uncertain process is inspected, never given the body a second time.
             command_handle = await self.terminal.submit(
@@ -1499,10 +1514,32 @@ class DevelopmentService:
                 expected_environment.environment_id, expected_environment.generation,
             ) or registered.handle.ownership.session_id != scope.ownership.session_id:
                 raise ServiceError("permission_denied", 403)
-            handle = await self.register_preview(
-                scope.actor, scope.environment.project_id, parameters.process_id,
-                parameters.port, request_key=identity.operation_id,
-            )
+            try:
+                handle = await self.register_preview(
+                    scope.actor, scope.environment.project_id, parameters.process_id,
+                    parameters.port, request_key=identity.operation_id,
+                )
+            except ServiceError as error:
+                if error.code not in {
+                    "preview_inactive", "preview_not_ready", "preview_route_unavailable",
+                    "preview_route_invalidated", "preview_route_capacity",
+                }:
+                    raise
+                from krim_agent.development.output import service_lifetime
+
+                observed = await self.terminal.inspect(registered.handle)
+                scope.check()
+                return {
+                    "ok": False, "code": error.code,
+                    "process": observed.model_dump(mode="json"),
+                    "service_lifetime": service_lifetime(registered.request),
+                    "next_action": "No usable preview is confirmed. Inspect process_status and "
+                    "read_output for this original process. If it exited, start a new "
+                    "project_service with the intended lifetime and register the new process. "
+                    "Use wait_seconds for startup waiting; timeout_seconds kills the service "
+                    "when it expires. Do not replay an unknown launch or publish access_path "
+                    "as a public GET link.",
+                }
             return cast(JsonValue, handle.model_dump(mode="json"))
         if isinstance(parameters, PreviewInput):
             try:
@@ -1874,6 +1911,10 @@ class DevelopmentService:
                 "Approved project downloads are bound by the host; use network=offline to opt out. "
                 "read_output to read logs. Use write/edit for file changes; project_service "
                 "retains explicitly requested services and their project resource lease. "
+                "For a persistent preview use lifecycle=project_service and omit timeout_seconds "
+                "(null); use wait_seconds for startup waiting. An explicit timeout_seconds is "
+                "a hard service lifetime and kills it even after preview registration. "
+                "Secret references require an explicit finite lifetime; never remove that bound. "
                 "Finish file changes and workspace checks before starting a persistent service. "
                 "While it runs, use process_status/read_output/preview_status; stop that service "
                 "before conflicting file or shell operations. Each command has its own container: "
@@ -1910,6 +1951,9 @@ class DevelopmentService:
             specs.extend([
                 ("preview_register", PreviewRegisterInput, "write",
                  "Register a running project_service port for an authorized preview. "
+                 "Registration does not extend the service's hard timeout. Check the returned "
+                 "ok/code/process facts and use preview_status until ready "
+                 "before claiming success. "
                  "Use the product preview UI; access_path is a POST API, not a public GET link."),
                 ("preview_status", PreviewStatusInput, "read",
                  "Inspect or wait for an authorized preview; returns no browser ticket."),

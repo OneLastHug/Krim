@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import re
 import socket
 import time
 from contextlib import asynccontextmanager
@@ -333,7 +334,8 @@ async def login(rig, client):
         data={"ticket": bootstrap.ticket},
         headers={"origin": rig.origins.control_origin},
     )
-    assert response.status_code == 303
+    assert response.status_code == 200
+    assert 'window.location.replace("/")' in response.text
     return response
 
 
@@ -357,7 +359,9 @@ async def test_ticket_single_use_host_bound_and_cookie_scope(rig):
             data={"ticket": bootstrap.ticket},
             headers={"origin": rig.origins.control_origin},
         )
-        assert response.status_code == 303 and response.headers["location"] == "/"
+        assert response.status_code == 200 and "location" not in response.headers
+        assert 'window.location.replace("/")' in response.text
+        assert bootstrap.ticket not in response.text
         cookie = response.headers["set-cookie"]
         assert "Secure" in cookie and "HttpOnly" in cookie and "Domain=" not in cookie
         assert bootstrap.ticket not in cookie
@@ -368,6 +372,44 @@ async def test_ticket_single_use_host_bound_and_cookie_scope(rig):
         )
         assert replay.status_code == 401
         assert bootstrap.ticket not in repr(bootstrap)
+
+
+async def test_bootstrap_landing_starts_a_new_same_origin_login_navigation(same_site_rig):
+    rig = same_site_rig
+    seen = []
+
+    async def upstream(request):
+        seen.append(request.url.path)
+        if request.url.path == "/":
+            return httpx.Response(302, headers={"location": "/login?next=%2F"})
+        return httpx.Response(200, text="login page")
+
+    rig.routes.transport = httpx.MockTransport(upstream)
+    async with client_for(rig) as client:
+        bootstrap = await rig.app.issue_bootstrap("preview", rig.principal)
+        landing = await client.post(BOOTSTRAP_PATH, data={"ticket": bootstrap.ticket}, headers={
+            "origin": rig.origins.control_origin, "sec-fetch-site": "same-site",
+            "sec-fetch-mode": "navigate", "sec-fetch-dest": "iframe",
+        })
+        assert landing.status_code == 200 and "location" not in landing.headers
+        assert landing.headers["content-type"].startswith("text/html")
+        assert landing.headers["cache-control"] == "no-store"
+        assert landing.headers["referrer-policy"] == "no-referrer"
+        assert '<noscript><a href="/">' in landing.text
+        assert bootstrap.ticket not in landing.text and rig.routes.acquired == 0
+        nonce = re.search(r'<script nonce="([A-Za-z0-9_-]+)">', landing.text).group(1)
+        assert f"script-src 'nonce-{nonce}'" in landing.headers["content-security-policy"]
+        assert "unsafe-inline" not in landing.headers["content-security-policy"]
+        headers = {"sec-fetch-site": "same-origin", "sec-fetch-mode": "navigate"}
+        root = await client.get("/", headers=headers)
+        assert root.status_code == 302 and root.headers["location"] == "/login?next=%2F"
+        login_page = await client.get(root.headers["location"], headers=headers)
+        assert login_page.status_code == 200 and login_page.text == "login page"
+        assert seen == ["/", "/login"]
+        denied = await client.get("/login", headers={
+            "sec-fetch-site": "same-site", "sec-fetch-mode": "navigate",
+        })
+        assert denied.status_code == 403 and seen == ["/", "/login"]
 
 
 async def test_expired_ticket_and_revoked_creator(rig):
@@ -1042,9 +1084,11 @@ async def test_same_site_bootstrap_host_boundary(same_site_rig):
         cookie = response.headers["set-cookie"]
         assert cookie.startswith(f"{SESSION_COOKIE}=")
         assert "Domain=" not in cookie and "Secure" in cookie and "HttpOnly" in cookie
-        assert response.headers["location"] == "/"
+        assert 'window.location.replace("/")' in response.text
+        nonce = re.search(r'<script nonce="([A-Za-z0-9_-]+)">', response.text).group(1)
         assert response.headers["content-security-policy"] == (
-            "default-src 'none'; frame-ancestors " + ss.origins.control_origin
+            "default-src 'none'; base-uri 'none'; form-action 'none'; "
+            f"script-src 'nonce-{nonce}'; frame-ancestors " + ss.origins.control_origin
         )
         page = await client.get("/")
         assert page.status_code == 204
