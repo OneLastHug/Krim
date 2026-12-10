@@ -1,8 +1,17 @@
 # Krim Agent
 
+[![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/OneLastHug/Krim?quickstart=1)
+
 Krim Agent 是 Python Agent 工作台：在持久对话中运行任务、审批工具、查看执行事实与文件产物，再用人工参考构建数据集、执行评测并比较版本。
 
 后端使用 Python 3.12、SQLite 和单个运行服务；前端使用 React、TypeScript、Tailwind 与 shadcn/Base UI。当前源码版本为 `0.4.0a1`。
+
+## 在线一键体验（GitHub Codespaces）
+
+点击顶部 **Open in GitHub Codespaces** 按钮，GitHub 会在你自己的免费 Codespaces 额度内自动拉起带有 Docker-in-Docker 的云端 Linux 环境并启动 Krim：
+
+- 首次进入时会自动为当前容器生成独立的保险库主密钥和托管管理员登录密钥（不会硬编码进仓库），并在终端中打印预览地址与本次专属登录密钥。
+- 打开转发后的 `8765` 端口，粘贴终端中的登录密钥进入工作台，再在「接入与模型」配置你自己的模型端点和 API Key 即可体验。
 
 ## 开始使用
 
