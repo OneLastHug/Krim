@@ -44,7 +44,7 @@ from krim_agent.execution_environments.contracts import (
     runtime_target_fingerprint,
 )
 from krim_agent.extensions import ExtensionService, extension_messages, load_turn_extensions
-from krim_agent.runtime.contracts import RunSnapshot, settled
+from krim_agent.runtime.contracts import RunSnapshot
 from krim_agent.security import PrincipalContext
 from krim_agent.sessions.types import ControlView, SessionCreate, SessionView, TurnRequest, TurnView
 from krim_agent.workspace.types import ExecutionAccess, WorkspaceTurnRequest
@@ -187,19 +187,7 @@ def implementation_only_upgrade(frozen: Any, current: Any) -> bool:
 
 
 async def read[T](store: SQLiteStore, operation: Callable[[AsyncConnection], Awaitable[T]]) -> T:
-    if store.closed:
-        raise ServiceError("closed")
-
-    async def owned() -> T:
-        async with store.lock, store.engine.begin() as conn:
-            return await operation(conn)
-
-    try:
-        return await settled(owned())
-    except ServiceError:
-        raise
-    except Exception:
-        raise ServiceError("storage_unavailable", 503) from None
+    return await store.read(operation)
 
 
 def require(store: SQLiteStore) -> None:

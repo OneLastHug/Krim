@@ -560,6 +560,11 @@ testpaths = ["tests/core", "tests/agent_core", "tests/coding_agent", "tests/safe
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 addopts = "-ra -p no:cacheprovider"
+markers = [
+  "material: requires real external providers or large fixtures",
+  "docker: requires local Docker/runsc daemon",
+  "slow: long-running integration or soak test",
+]
 [tool.ruff]
 target-version = "py312"
 line-length = 100

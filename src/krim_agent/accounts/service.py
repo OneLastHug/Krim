@@ -17,7 +17,7 @@ import re
 import secrets
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
@@ -305,19 +305,7 @@ class IdentityService:
     # ---- 事务与快照发布 ----
 
     async def _read[T](self, operation: Callable[[AsyncConnection], Awaitable[T]]) -> T:
-        if self.store.closed:
-            raise ServiceError("closed")
-
-        async def owned() -> T:
-            async with self.store.lock, self.store.engine.begin() as conn:
-                return await operation(conn)
-
-        try:
-            return await settled(owned())
-        except ServiceError:
-            raise
-        except Exception:
-            raise ServiceError("storage_unavailable", 503) from None
+        return await self.store.read(operation)
 
     async def _load(
         self, conn: AsyncConnection
@@ -649,31 +637,94 @@ class IdentityService:
             key=_key_view(current) if current is not None else None,
         )
 
+    async def _account_views_batch(
+        self, conn: AsyncConnection, principal_ids: Sequence[str]
+    ) -> list[AccountView]:
+        if not principal_ids:
+            return []
+        account_rows = {
+            str(row["principal_id"]): row
+            for row in (
+                await conn.execute(
+                    select(accounts).where(accounts.c.principal_id.in_(principal_ids))
+                )
+            )
+            .mappings()
+            .all()
+        }
+        keys_by_principal: dict[str, list[Any]] = {}
+        for key_row in (
+            await conn.execute(
+                select(access_keys)
+                .where(access_keys.c.principal_id.in_(principal_ids))
+                .order_by(access_keys.c.principal_id, access_keys.c.credential_version)
+            )
+        ).mappings():
+            keys_by_principal.setdefault(str(key_row["principal_id"]), []).append(key_row)
+        avatars = await self._avatars_map(conn)
+        views: list[AccountView] = []
+        for principal_id in principal_ids:
+            row = account_rows.get(principal_id)
+            if row is None:
+                raise ServiceError("not_found", 404)
+            keys = keys_by_principal.get(principal_id, [])
+            active = [item for item in keys if item["status"] == "active"]
+            current = active[-1] if active else (keys[-1] if keys else None)
+            views.append(
+                AccountView(
+                    principal_id=row["principal_id"],
+                    display_name=row["display_name"],
+                    avatar_url=avatars.get(principal_id),
+                    status=row["status"],
+                    platform_role=row["platform_role"],
+                    generation=row["authorization_generation"],
+                    revision=row["revision"],
+                    legacy=row["legacy"],
+                    created_at=row["created_at"],
+                    updated_at=row["updated_at"],
+                    has_active_key=bool(active),
+                    key=_key_view(current) if current is not None else None,
+                )
+            )
+        return views
+
     async def profile(self, actor: PrincipalContext) -> ProfileView:
         """仅自己的资料；含个人密钥元数据与workspace可读名称。"""
         state = self._actor(actor)
 
         async def read(conn: AsyncConnection) -> ProfileView:
             view = await self._account_view(conn, state.principal_id)
-            refs: list[WorkspaceRef] = []
-            for membership in state.memberships:
-                row = (
+            ws_ids = [membership.workspace_id for membership in state.memberships]
+            profiles_by_ws: dict[str, tuple[str | None, str | None]] = {}
+            if ws_ids:
+                for row in (
                     await conn.execute(
                         select(
-                            workspace_profiles.c.display_name, workspace_profiles.c.owner_id
-                        ).where(workspace_profiles.c.workspace_id == membership.workspace_id)
+                            workspace_profiles.c.workspace_id,
+                            workspace_profiles.c.display_name,
+                            workspace_profiles.c.owner_id,
+                        ).where(workspace_profiles.c.workspace_id.in_(ws_ids))
                     )
-                ).first()
-                refs.append(
-                    WorkspaceRef(
-                        workspace_id=membership.workspace_id,
-                        display_name=(row[0] if row is not None else None)
-                        or membership.workspace_id,
-                        role=membership.role,
-                        approve=membership.approve,
-                        personal=row is not None and row[1] == state.principal_id,
+                ).all():
+                    profiles_by_ws[str(row[0])] = (row[1], row[2])
+            refs = [
+                WorkspaceRef(
+                    workspace_id=membership.workspace_id,
+                    display_name=(
+                        profiles_by_ws[membership.workspace_id][0]
+                        if membership.workspace_id in profiles_by_ws
+                        else None
                     )
+                    or membership.workspace_id,
+                    role=membership.role,
+                    approve=membership.approve,
+                    personal=(
+                        membership.workspace_id in profiles_by_ws
+                        and profiles_by_ws[membership.workspace_id][1] == state.principal_id
+                    ),
                 )
+                for membership in state.memberships
+            ]
             return ProfileView(
                 principal_id=view.principal_id,
                 display_name=view.display_name,
@@ -787,7 +838,7 @@ class IdentityService:
                 .scalars()
                 .all()
             )
-            items = [await self._account_view(conn, principal_id) for principal_id in rows]
+            items = await self._account_views_batch(conn, list(rows))
             return AccountsPage(items=tuple(items), offset=offset, total=total)
 
         return await self._read(read)

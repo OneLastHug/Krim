@@ -15,6 +15,8 @@ ROOT = Path(__file__).resolve().parents[1]
 FRONTEND = ROOT / "frontend"
 CI_TESTS = (
     "tests/core/test_contracts.py",
+    "tests/core/test_hardening_fixes.py",
+    "tests/core/test_phase2_optimizations.py",
     "tests/core/test_storage.py",
     "tests/coding_agent/test_external_acceptance.py",
     "tests/coding_agent/test_external_challenge.py",

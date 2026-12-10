@@ -15,6 +15,22 @@ class IncompleteTurn(ValueError):
     """The whole model response did not pass the side-effect boundary."""
 
 
+# Scalar streaming event classes whose non-message fields are immutable primitives.
+_SHALLOW_EVENT_NAMES = frozenset(
+    {
+        "TextDelta",
+        "TextStart",
+        "TextEnd",
+        "ReasoningDelta",
+        "ReasoningStart",
+        "ReasoningEnd",
+        "ToolStart",
+        "ToolDelta",
+        "StreamStart",
+    }
+)
+
+
 class CompleteResponseProvider(ai.Provider):
     """Release tool events only after successful exhaustion and batch admission.
 
@@ -83,7 +99,8 @@ class CompleteResponseProvider(ai.Provider):
                     raise IncompleteTurn("event after response completion")
                 # SDK snapshots accumulate the entire response. Count payloads,
                 # not the repeated hydrated message, to keep the bound linear.
-                size += len(event.model_dump_json(exclude={"message"}).encode())
+                if self._max_bytes is not None:
+                    size += len(event.model_dump_json(exclude={"message"}).encode())
                 if (self._max_events is not None and len(buffered) >= self._max_events
                         or self._max_bytes is not None and size > self._max_bytes):
                     raise IncompleteTurn("response exceeds configured capacity")
@@ -95,15 +112,18 @@ class CompleteResponseProvider(ai.Provider):
                 elif isinstance(event, events.StreamEnd):
                     ended, finish = True, event.finish_reason
                 # Drop the repeated hydrated snapshot before copying, avoiding
-                # quadratic memory growth across a long stream.
+                # quadratic memory growth across a long stream. Scalar delta
+                # events need only a single shallow copy; composite events
+                # (e.g. ToolEnd/StreamEnd) deep-copy in one pass.
                 buffered.append(
                     event.model_copy(
                         update={
                             "message": sdk_messages.Message(
                                 id=event.message.id, role="assistant", parts=[]
                             ),
-                        }
-                    ).model_copy(deep=True)
+                        },
+                        deep=type(event).__name__ not in _SHALLOW_EVENT_NAMES,
+                    )
                 )
             complete = source.message.model_copy(deep=True)
             calls = tuple(complete.tool_calls)

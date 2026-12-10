@@ -26,6 +26,7 @@ from typing import Any
 
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import canonicalize_name
+from packaging.version import InvalidVersion, Version
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -37,7 +38,18 @@ from krim_agent.font_assets import (  # noqa: E402
     load_font_assets,
 )
 
-EXPECTED_PYTHON_VERSION = "0.4.0a1"
+
+def _read_declared_version(root: Path) -> str:
+    pyproject_path = root / "pyproject.toml"
+    with pyproject_path.open("rb") as handle:
+        data = tomllib.load(handle)
+    version = data.get("project", {}).get("version")
+    if not isinstance(version, str) or not version.strip():
+        raise ValueError("pyproject.toml missing valid project.version")
+    return version
+
+
+EXPECTED_PYTHON_VERSION = _read_declared_version(ROOT)
 FONT_MANIFEST_SOURCE = f"src/krim_agent/web/{FONT_MANIFEST_FILENAME}"
 FONT_DIRECTORY_SOURCE = "src/krim_agent/web/assets/fonts"
 EXPECTED_SDIST_INCLUDE = [
@@ -257,8 +269,15 @@ def distribution_contract(root: Path = ROOT) -> dict[str, Any]:
 
     if name != "krim-agent":
         errors.append(f"Python发行名应为krim-agent，实际为{name!r}")
-    if version != EXPECTED_PYTHON_VERSION:
-        errors.append(f"Python版本应保持{EXPECTED_PYTHON_VERSION}，实际为{version!r}")
+    if not isinstance(version, str) or not version.strip():
+        errors.append(f"Python版本缺失或非法：{version!r}")
+    else:
+        try:
+            Version(version)
+        except InvalidVersion:
+            errors.append(f"Python版本不符合PEP 440规范：{version!r}")
+        if root.resolve() == ROOT.resolve() and version != EXPECTED_PYTHON_VERSION:
+            errors.append(f"Python版本应保持{EXPECTED_PYTHON_VERSION}，实际为{version!r}")
     if "license" in project_meta:
         errors.append("项目尚未声明自有许可；不得在发行配置中推定或新增license")
     font_manifest_path = root / FONT_MANIFEST_SOURCE

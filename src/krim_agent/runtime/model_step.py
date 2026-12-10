@@ -27,6 +27,10 @@ from krim_agent.runtime.file_preview import FileChangePreviews
 from krim_agent.source_fingerprints import source_digest
 from krim_agent.usage import TokenUsage
 
+_PROGRESS_PHASES = frozenset(
+    {"response", "text", "tool_start", "tool_arguments", "tool_complete"}
+)
+
 _BUDGET_PROMPT = (
     "Krim request budget/1: Remaining model steps including this request: {steps}; "
     "remaining tool calls for this run: {tools}; tool calls allowed in this request: {step_tools}. "
@@ -230,7 +234,9 @@ class ModelStep:
                         raise ServiceError("provider_event")
                     try:
                         if type(delta) is ModelText:
-                            item = ModelText.model_validate(delta.model_dump(mode="json"))
+                            if delta.kind != "text" or type(delta.text) is not str:
+                                raise ValueError("invalid ModelText")
+                            item = delta
                             received_at = clock()
                             last_activity_at = received_at
                             if item.text:
@@ -248,7 +254,27 @@ class ModelStep:
                             await self.emit("summary_text" if purpose == "summary" else "text",
                                 {"text": item.text, "step_index": index, **extra})
                         elif type(delta) is ModelToolInput:
-                            item = ModelToolInput.model_validate(delta.model_dump(mode="json"))
+                            if delta.arguments is None:
+                                if (
+                                    delta.kind != "tool_input"
+                                    or type(delta.id) is not str
+                                    or not (1 <= len(delta.id) <= 128)
+                                    or (
+                                        delta.stream_id is not None
+                                        and (
+                                            type(delta.stream_id) is not str
+                                            or not (1 <= len(delta.stream_id) <= 128)
+                                        )
+                                    )
+                                    or type(delta.name) is not str
+                                    or len(delta.name) > 64
+                                    or type(delta.delta) is not str
+                                    or type(delta.complete) is not bool
+                                ):
+                                    raise ValueError("invalid ModelToolInput")
+                                item = delta
+                            else:
+                                item = ModelToolInput.model_validate(delta.model_dump(mode="json"))
                             last_activity_at = clock()
                             if previews is not None:
                                 preview = previews.update(
@@ -293,7 +319,14 @@ class ModelStep:
                                 "usage": usage.model_dump(mode="json"), "final": final_usage,
                                 **extra})
                         elif type(delta) is ModelProgress:
-                            item = ModelProgress.model_validate(delta.model_dump(mode="json"))
+                            if (
+                                delta.kind != "progress"
+                                or delta.phase not in _PROGRESS_PHASES
+                                or type(delta.argument_bytes) is not int
+                                or delta.argument_bytes < 0
+                            ):
+                                raise ValueError("invalid ModelProgress")
+                            item = delta
                             if item.argument_bytes < argument_bytes:
                                 raise ServiceError("provider_event")
                             argument_bytes = item.argument_bytes

@@ -40,9 +40,17 @@ class EvalApplication:
         actor: str = "local-user",
         sources: dict[str, Any] | None = None,
         clock: Any = None,
+        max_active_tasks: int = 1,
+        max_active_per_scope: int | None = None,
+        max_trial_concurrency: int = 2,
     ) -> None:
         self.repository, self.adapter = repository, adapter
-        self.kernel = EvalKernel(repository)
+        self.kernel = EvalKernel(
+            repository,
+            max_active_tasks=max_active_tasks,
+            max_active_per_scope=max_active_per_scope,
+            max_trial_concurrency=max_trial_concurrency,
+        )
         self._close_task: asyncio.Task[None] | None = None
         self.leases = leases or ([] if adapter is None else [AdapterLease(adapter, owned=True)])
         self.owner, self.owns_owner = owner, owns_owner

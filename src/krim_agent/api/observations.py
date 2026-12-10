@@ -117,6 +117,40 @@ async def _compaction_rows(
     return [project_compaction_row(row, session_id) for row in await store.work_read(operation)]
 
 
+async def _compaction_rows_batch(
+    store: SQLiteStore, run_sessions: dict[str, str]
+) -> dict[str, list[CompactionRecord]]:
+    if not run_sessions or store.schema_version < 4:
+        return {}
+    run_ids = list(run_sessions.keys())
+
+    async def operation(conn: AsyncConnection) -> list[dict[str, object]]:
+        out: list[dict[str, object]] = []
+        chunk_size = 400
+        for offset in range(0, len(run_ids), chunk_size):
+            chunk = run_ids[offset : offset + chunk_size]
+            rows = (
+                (
+                    await conn.execute(
+                        select(compactions)
+                        .where(compactions.c.run_id.in_(chunk))
+                        .order_by(compactions.c.run_id, compactions.c.pass_index)
+                    )
+                )
+                .mappings()
+                .all()
+            )
+            out.extend(dict(row) for row in rows)
+        return out
+
+    grouped: dict[str, list[CompactionRecord]] = {}
+    for row in await store.work_read(operation):
+        run_id = str(row["run_id"])
+        sid = run_sessions.get(run_id, "")
+        grouped.setdefault(run_id, []).append(project_compaction_row(row, sid))
+    return grouped
+
+
 def mount_observations(app: FastAPI) -> None:
     router = APIRouter()
 
@@ -152,11 +186,18 @@ def mount_observations(app: FastAPI) -> None:
         )
         has_more = len(rows) > limit
         rows = rows[:limit]
-        counts = await _compaction_pass_counts(store, [str(row["run_id"]) for row in rows])
+        run_ids = [str(row["run_id"]) for row in rows]
+        counts = await _compaction_pass_counts(store, run_ids)
+        snapshots_map, errors_map = await store.snapshots_batch(run_ids)
         items: list[ObservationItem] = []
         for row in rows:
+            run_id = str(row["run_id"])
             try:
-                snapshot = await store.snapshot(str(row["run_id"]))
+                if run_id in errors_map:
+                    raise errors_map[run_id]
+                snapshot = snapshots_map.get(run_id)
+                if snapshot is None:
+                    raise ServiceError("not_found", 404)
                 context = snapshot.session_context
                 if (
                     context is None
@@ -174,14 +215,14 @@ def mount_observations(app: FastAPI) -> None:
                         project_summary(
                             row,
                             None,
-                            compaction_passes=counts.get(str(row["run_id"]), 0),
+                            compaction_passes=counts.get(run_id, 0),
                             error=error.code,
                         )
                     )
                     continue
                 raise
             items.append(
-                project_summary(row, snapshot, compaction_passes=counts.get(str(row["run_id"]), 0))
+                project_summary(row, snapshot, compaction_passes=counts.get(run_id, 0))
             )
         next_cursor = (
             # The shared cursor encoder only reads run_id and created_at.
@@ -249,7 +290,7 @@ def mount_observations(app: FastAPI) -> None:
         )
 
     async def _build_session_tree(
-        workspace_id: str, session_id: str, request: Request
+        workspace_id: str, session_id: str, request: Request, *, max_nodes: int = 200
     ) -> tuple[WorkflowTraceTree, dict[str, RunSnapshot]]:
         sessions = session_service(request)
         principal = request_principal(request)
@@ -413,17 +454,39 @@ def mount_observations(app: FastAPI) -> None:
             sub_msg_rows,
             conv_ids,
         ) = await store.work_read(load_meta)
+        truncated = False
+        remaining_budget = max_nodes
+        run_turn_rows = [row for row in turn_rows if isinstance(row.get("run_id"), str)]
+        if len(run_turn_rows) > remaining_budget:
+            run_turn_rows = run_turn_rows[:remaining_budget]
+            truncated = True
+        remaining_budget = max(0, remaining_budget - len(run_turn_rows))
+
+        child_turn_by_run_all = {
+            str(r["run_id"]): str(r.get("owner_turn_id") or r["task_id"]) for r in child_rows
+        }
+        child_items = list(child_turn_by_run_all.items())
+        if len(child_items) > remaining_budget:
+            child_items = child_items[:remaining_budget]
+            truncated = True
+        remaining_budget = max(0, remaining_budget - len(child_items))
+        child_turn_by_run = dict(child_items)
+
+        root_run_ids = [str(row["run_id"]) for row in run_turn_rows]
+        batch_ids = [*root_run_ids, *child_turn_by_run.keys()]
+        batch_snaps, _ = await store.snapshots_batch(batch_ids)
+        comp_by_run = await _compaction_rows_batch(
+            store, {run_id: session_id for run_id in root_run_ids}
+        )
+
         snapshots_by_run: dict[str, RunSnapshot] = {}
         root_turns: list[tuple[int | None, TurnObservation]] = []
-        for row in turn_rows:
-            run_id = row.get("run_id")
-            if not isinstance(run_id, str):
+        for row in run_turn_rows:
+            run_id = str(row["run_id"])
+            snap = batch_snaps.get(run_id)
+            if snap is None:
                 continue
-            try:
-                snap = await store.snapshot(run_id)
-                comp_rows = await _compaction_rows(store, run_id, session_id)
-            except ServiceError:
-                continue
+            comp_rows = comp_by_run.get(run_id, [])
             snapshots_by_run[run_id] = snap
             for event in snap.events:
                 if event.kind in {"tool_start", "tool_end"}:
@@ -449,13 +512,9 @@ def mount_observations(app: FastAPI) -> None:
             root_turns.append((int(ordinal) if isinstance(ordinal, int) else None, obs))
 
         child_observations: dict[str, TurnObservation] = {}
-        child_turn_by_run = {
-            str(r["run_id"]): str(r.get("owner_turn_id") or r["task_id"]) for r in child_rows
-        }
         for run_id, owner_turn in child_turn_by_run.items():
-            try:
-                snap = await store.snapshot(run_id)
-            except ServiceError:
+            snap = batch_snaps.get(run_id)
+            if snap is None:
                 continue
             snapshots_by_run[run_id] = snap
             child_observations[run_id] = project_detail(
@@ -566,14 +625,27 @@ def mount_observations(app: FastAPI) -> None:
             except Exception:
                 pass
 
+            collab_candidates: list[tuple[str, object]] = []
+            seen_collab_ids: set[str] = set()
             for exec_row in collab_exec_rows:
                 d_run_id = exec_row.get("run_id")
-                d_turn_id = exec_row.get("turn_id")
-                if not isinstance(d_run_id, str) or d_run_id in snapshots_by_run:
+                if (
+                    not isinstance(d_run_id, str)
+                    or d_run_id in snapshots_by_run
+                    or d_run_id in seen_collab_ids
+                ):
                     continue
-                try:
-                    snap = await store.snapshot(d_run_id)
-                except ServiceError:
+                seen_collab_ids.add(d_run_id)
+                collab_candidates.append((d_run_id, exec_row.get("turn_id")))
+            if len(collab_candidates) > remaining_budget:
+                collab_candidates = collab_candidates[:remaining_budget]
+                truncated = True
+            collab_snaps, _ = await store.snapshots_batch(
+                [run_id for run_id, _ in collab_candidates]
+            )
+            for d_run_id, d_turn_id in collab_candidates:
+                snap = collab_snaps.get(d_run_id)
+                if snap is None:
                     continue
                 snapshots_by_run[d_run_id] = snap
                 ctx = snap.session_context
@@ -613,6 +685,7 @@ def mount_observations(app: FastAPI) -> None:
                 if exporter is not None and exporter.config.project_id
                 else None
             ),
+            truncated=truncated,
         )
         return tree, snapshots_by_run
 
@@ -621,9 +694,14 @@ def mount_observations(app: FastAPI) -> None:
         response_model=WorkflowTraceTree,
     )
     async def trace_tree(
-        workspace_id: str, session_id: str, request: Request
+        workspace_id: str,
+        session_id: str,
+        request: Request,
+        max_nodes: int = Query(default=200, ge=1, le=1000),
     ) -> WorkflowTraceTree:
-        tree, _ = await _build_session_tree(workspace_id, session_id, request)
+        tree, _ = await _build_session_tree(
+            workspace_id, session_id, request, max_nodes=max_nodes
+        )
         return tree
 
     @router.post("/v2/workspaces/{workspace_id}/sessions/{session_id}/trace-tree/export")
@@ -691,16 +769,25 @@ def mount_observations(app: FastAPI) -> None:
             before=None,
         )
         rows = rows[:limit]
+        run_sessions = {str(row["run_id"]): str(row["session_id"]) for row in rows}
+        snapshots_map, errors_map = await store.snapshots_batch(list(run_sessions.keys()))
+        comp_by_run = await _compaction_rows_batch(store, run_sessions)
         details: list[TurnObservation] = []
         for row in rows:
             run_id = str(row["run_id"])
             sid = str(row["session_id"])
             tid = str(row["turn_id"])
-            try:
-                snap = await store.snapshot(run_id)
-                comp_rows = await _compaction_rows(store, run_id, sid)
-            except ServiceError:
+            error = errors_map.get(run_id)
+            if error is not None:
+                if error.code in {"not_found", "facts_corrupt"} or (
+                    error.code == "storage_unavailable" and store.healthy
+                ):
+                    continue
+                raise error
+            snap = snapshots_map.get(run_id)
+            if snap is None:
                 continue
+            comp_rows = comp_by_run.get(run_id, [])
             details.append(
                 project_detail(
                     snap,

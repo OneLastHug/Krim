@@ -127,6 +127,7 @@ class WorkflowTraceTree(StrictModel):
     agents: list[AgentNodeSummary] = Field(default_factory=list)
     collaboration: CollaborationSummary | None = None
     nodes: list[WorkflowRunNode] = Field(default_factory=list)
+    truncated: bool = False
 
 
 class ModelAnalytics(StrictModel):
@@ -343,6 +344,7 @@ def project_workflow_trace(
     collab_execution_deliveries: Sequence[Mapping[str, Any]] = (),
     collab_observations: Mapping[str, TurnObservation] = {},
     external_url_builder: Callable[[str], str] | None = None,
+    truncated: bool = False,
 ) -> WorkflowTraceTree:
     """将同一会话的多轮 Turn、Goal 续跑、Subagent 树与多 Agent 协作拼接为 4 层因果 Trace 树。"""
     continuation_turn_ids = {
@@ -799,6 +801,7 @@ def project_workflow_trace(
         agents=agents,
         collaboration=collab_summary,
         nodes=nodes,
+        truncated=truncated,
     )
 
 

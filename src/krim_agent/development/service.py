@@ -397,7 +397,14 @@ class DevelopmentService:
                 configuration.preview.origins(), WebsocketsConnector(self.preview_routes),
             )
             if configuration.browser is not None:
-                self.browsers = BrowserWorkers(self.preview_app, configuration.browser)
+                preview_port = (
+                    configuration.preview.listener.preview_port
+                    if configuration.preview.listener is not None
+                    else 443
+                )
+                self.browsers = BrowserWorkers(
+                    self.preview_app, configuration.browser, preview_port=preview_port
+                )
 
     async def _secret_workspace(self, request: CommandRequest) -> str:
         actor = self.identities.resolve(request.authorization.actor_id)

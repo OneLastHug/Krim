@@ -24,15 +24,18 @@ _WORKER_COUNT = 8
 _STOP = object()
 
 
-def _policy_for_http_config(config: MCPServerConfig) -> EgressPolicy:
+def policy_for_http_config(config: MCPServerConfig) -> EgressPolicy:
     parsed = urlsplit(config.url or "")
     host = parsed.hostname
-    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    port = parsed.port if parsed.port is not None else (443 if parsed.scheme == "https" else 80)
     if host is None:
         raise ValueError("MCP HTTP URL is missing a host")
     if parsed.scheme == "http":
         return EgressPolicy.authorize_loopback(config.allowed_hosts, {port})
     return EgressPolicy(config.allowed_hosts, {port})
+
+
+_policy_for_http_config = policy_for_http_config
 
 
 _STDIO_ENV_ALLOWLIST = frozenset(

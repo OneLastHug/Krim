@@ -5,6 +5,7 @@ import logging
 import secrets
 import time
 from collections import OrderedDict, deque
+from collections.abc import Iterable
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -68,6 +69,47 @@ class _FailGate:
         bucket.append(now)
 
 
+def _parse_trusted_proxies(
+    entries: Iterable[str],
+) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+    networks: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    for raw in entries:
+        text = raw.strip()
+        if not text:
+            continue
+        networks.append(ipaddress.ip_network(text, strict=False))
+    return tuple(networks)
+
+
+def extract_client_address(
+    peer: str,
+    forwarded_for: str | None,
+    trusted_proxies: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...],
+) -> str:
+    """Resolve real client IP from X-Forwarded-For only when peer is a trusted proxy.
+
+    Walks the header right-to-left skipping trusted proxy hops so untrusted
+    callers cannot spoof rate-limit buckets by prepending fake IPs.
+    """
+    if not trusted_proxies or not peer or not forwarded_for:
+        return peer
+    try:
+        peer_ip = ipaddress.ip_address(peer)
+    except ValueError:
+        return peer
+    if not any(peer_ip in net for net in trusted_proxies):
+        return peer
+    hops = [part.strip() for part in forwarded_for.split(",") if part.strip()]
+    for hop in reversed(hops):
+        try:
+            hop_ip = ipaddress.ip_address(hop)
+        except ValueError:
+            return peer
+        if not any(hop_ip in net for net in trusted_proxies):
+            return str(hop_ip)
+    return peer
+
+
 class LocalBoundary:
     def __init__(
         self,
@@ -75,11 +117,13 @@ class LocalBoundary:
         settings: Settings,
         *,
         max_body_bytes: int = DEFAULT_MAX_HTTP_BODY_BYTES,
+        trusted_proxies: Iterable[str] = (),
     ) -> None:
         if max_body_bytes <= 0:
             raise ValueError("max_body_bytes must be positive")
         self.app, self.settings = app, settings
         self.max_body_bytes = max_body_bytes
+        self._trusted_proxies = _parse_trusted_proxies(trusted_proxies)
         self._gate = _FailGate()
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -123,7 +167,10 @@ class LocalBoundary:
             scope["path"] in public_paths or scope["path"] == "/healthz"
         )
         if not public:
-            address = str(client[0]) if client is not None else ""
+            peer_address = str(client[0]) if client is not None else ""
+            address = extract_client_address(
+                peer_address, headers.get("x-forwarded-for"), self._trusted_proxies
+            )
             if managed:
                 assert identities is not None
                 # 托管身份只认IdentityService；认证失败不回落LOCAL或旧全局key。

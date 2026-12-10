@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import shutil
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -137,78 +137,65 @@ class Application:
         await settled(self._close_task)
 
     async def _close(self) -> None:
-        try:
-            if self.collaboration is not None:
-                await self.collaboration.close()
-        finally:
-            try:
-                if self.evaluation_automation is not None:
-                    await self.evaluation_automation.close()
-            finally:
-                await self._close_runtime()
-
-    async def _close_runtime(self) -> None:
-        try:
-            # 关闭运行准入；即使评测写失败，也等待所有Run实际收束。
+        async def _close_admission() -> None:
             async with self.service._admission:
                 self.service.closed = True
+
+        async def _close_owned_providers() -> None:
+            outcomes = await asyncio.gather(
+                *(p.close() for p in self.owned_providers), return_exceptions=True
+            )
+            for outcome in outcomes:
+                if isinstance(outcome, BaseException):
+                    raise outcome
+
+        # Execute shutdown steps in strict reverse-dependency order. Every step
+        # runs even if an earlier step raises, matching nested try/finally
+        # semantics without deep indentation.
+        steps: list[Callable[[], Awaitable[Any]]] = []
+        if self.collaboration is not None:
+            steps.append(self.collaboration.close)
+        if self.evaluation_automation is not None:
+            steps.append(self.evaluation_automation.close)
+        steps.append(_close_admission)
+        if self.subagents is not None:
+            steps.append(self.subagents.drain)
+        if self.product_evaluations is not None:
+            steps.append(self.product_evaluations.close)
+        if self.sessions is not None:
+            steps.append(self.sessions.close)
+        if self.evaluations is not None:
+            steps.append(self.evaluations.close)
+        steps.append(self.service.close)
+        if self.service.model_gateway is not None:
+            steps.append(self.service.model_gateway.close)
+        if self.artifacts is not None:
+            steps.append(self.artifacts.close)
+        if self.account_mcp is not None:
+            steps.append(self.account_mcp.close)
+        if self.tool_runtime is not None:
+            steps.append(self.tool_runtime.close)
+        steps.append(_close_owned_providers)
+        if self.development is not None:
+            steps.append(self.development.close)
+        if self.collaboration_resources is not None:
+            steps.append(self.collaboration_resources.close)
+        if self.sandbox is not None:
+            steps.append(self.sandbox.close)
+        if self.otlp_exporter is not None:
+            steps.append(self.otlp_exporter.close)
+        if self.identities is not None:
+            steps.append(self.identities.close)
+        steps.append(self.store.close)
+
+        last_error: BaseException | None = None
+        for step in steps:
             try:
-                if self.subagents is not None:
-                    await self.subagents.drain()
-                try:
-                    if self.product_evaluations is not None:
-                        await self.product_evaluations.close()
-                finally:
-                    try:
-                        if self.sessions is not None:
-                            await self.sessions.close()
-                    finally:
-                        if self.evaluations is not None:
-                            await self.evaluations.close()
-            finally:
-                try:
-                    await self.service.close()
-                finally:
-                    if self.service.model_gateway is not None:
-                        await self.service.model_gateway.close()
-        finally:
-            try:
-                if self.artifacts is not None:
-                    await self.artifacts.close()
-            finally:
-                try:
-                    try:
-                        if self.tool_runtime is not None:
-                            await self.tool_runtime.close()
-                    finally:
-                        outcomes = await asyncio.gather(
-                            *(p.close() for p in self.owned_providers), return_exceptions=True
-                        )
-                        for outcome in outcomes:
-                            if isinstance(outcome, BaseException):
-                                raise outcome
-                finally:
-                    try:
-                        try:
-                            try:
-                                if self.development is not None:
-                                    await self.development.close()
-                            finally:
-                                try:
-                                    if self.collaboration_resources is not None:
-                                        await self.collaboration_resources.close()
-                                finally:
-                                    if self.sandbox is not None:
-                                        await self.sandbox.close()
-                        finally:
-                            try:
-                                if self.otlp_exporter is not None:
-                                    await self.otlp_exporter.close()
-                            finally:
-                                if self.identities is not None:
-                                    await self.identities.close()
-                    finally:
-                        await self.store.close()
+                await step()
+            except BaseException as exc:
+                last_error = exc
+        if last_error is not None:
+            raise last_error
 
 
 def _evaluation_database_path(database: Path, configured: Path | None) -> Path:
@@ -664,6 +651,7 @@ async def open_application(
             store,
             identities if identities.managed else None,
             personal_mcp_vault,
+            pool_idle_ttl=90.0 if identities.managed else 0.0,
         )
         service.account_mcp = account_mcp if identities.managed else None
         if collaboration_configuration is not None and collaboration_configuration.enabled:
@@ -1124,6 +1112,8 @@ async def open_application(
             assert application is not None and application.sessions is not None
             # 身份快照已提交，先阻断后续派发，再等待已有执行按原取消协议收束。
             await application.sessions.revoke_principal(principal_id)
+            if application.account_mcp is not None:
+                await application.account_mcp.evict_principal(principal_id)
             if application.development is not None:
                 await application.development.revoke_owner(principal_id)
             if application.evaluation_automation is not None:
@@ -1132,10 +1122,11 @@ async def open_application(
             # 全部属于该兼容域，不把它们误归平台管理员或普通账号。
             from krim_agent.storage.account_models import accounts
 
-            async with store.lock, store.engine.begin() as conn:
-                legacy = await conn.scalar(
+            legacy = await store.read(
+                lambda conn: conn.scalar(
                     select(accounts.c.legacy).where(accounts.c.principal_id == principal_id)
                 )
+            )
             if legacy:
                 if application.evaluations is not None:
                     for eval_id, task in list(application.evaluations.tasks.items()):

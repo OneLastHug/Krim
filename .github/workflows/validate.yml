@@ -29,28 +29,47 @@ jobs:
       - name: Install Python development dependencies
         run: uv sync --locked --python 3.12 --group dev --extra personal-mcp
       - name: Lint Python source with ruff
-        run: uv run --locked ruff check src/krim_agent tests/core/test_hardening_fixes.py
+        run: uv run --locked ruff check src/krim_agent tests/core/test_hardening_fixes.py tests/core/test_phase2_optimizations.py
       - name: Type-check hardened core modules with mypy
         run: >-
           uv run --locked mypy
+          src/krim_agent/accounts/service.py
+          src/krim_agent/account_mcp/secrets.py
+          src/krim_agent/account_mcp/service.py
+          src/krim_agent/agent_sdk/response.py
           src/krim_agent/api/boundary.py
+          src/krim_agent/api/observations.py
           src/krim_agent/api/server.py
           src/krim_agent/api/web.py
           src/krim_agent/collaboration/channel_runtime.py
+          src/krim_agent/composition.py
+          src/krim_agent/dev_browser/host_bridge.py
+          src/krim_agent/development/browser_worker.py
+          src/krim_agent/development/configuration.py
+          src/krim_agent/development/service.py
+          src/krim_agent/evaluation/app.py
+          src/krim_agent/evaluation/kernel.py
           src/krim_agent/evaluation/repository.py
+          src/krim_agent/evaluation/scale_store.py
+          src/krim_agent/extensions.py
           src/krim_agent/model_gateway/runtime.py
           src/krim_agent/observation_diagnostics.py
+          src/krim_agent/observation_tree.py
           src/krim_agent/otel_exporter.py
           src/krim_agent/otel_mapper.py
+          src/krim_agent/runtime/model_step.py
           src/krim_agent/source_fingerprints.py
           src/krim_agent/storage/account_models.py
           src/krim_agent/storage/models.py
           src/krim_agent/storage/observation_outbox.py
+          src/krim_agent/storage/sessions.py
           src/krim_agent/storage/sqlite.py
+          src/krim_agent/tools/runtime.py
       - name: Check model gateway and hardening regressions
         run: >-
           uv run --locked python -m pytest -q
           tests/core/test_hardening_fixes.py
+          tests/core/test_phase2_optimizations.py
           tests/core/test_model_gateway_settings.py
           tests/core/test_model_gateway_api.py::test_missing_vault_returns_specific_service_error_without_saving
           tests/core/test_model_gateway_api.py::test_settings_api_persists_without_configured_model_and_hides_secrets
@@ -82,6 +101,8 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           enable-cache: true
+      - name: Verify distribution manifest contract
+        run: uv run --locked --with packaging python scripts/verify_distribution.py --preflight
       - name: Build wheel and source archive
         run: uv build --out-dir "$RUNNER_TEMP/krim-wheel"
       - name: Install wheel into a clean environment

@@ -356,6 +356,22 @@ class AuthenticatedSecretVault:
                 raise ServiceError("invalid_input", 422) from None
             raise ServiceError("mcp_unavailable", 503) from None
 
+    @staticmethod
+    def envelope_key_id(ciphertext: str) -> str:
+        """Return the key_id embedded in a v1 envelope without decrypting."""
+        if type(ciphertext) is not str or len(ciphertext) > MAX_ENVELOPE_BYTES:
+            raise ServiceError("invalid_input", 422)
+        parts = ciphertext.split(".", 2)
+        if len(parts) != 3 or parts[0] != ENVELOPE_VERSION or KEY_ID.match(parts[1]) is None:
+            raise ServiceError("invalid_input", 422)
+        return parts[1]
+
     def reencrypt(self, context: SecretContext, ciphertext: str) -> str:
         """轮换辅助：按旧封套解出原文并立即以当前活跃键重封；原封套保持不变。"""
         return self.encrypt(context, self.decrypt(context, ciphertext))
+
+    def reencrypt_if_stale(self, context: SecretContext, ciphertext: str) -> tuple[str, bool]:
+        """Re-encrypt only when the envelope uses a non-active key_id."""
+        if self.envelope_key_id(ciphertext) == self._keys.active_key_id:
+            return ciphertext, False
+        return self.reencrypt(context, ciphertext), True

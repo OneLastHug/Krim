@@ -9,11 +9,12 @@ import logging
 import os
 import re
 import secrets
+import sqlite3
 import stat
 import time
 import traceback
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Any, TypeVar, cast
 
@@ -180,9 +181,16 @@ def _log_write_failure(error: BaseException, *, stage: str | None = None) -> Non
 
 class SQLiteStore:
     def __init__(
-        self, engine: AsyncEngine, fd: int, readonly: bool, max_events: int | None,
+        self,
+        engine: AsyncEngine,
+        fd: int,
+        readonly: bool,
+        max_events: int | None,
+        *,
+        path: Path | None = None,
     ) -> None:
         self.engine, self.fd, self.readonly = engine, fd, readonly
+        self.path = path
         self.max_events = max_events
         self.lock = asyncio.Lock()
         self.healthy = True
@@ -409,7 +417,7 @@ class SQLiteStore:
             immediate = connection.get_execution_options().get("krim_immediate", False)
             connection.exec_driver_sql("BEGIN IMMEDIATE" if immediate else "BEGIN")
 
-        store = cls(engine, fd, readonly, max_events)
+        store = cls(engine, fd, readonly, max_events, path=path)
         try:
             async with engine.begin() as conn:
                 application = (await conn.exec_driver_sql("PRAGMA application_id")).scalar_one()
@@ -545,6 +553,29 @@ class SQLiteStore:
     @staticmethod
     def _view(row: RowMapping) -> RunView:
         return RunView.model_validate({key: row[key] for key in RunView.model_fields})
+
+    async def read(self, operation: Callable[[AsyncConnection], Awaitable[T]]) -> T:
+        """Execute a read-only SQLite query without contending on the global write lock.
+
+        Under WAL mode multiple readers execute concurrently alongside a single
+        writer serialized by ``self.lock``. Using ``engine.connect()`` guarantees
+        implicit rollback on exit so read paths cannot persist mutations.
+        """
+        if self.closed:
+            raise ServiceError("closed")
+
+        async def owned() -> T:
+            async with self.engine.connect() as conn:
+                return await operation(conn)
+
+        try:
+            return await settled(owned())
+        except ServiceError:
+            raise
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            raise ServiceError("storage_unavailable", 503) from None
 
     async def _write(self, operation: Callable[[AsyncConnection], Awaitable[T]]) -> T:
         if self.readonly or self.closed:
@@ -889,7 +920,7 @@ class SQLiteStore:
     async def read_checkpoint(self, run_id: str) -> tuple[dict[str, object], str] | None:
         """读取停靠恢复点，返回（内容, 指纹）；没有返回 None。"""
 
-        async with self.lock, self.engine.begin() as conn:
+        async def operation(conn: AsyncConnection) -> tuple[dict[str, object], str] | None:
             row = (
                 (
                     await conn.execute(
@@ -905,6 +936,8 @@ class SQLiteStore:
                 cast(dict[str, object], row["checkpoint"]),
                 cast(str, row["fingerprint"]),
             )
+
+        return await self.read(operation)
 
     async def request_stop(self, run_id: str) -> None:
         async def operation(conn: AsyncConnection) -> None:
@@ -977,36 +1010,86 @@ class SQLiteStore:
         )
 
     async def event_page(self, run_id: str, from_seq: int, limit: int) -> RunEventPage:
-        if self.closed:
-            raise ServiceError("closed")
-
-        async def operation() -> RunEventPage:
-            async with self.lock, self.engine.begin() as conn:
-                return await self._event_page(conn, run_id, from_seq, limit)
-
-        try:
-            # 读者取消只终止等待意图；原只读事务归还连接并释放锁后才传播取消。
-            return await settled(operation())
-        except ServiceError:
-            raise
-        except Exception:
-            raise ServiceError("storage_unavailable", 503) from None
+        return await self.read(lambda conn: self._event_page(conn, run_id, from_seq, limit))
 
     async def snapshot(self, run_id: str) -> RunSnapshot:
-        if self.closed:
-            raise ServiceError("closed")
+        return await self.read(lambda conn: self._snapshot(conn, run_id))
 
-        async def operation() -> RunSnapshot:
-            async with self.lock, self.engine.begin() as conn:
-                return await self._snapshot(conn, run_id)
+    async def snapshots_batch(
+        self, run_ids: Sequence[str]
+    ) -> tuple[dict[str, RunSnapshot], dict[str, ServiceError]]:
+        """Batch-load multiple RunSnapshots in a single read connection.
 
-        try:
-            # 读者取消只终止等待意图；完整读事务归还连接、释放锁后才交付取消。
-            return await settled(operation())
-        except ServiceError:
-            raise
-        except Exception:
-            raise ServiceError("storage_unavailable", 503) from None
+        Eliminates N+1 queries on ``runs`` and ``run_events`` while isolating
+        per-run ``ServiceError`` / corrupt data so one bad run does not abort a
+        whole listing or analytics page. Storage-wide failures still propagate.
+        """
+        unique_ids = list(dict.fromkeys(run_ids))
+        if not unique_ids:
+            return {}, {}
+
+        async def operation(
+            conn: AsyncConnection,
+        ) -> tuple[dict[str, RunSnapshot], dict[str, ServiceError]]:
+            runs_by_id: dict[str, RowMapping] = {}
+            events_by_run: dict[str, list[RowMapping]] = {}
+            chunk_size = 400
+            for offset in range(0, len(unique_ids), chunk_size):
+                chunk = unique_ids[offset : offset + chunk_size]
+                for row in (
+                    await conn.execute(select(runs).where(runs.c.id.in_(chunk)))
+                ).mappings():
+                    runs_by_id[str(row["id"])] = row
+                for ev in (
+                    await conn.execute(
+                        select(run_events)
+                        .where(run_events.c.run_id.in_(chunk))
+                        .order_by(run_events.c.run_id, run_events.c.seq)
+                    )
+                ).mappings():
+                    events_by_run.setdefault(str(ev["run_id"]), []).append(ev)
+
+            snapshots: dict[str, RunSnapshot] = {}
+            errors: dict[str, ServiceError] = {}
+            for run_id in unique_ids:
+                found_row = runs_by_id.get(run_id)
+                if found_row is None:
+                    errors[run_id] = ServiceError("not_found", 404)
+                    continue
+                try:
+                    target = cast(dict[str, JsonValue], found_row["target"])
+                    snapshots[run_id] = RunSnapshot(
+                        self._view(found_row),
+                        RunRequest.model_validate(found_row["request"]),
+                        target,
+                        tuple(
+                            RunEvent.model_validate(dict(e))
+                            for e in events_by_run.get(run_id, ())
+                        ),
+                        await session_sql.source(
+                            conn,
+                            run_id,
+                            found_row["request_key"],
+                            self.schema_version,
+                            target,
+                        ),
+                        (
+                            await work_sql.load(conn, run_id)
+                            if self.schema_version in range(4, SCHEMA_VERSION + 1)
+                            else None
+                        ),
+                    )
+                except ServiceError as error:
+                    if error.code == "storage_unavailable" and not self.healthy:
+                        raise
+                    errors[run_id] = error
+                except Exception:
+                    if not self.healthy:
+                        raise ServiceError("storage_unavailable", 503) from None
+                    errors[run_id] = ServiceError("facts_corrupt")
+            return snapshots, errors
+
+        return await self.read(operation)
 
     async def _snapshot(self, conn: AsyncConnection, run_id: str) -> RunSnapshot:
         row = await self._row(conn, run_id)
@@ -1041,15 +1124,15 @@ class SQLiteStore:
         )
 
     async def by_key(self, key: str) -> RunView | None:
-        if self.closed:
-            raise ServiceError("closed")
-        async with self.lock, self.engine.begin() as conn:
+        async def operation(conn: AsyncConnection) -> RunView | None:
             row = (
                 (await conn.execute(select(runs).where(runs.c.request_key == key)))
                 .mappings()
                 .first()
             )
             return self._view(row) if row is not None else None
+
+        return await self.read(operation)
 
     def _require_v2(self) -> None:
         if self.schema_version not in range(2, SCHEMA_VERSION + 1):
@@ -1107,10 +1190,7 @@ class SQLiteStore:
             raise ServiceError("facts_corrupt") from None
 
     async def dataset(self, name: str, version: str) -> DatasetRevision:
-        if self.closed:
-            raise ServiceError("closed")
-        async with self.lock, self.engine.begin() as conn:
-            return await self._dataset(conn, name, version)
+        return await self.read(lambda conn: self._dataset(conn, name, version))
 
     async def freeze_dataset(self, request: FreezeRequest) -> DatasetRevision:
         self._require_v2()
@@ -1190,23 +1270,24 @@ class SQLiteStore:
         }
 
     async def eval_snapshot(self, eval_id: str, revision: int | None = None) -> dict[str, Any]:
-        if self.closed:
-            raise ServiceError("closed")
-        async with self.lock, self.engine.begin() as conn:
+        async def operation(conn: AsyncConnection) -> dict[str, Any]:
             snapshot = await self._eval_snapshot(conn, eval_id)
             if revision is not None and revision != snapshot["revision"]:
                 raise ServiceError("snapshot_changed")
             return snapshot
 
+        return await self.read(operation)
+
     async def eval_by_key(self, key: str) -> dict[str, Any] | None:
-        if self.closed:
-            raise ServiceError("closed")
         self._require_v2()
-        async with self.lock, self.engine.begin() as conn:
+
+        async def operation(conn: AsyncConnection) -> dict[str, Any] | None:
             found = (
                 await conn.execute(select(evaluations.c.id).where(evaluations.c.request_key == key))
             ).scalar_one_or_none()
             return await self._eval_snapshot(conn, found) if found is not None else None
+
+        return await self.read(operation)
 
     async def begin_eval(
         self, request: EvalRequest, target: dict[str, JsonValue], execution: dict[str, JsonValue]
@@ -1294,7 +1375,7 @@ class SQLiteStore:
     async def child_request(
         self, eval_id: str, case_id: str, repetition: int
     ) -> tuple[RunRequest, str]:
-        async with self.lock, self.engine.begin() as conn:
+        async def operation(conn: AsyncConnection) -> tuple[RunRequest, str]:
             snapshot = await self._eval_snapshot(conn, eval_id)
             if snapshot["status"] in TERMINAL or snapshot["stop_requested"]:
                 raise ServiceError("closed")
@@ -1315,6 +1396,8 @@ class SQLiteStore:
                 target=snapshot["request_json"]["target_key"],
             )
             return request, fingerprint(snapshot["target"])
+
+        return await self.read(operation)
 
     async def attach_child(self, eval_id: str, case_id: str, repetition: int, run_id: str) -> None:
         async def operation(conn: AsyncConnection) -> bool:
@@ -1728,26 +1811,84 @@ class SQLiteStore:
 
         await settled(self._write(operation))
 
+    async def backup_to(self, destination: Path) -> Path:
+        """Create a consistent online SQLite backup using sqlite3.Connection.backup().
+
+        Safe to run while WAL readers and writers are active. Writes to a 0600
+        staging file in the destination directory and atomically replaces the
+        target path, rejecting symlinked parents or targets.
+        """
+        if self.closed or self.path is None:
+            raise ServiceError("closed" if self.closed else "storage_unavailable", 503)
+        source_path = self.path
+
+        def _run_backup() -> Path:
+            target = destination.absolute()
+            if target == source_path.absolute():
+                raise ServiceError("invalid_input", 422)
+            for parent in reversed(target.parents):
+                if parent.is_symlink():
+                    raise ServiceError("invalid_input", 422)
+            if target.exists() and target.is_symlink():
+                raise ServiceError("invalid_input", 422)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            staging = target.with_name(f".{target.name}.{secrets.token_hex(8)}.tmp")
+            fd = os.open(
+                staging,
+                os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                0o600,
+            )
+            os.close(fd)
+            src = sqlite3.connect(
+                f"file:{source_path}?mode=ro", uri=True, timeout=5.0
+            )
+            dst = sqlite3.connect(str(staging), timeout=5.0)
+            try:
+                src.backup(dst, pages=256)
+                dst.execute("PRAGMA journal_mode=DELETE")
+            except BaseException:
+                dst.close()
+                src.close()
+                try:
+                    staging.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+            else:
+                dst.close()
+                src.close()
+                os.replace(staging, target)
+            return target
+
+        try:
+            return await asyncio.to_thread(_run_backup)
+        except ServiceError:
+            raise
+        except Exception:
+            raise ServiceError("storage_unavailable", 503) from None
+
     async def close(self) -> None:
         if self.closed:
             return
         self.closed = True
         self._notify_all_runs()
         try:
-            if not self.readonly and self.healthy:
-                try:
-                    def _checkpoint(sync_conn: Any) -> None:
-                        cursor = sync_conn.connection.cursor()
-                        try:
-                            cursor.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                        finally:
-                            cursor.close()
+            await self.engine.dispose()
+            if not self.readonly and self.healthy and self.path is not None:
+                db_path = self.path
 
-                    async with self.engine.connect() as conn:
-                        await conn.run_sync(_checkpoint)
+                def _finalize_wal() -> None:
+                    conn = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None)
+                    try:
+                        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                        conn.execute("PRAGMA journal_mode=DELETE")
+                    finally:
+                        conn.close()
+
+                try:
+                    await asyncio.to_thread(_finalize_wal)
                 except Exception:
                     pass
-            await self.engine.dispose()
         finally:
             os.close(self.fd)
 
