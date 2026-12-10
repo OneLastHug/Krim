@@ -89,18 +89,72 @@ def test_only_manifest_scripts_mounted_with_same_origin_headers(tmp_path):
 
 
 def test_observation_modules_registered_for_distribution():
-    import tomllib
-    from pathlib import Path
+    from scripts.verify_distribution import ROOT, distribution_contract
 
-    root = Path(__file__).resolve().parents[2]
-    project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
-    shipped = set(project["tool"]["hatch"]["build"]["targets"]["wheel"]["only-include"])
+    shipped = set(distribution_contract(ROOT)["wheel_files"])
     required = {"src/krim_agent/" + name for name in (
         "context/manifest.py", "observation_views.py", "api/observations.py", "script_assets.py",
     )}
     assert required <= shipped
-    assert "src/krim_agent/web/assets" in shipped
     assert "src/krim_agent/web/script-manifest.json" in shipped
+    assert "src/krim_agent/web/style-manifest.json" in shipped
+    assert any(
+        path.startswith("src/krim_agent/web/assets/app-") and path.endswith(".js")
+        for path in shipped
+    )
+    assert any(
+        path.startswith("src/krim_agent/web/assets/styles-") and path.endswith(".css")
+        for path in shipped
+    )
+
+
+def test_hashed_script_and_style_assets_receive_immutable_cache(tmp_path):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from krim_agent.api.web import mount_browser_ui
+    from krim_agent.script_assets import load_style_assets
+
+    manifest(tmp_path, path="assets/app-AbCd1234.js", body=b"console.log(1)")
+    css_body = b"body { color: black; }"
+    css_path = tmp_path / "assets/styles-ZyXw9876.css"
+    css_path.write_bytes(css_body)
+    (tmp_path / "style-manifest.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "styles": [
+                    {
+                        "path": "assets/styles-ZyXw9876.css",
+                        "size_bytes": len(css_body),
+                        "sha256": hashlib.sha256(css_body).hexdigest(),
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "index.html").write_text("<!doctype html>", encoding="utf-8")
+    (tmp_path / "THIRD-PARTY-NOTICES.txt").write_text("MIT", encoding="utf-8")
+
+    styles = load_style_assets(tmp_path)
+    assert [s.path for s in styles] == ["assets/styles-ZyXw9876.css"]
+
+    app = FastAPI()
+    mount_browser_ui(app, root=tmp_path)
+    with TestClient(app) as client:
+        js_resp = client.get("/ui/assets/app-AbCd1234.js")
+        assert js_resp.status_code == 200
+        assert js_resp.headers["cache-control"] == "public, max-age=31536000, immutable"
+
+        css_resp = client.get("/ui/assets/styles-ZyXw9876.css")
+        assert css_resp.status_code == 200
+        assert "text/css" in css_resp.headers["content-type"]
+        assert css_resp.headers["cache-control"] == "public, max-age=31536000, immutable"
+
+        html_resp = client.get("/ui/")
+        assert html_resp.status_code == 200
+        assert html_resp.headers["cache-control"] == "no-store"
 
 
 def test_script_assets_symlinks_rejected(tmp_path):

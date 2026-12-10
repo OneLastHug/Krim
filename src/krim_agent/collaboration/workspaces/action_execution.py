@@ -141,7 +141,7 @@ class PeerWorkspaceActionExecution:
         if not isinstance(arguments, dict):
             return False
         if child_workspace is not None:
-            from krim_agent.subagents.workspace_view import _relative
+            from krim_agent.workspace_isolation.paths import normalize_relative_path as _relative
 
             path = arguments.get("path")
             if not isinstance(path, str):

@@ -201,11 +201,18 @@ async def test_ui_static_exact_resources_headers_and_private_paths(tmp_path, key
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1"
     ) as client:
-        for name, mime in [
-            ("index.html", "text/html"),
-            ("assets/app.js", "javascript"),
-            ("assets/styles.css", "text/css"),
-            ("THIRD-PARTY-NOTICES.txt", "text/plain"),
+        assert (await client.get("/", follow_redirects=False)).headers["location"] == "/ui/"
+        html = (await client.get("/ui/")).text
+        import re
+
+        js_match = re.search(r"/ui/(assets/app-[A-Za-z0-9_-]+\.js)", html)
+        css_match = re.search(r"/ui/(assets/styles-[A-Za-z0-9_-]+\.css)", html)
+        assert js_match is not None and css_match is not None
+        for name, mime, expected_cache in [
+            ("index.html", "text/html", "no-store"),
+            (js_match.group(1), "javascript", "public, max-age=31536000, immutable"),
+            (css_match.group(1), "text/css", "public, max-age=31536000, immutable"),
+            ("THIRD-PARTY-NOTICES.txt", "text/plain", "no-store"),
         ]:
             for method in ["GET", "HEAD"]:
                 response = await client.request(method, "/ui/" + name)
@@ -214,12 +221,9 @@ async def test_ui_static_exact_resources_headers_and_private_paths(tmp_path, key
                 assert response.headers["content-security-policy"] == expected_csp
                 assert response.headers["x-content-type-options"] == "nosniff"
                 assert response.headers["referrer-policy"] == "no-referrer"
-                assert response.headers["cache-control"] == "no-store"
+                assert response.headers["cache-control"] == expected_cache
                 assert int(response.headers["content-length"]) > 0
                 assert bool(response.content) is (method == "GET")
-        assert (await client.get("/", follow_redirects=False)).headers["location"] == "/ui/"
-        html = (await client.get("/ui/")).text
-        assert "/ui/assets/app.js" in html and "/ui/assets/styles.css" in html
         headers = {"Authorization": "Bearer " + key} if key else {}
         for name in [
             "app.js",

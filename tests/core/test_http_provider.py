@@ -657,8 +657,16 @@ async def d2_http_resource_record(request, monkeypatch):
     import os
     from pathlib import Path
 
-    from krim_agent.execution.linux import fds
     from krim_agent.providers import openai_compatible
+
+    def fds() -> dict[str, str]:
+        result: dict[str, str] = {}
+        for fd in os.listdir("/proc/self/fd"):
+            try:
+                result[fd] = os.readlink("/proc/self/fd/" + fd)
+            except FileNotFoundError:
+                pass
+        return result
 
     before = fds()
     existing = asyncio.all_tasks()

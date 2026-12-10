@@ -26,8 +26,13 @@ from krim_agent.storage.subagent_models import (
     subagent_trees,
 )
 from krim_agent.subagents.parent_snapshot import capture_parent_baseline, parent_snapshot_identity
-from krim_agent.subagents.workspace import WorkspaceAssignment, WorkspaceMode, workspace_directory
 from krim_agent.subagents.workspace_view import WorkspaceViewBinding, WorkspaceViewPort
+from krim_agent.workspace_isolation import (
+    WorkspaceAssignment,
+    WorkspaceMode,
+    patch_from_event,
+    workspace_directory,
+)
 
 
 async def _none() -> None:
@@ -443,7 +448,6 @@ class ChildWorkspaceHost:
     ) -> Any:
         from krim_agent.collaboration.execution.workspace_lifecycle import _artifact
         from krim_agent.storage.peer_workspace_models import peer_workspace_artifacts
-        from krim_agent.subagents.integration import _patch_from_event
 
         async def write(conn: Any) -> Any:
             task = (await conn.execute(select(subagent_tasks).where(
@@ -474,7 +478,7 @@ class ChildWorkspaceHost:
             ).order_by(run_events.c.seq.desc()))).scalars().all()
             if not events:
                 raise ServiceError("not_found", 404)
-            patch = _patch_from_event(events[0])
+            patch = patch_from_event(events[0])
             pseudo = SimpleNamespace(
                 artifact=SimpleNamespace(child_workspace=facts, child_task_id=task_id,
                                          source_run_id=task["run_id"], patch=patch),
@@ -578,14 +582,13 @@ class ChildWorkspaceHost:
         await self._quiet_root_effects(conn, task["parent_run_id"])
         await self.execution.workspace_host._require_runs_quiet(conn, {task["run_id"]})
         run = (await conn.execute(select(runs).where(runs.c.id == task["run_id"]))).mappings().one()
-        from krim_agent.subagents.integration import _patch_from_event
 
         events = (await conn.execute(select(run_events.c.data).where(
             run_events.c.run_id == task["run_id"], run_events.c.kind == "workspace_patch",
         ).order_by(run_events.c.seq.desc()))).scalars().all()
         if (run["status"] not in {"completed", "failed", "aborted", "interrupted"}
                 or not events
-                or _patch_from_event(events[0]).fingerprint != context.artifact.patch.fingerprint):
+                or patch_from_event(events[0]).fingerprint != context.artifact.patch.fingerprint):
             raise ServiceError("artifact_conflict")
 
     def _bootstrap_arguments(self, facts: Any) -> dict[str, Any]:

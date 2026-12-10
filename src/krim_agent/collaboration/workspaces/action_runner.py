@@ -35,18 +35,18 @@ from krim_agent.development.contracts import OperationIdentity, OperationReceipt
 from krim_agent.runtime.contracts import ExecutionBudget
 from krim_agent.runtime.recovery import BOOTSTRAP_CHECKPOINT_FORMAT, BootstrapResume
 from krim_agent.runtime.sdk_execution import Parked
-from krim_agent.subagents.workspace import (
-    SKIP_DIRECTORIES,
+from krim_agent.subagents.workspace import WorkspaceIsolation, WorkspacePort
+from krim_agent.tools.core import Invocation
+from krim_agent.workspace_isolation import (
     IntegrationOutcome,
     WorkspaceAssignment,
     WorkspaceBaseline,
-    WorkspaceIsolation,
     WorkspacePatch,
-    WorkspacePort,
     baseline_fingerprint,
+    patch_fingerprint,
+    validate_managed_path,
     workspace_directory,
 )
-from krim_agent.tools.core import Invocation
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -59,13 +59,9 @@ SUMMARY_KIND = "workspace_action_summary"
 _DISPLAY_TOOL = "workspace_action"
 
 
-def _managed_path(path: str) -> None:
-    if (not path or path.startswith("/") or "\\" in path or ":" in path
-            or any(ord(char) < 32 for char in path)
-            or any(part in {"", ".", ".."} for part in path.split("/"))):
-        raise ValueError("action paths must be canonical project-relative paths")
-    if any(part in SKIP_DIRECTORIES for part in path.split("/")):
-        raise ValueError("action paths must stay outside managed namespaces")
+_managed_path = validate_managed_path
+_baseline_fingerprint = baseline_fingerprint
+_patch_fingerprint = patch_fingerprint
 
 
 def _outcome_with_tuple_lists(value: object) -> object:
@@ -76,18 +72,6 @@ def _outcome_with_tuple_lists(value: object) -> object:
         if isinstance(result.get(key), list):
             result[key] = tuple(result[key])
     return result
-
-
-def _baseline_fingerprint(baseline: WorkspaceBaseline) -> str:
-    return baseline_fingerprint(baseline)
-
-
-def _patch_fingerprint(patch: WorkspacePatch) -> str:
-    return fingerprint({
-        "baseline": patch.baseline_fingerprint,
-        "changes": [change.model_dump(mode="json") for change in patch.changes],
-        "truncated": patch.truncated,
-    })
 
 
 class PeerActionContext(StrictModel):

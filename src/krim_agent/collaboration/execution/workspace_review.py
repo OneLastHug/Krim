@@ -25,7 +25,7 @@ from krim_agent.storage.peer_workspace_models import (
     peer_workspace_preparations,
 )
 from krim_agent.subagents.workspace import SandboxWorkspaceReader
-from krim_agent.subagents.workspace_view import _relative
+from krim_agent.workspace_isolation.paths import normalize_relative_path as _relative
 
 from . import phases
 from .workspace import _file_path

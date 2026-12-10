@@ -20,143 +20,52 @@ import difflib
 import hashlib
 import re
 import time
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from typing import Any, Literal, Protocol, cast
 
-from pydantic import Field
+from krim_agent.contracts import ServiceError, fingerprint
+from krim_agent.workspace_isolation.models import (
+    DEFAULT_LIMITS,
+    BaselineSource,
+    FileChange,
+    FileEntry,
+    IntegrationOutcome,
+    WorkspaceAssignment,
+    WorkspaceBaseline,
+    WorkspaceLimits,
+    WorkspaceMode,
+    WorkspacePatch,
+    baseline_fingerprint,
+    manifest_fingerprint,
+    patch_fingerprint,
+)
+from krim_agent.workspace_isolation.paths import (
+    AGENT_ID_PATTERN,
+    MANAGEMENT_ROOT,
+    SKIP_DIRECTORIES,
+    is_valid_managed_path,
+    workspace_directory,
+)
 
-from krim_agent.contracts import ServiceError, StrictModel, fingerprint
-
-WorkspaceMode = Literal["shared_read_only", "isolated_write"]
-BaselineSource = Literal["git_head", "working_tree", "non_git", "parent_snapshot"]
-
-# 项目根下保留给宿主簿记的命名空间；基线与补丁清单一律跳过，避免把任务
-# 输入或他人工作区当作用户文件。敏感目录沿用沙箱面已有的过滤语义。
-MANAGEMENT_ROOT = ".krim"
-SKIP_DIRECTORIES = frozenset({".git", ".krim", "node_modules", ".venv"})
-AGENT_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
-
-
-@dataclass(frozen=True)
-class WorkspaceLimits:
-    """Bounded manifests, bounded patch text and bounded workspace copies;
-    exceeding a bound marks the result truncated instead of silently
-    pretending the snapshot is complete."""
-
-    max_files: int = 2000
-    max_depth: int = 12
-    max_entries_per_directory: int = 400
-    max_patch_file_bytes: int = 65536
-    max_patch_bytes: int = 262_144
-    max_read_page: int = 65536
-    # 副本初始化（沙箱内 bootstrap 命令）的边界；超出即 truncated 并上报。
-    max_copy_files: int = 400
-    max_copy_file_bytes: int = 1_048_576
-
-    def copy_bounds(self) -> dict[str, int]:
-        return {
-            "max_files": self.max_copy_files,
-            "max_file_bytes": self.max_copy_file_bytes,
-        }
-
-
-DEFAULT_LIMITS = WorkspaceLimits()
-
-
-class FileEntry(StrictModel):
-    path: str = Field(min_length=1, max_length=512)
-    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
-    size: int = Field(ge=0)
-
-
-class WorkspaceBaseline(StrictModel):
-    """Source snapshot an isolated workspace was cut from.
-
-    ``manifest`` covers tracked and uncommitted files alike; ``head`` is the
-    git HEAD commit when readable and ``None`` otherwise (never a reason to
-    skip the manifest). ``truncated`` marks bounds exceeded during capture.
-    """
-
-    mode: WorkspaceMode
-    project_id: str = Field(min_length=1, max_length=36)
-    input_version: int = Field(ge=1)
-    manifest: tuple[FileEntry, ...]
-    head: str | None = None
-    truncated: bool = False
-    fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
-    baseline_source: BaselineSource | None = Field(
-        default=None, exclude_if=lambda value: value is None,
-    )
-    source_view_id: str | None = Field(
-        default=None, min_length=1, max_length=128,
-        pattern=r"^[A-Za-z0-9_.:-]+$", exclude_if=lambda value: value is None,
-    )
-
-
-class WorkspaceAssignment(StrictModel):
-    """What a spawn hands to its worker and what the root retains.
-
-    ``shared_read_only`` carries no directory; ``isolated_write`` must carry
-    the controlled directory and the baseline fingerprint it was cut from.
-    """
-
-    mode: WorkspaceMode
-    agent_id: str = Field(min_length=1, max_length=64)
-    source_project_id: str = Field(min_length=1, max_length=36)
-    workspace_project_id: str = Field(min_length=1, max_length=36)
-    directory: str | None = Field(default=None, max_length=512)
-    baseline_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
-    input_version: int = Field(ge=1)
-    baseline_source: BaselineSource | None = Field(
-        default=None, exclude_if=lambda value: value is None,
-    )
-    source_view_id: str | None = Field(
-        default=None, min_length=1, max_length=128,
-        pattern=r"^[A-Za-z0-9_.:-]+$", exclude_if=lambda value: value is None,
-    )
-
-
-class FileChange(StrictModel):
-    """One delivered path. ``content`` carries the full new text for
-    applicable changes; ``diff`` is best-effort review material only."""
-
-    path: str = Field(min_length=1, max_length=512)
-    kind: Literal["modified", "added", "removed"]
-    base_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
-    result_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
-    size: int = Field(default=0, ge=0)
-    binary: bool = False
-    diff: str | None = None
-    diff_truncated: bool = False
-    content: str | None = None
-
-
-class WorkspacePatch(StrictModel):
-    """Delivered diff artifact plus the exact baseline it applies to."""
-
-    mode: WorkspaceMode = "isolated_write"
-    source_project_id: str = Field(min_length=1, max_length=36)
-    workspace_project_id: str = Field(min_length=1, max_length=36)
-    directory: str = Field(min_length=1, max_length=512)
-    input_version: int = Field(ge=1)
-    baseline_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
-    changes: tuple[FileChange, ...]
-    truncated: bool = False
-    created_at: float = Field(ge=0)
-    fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
-
-
-class IntegrationOutcome(StrictModel):
-    """Explicit integration result; failures never overwrite the patch."""
-
-    state: Literal["integrated", "baseline_changed", "artifact_changed", "failed"]
-    patch_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
-    applied: tuple[str, ...] = ()
-    skipped: tuple[str, ...] = ()
-    pending: tuple[str, ...] = ()
-    conflicts: tuple[str, ...] = Field(default=(), exclude_if=lambda value: not value)
-    code: str | None = None
-    post_fingerprint: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+__all__ = [
+    "AGENT_ID_PATTERN",
+    "BaselineSource",
+    "DEFAULT_LIMITS",
+    "FileChange",
+    "FileEntry",
+    "IntegrationOutcome",
+    "MANAGEMENT_ROOT",
+    "SKIP_DIRECTORIES",
+    "WorkspaceAssignment",
+    "WorkspaceBaseline",
+    "WorkspaceLimits",
+    "WorkspaceMode",
+    "WorkspacePatch",
+    "WorkspacePort",
+    "baseline_fingerprint",
+    "patch_fingerprint",
+    "workspace_directory",
+]
 
 
 class WorkspacePort(Protocol):
@@ -186,13 +95,6 @@ class WorkspacePort(Protocol):
     ) -> dict[str, Any]: ...
 
     async def git_head(self, project_id: str) -> str | None: ...
-
-
-def workspace_directory(agent_id: str) -> str:
-    """The controlled namespace inside the sandbox project; never a host path."""
-    if AGENT_ID_PATTERN.fullmatch(agent_id) is None:
-        raise ValueError("invalid agent identity for a workspace directory")
-    return f"{MANAGEMENT_ROOT}/subagent-workspaces/{agent_id}"
 
 
 class SandboxWorkspaceReader:
@@ -275,46 +177,7 @@ def validate_assignment(
     return assignment
 
 
-def _manifest_fingerprint(
-    *,
-    mode: str,
-    project_id: str,
-    input_version: int,
-    entries: list[FileEntry],
-    head: str | None,
-    truncated: bool,
-    baseline_source: str | None = None,
-    source_view_id: str | None = None,
-) -> str:
-    payload: dict[str, Any] = {
-        "mode": mode,
-        "project_id": project_id,
-        "input_version": input_version,
-        "manifest": [entry.model_dump(mode="json") for entry in entries],
-        "head": head,
-        "truncated": truncated,
-    }
-    if baseline_source is not None:
-        if baseline_source not in {"git_head", "working_tree", "non_git", "parent_snapshot"}:
-            raise ServiceError("input_revision_conflict")
-        payload.update({
-            "format": "workspace-baseline/2", "baseline_source": baseline_source,
-            "source_view_id": source_view_id,
-        })
-    elif source_view_id is not None:
-        raise ServiceError("input_revision_conflict")
-    return fingerprint(payload)
-
-
-def baseline_fingerprint(baseline: WorkspaceBaseline) -> str:
-    """One version-aware recipe; old frozen manifests retain their exact hash."""
-    return _manifest_fingerprint(
-        mode=baseline.mode, project_id=baseline.project_id,
-        input_version=baseline.input_version, entries=list(baseline.manifest),
-        head=baseline.head, truncated=baseline.truncated,
-        baseline_source=getattr(baseline, "baseline_source", None),
-        source_view_id=getattr(baseline, "source_view_id", None),
-    )
+_manifest_fingerprint = manifest_fingerprint
 
 
 def _versioned_baseline(baseline: WorkspaceBaseline) -> bool:
@@ -491,10 +354,7 @@ def baseline_from_git_snapshot(
     if paths != sorted(set(paths)):
         raise ServiceError("input_revision_conflict")
     for path in paths:
-        if (path.startswith("/") or "\\" in path or ":" in path
-                or any(ord(char) < 32 for char in path)
-                or any(part in {"", ".", ".."} or part in SKIP_DIRECTORIES
-                       for part in path.split("/"))):
+        if not is_valid_managed_path(path):
             raise ServiceError("input_revision_conflict")
     return WorkspaceBaseline.model_validate({
         "mode": mode, "project_id": project_id, "input_version": input_version,

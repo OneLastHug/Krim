@@ -84,7 +84,7 @@ def _preparations_table() -> Any:
 def _bootstrap_command(directory: str, intent: Any = None) -> str:
     from krim_agent.subagents.isolated_bootstrap import bootstrap_command
     from krim_agent.subagents.providers.process import workspace_prepare_options
-    from krim_agent.subagents.workspace import WorkspaceLimits
+    from krim_agent.workspace_isolation import WorkspaceLimits
 
     options = (WorkspaceLimits().copy_bounds() if intent is None else workspace_prepare_options(
         intent.assignment, intent.baseline,
@@ -114,21 +114,21 @@ def _verified_manifest(events: Any, raw_receipt: Any) -> dict[str, Any]:
     """Use the bootstrap's exact result/identity validation on transaction rows."""
     from krim_agent.contracts import ToolObservation
     from krim_agent.development.contracts import OperationReceipt
-    from krim_agent.subagents.isolated_bootstrap import (
-        _persisted_result,
-        _verified_result,
-        _verify_result_evidence,
+    from krim_agent.workspace_isolation import (
+        WorkspaceLimits,
+        persisted_bootstrap_result,
+        verified_bootstrap_result,
+        verify_bootstrap_evidence,
     )
-    from krim_agent.subagents.workspace import WorkspaceLimits
 
     receipt = OperationReceipt.model_validate(raw_receipt)
     if (receipt.state != "completed"
             or receipt.result_ref != receipt.identity.call_id):
         raise ServiceError("facts_corrupt")
     records = [SimpleNamespace(kind=row["kind"], data=row["data"]) for row in events]
-    evidence = _persisted_result(records, receipt)
+    evidence = persisted_bootstrap_result(records, receipt)
     if evidence is not None:
-        manifest = _verify_result_evidence(evidence, receipt, records)
+        manifest = verify_bootstrap_evidence(evidence, receipt, records)
     else:
         end = next((row for row in reversed(records) if row.kind == "tool_end"
                     and row.data.get("call_id") == receipt.identity.call_id), None)
@@ -138,7 +138,7 @@ def _verified_manifest(events: Any, raw_receipt: Any) -> dict[str, Any]:
         if (observed.name != "shell" or observed.status != "ok"
                 or observed.result_available is not True):
             raise ServiceError("facts_corrupt")
-        manifest = _verified_result(observed.value)
+        manifest = verified_bootstrap_result(observed.value)
     count_bound = WorkspaceLimits().max_copy_files
     if manifest.get("version") == 2 and manifest.get("baseline_source") == "parent_snapshot":
         count_bound = 100000
@@ -151,7 +151,7 @@ def _verified_manifest(events: Any, raw_receipt: Any) -> dict[str, Any]:
 
 def _intent_view(raw: Any, *, phase: str, run_id: Any) -> SimpleNamespace:
     """Rebuild the persisted intent without importing the R3 contract module."""
-    from krim_agent.subagents.workspace import WorkspaceAssignment, WorkspaceBaseline
+    from krim_agent.workspace_isolation import WorkspaceAssignment, WorkspaceBaseline
 
     if not isinstance(raw, dict):
         raise ServiceError("facts_corrupt")

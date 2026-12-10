@@ -1797,7 +1797,15 @@ async def test_hot_delivery_capacity_admission(tmp_path, monkeypatch, kind):
 
     from krim_agent.evaluation.domain import clone, neutral_fingerprint
     from krim_agent.evaluation.hot_types import CaptureRecord, receipts_root, request_hash
-    from krim_agent.execution.linux import fds
+
+    def fds() -> dict[str, str]:
+        result: dict[str, str] = {}
+        for fd in os.listdir("/proc/self/fd"):
+            try:
+                result[fd] = os.readlink("/proc/self/fd/" + fd)
+            except FileNotFoundError:
+                pass
+        return result
 
     evidence = {
         "kind": kind,

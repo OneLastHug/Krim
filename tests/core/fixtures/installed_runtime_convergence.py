@@ -60,7 +60,11 @@ def main() -> None:
     assert distribution.version in cli.stdout
 
     web = installed / "krim_agent" / "web"
-    for filename, field in (("script-manifest.json", "scripts"), ("font-manifest.json", "fonts")):
+    for filename, field in (
+        ("script-manifest.json", "scripts"),
+        ("style-manifest.json", "styles"),
+        ("font-manifest.json", "fonts"),
+    ):
         manifest = json.loads((web / filename).read_text(encoding="utf-8"))
         for item in manifest[field]:
             data = (web / item["path"]).read_bytes()

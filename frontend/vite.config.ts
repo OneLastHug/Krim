@@ -17,12 +17,12 @@ export default defineConfig({
     license: { fileName: ".vite/licenses.json" },
     rolldownOptions: {
       output: {
-        entryFileNames: "assets/app.js",
-        chunkFileNames: "assets/[name].js",
+        entryFileNames: "assets/app-[hash].js",
+        chunkFileNames: "assets/[name]-[hash].js",
         assetFileNames: asset => asset.names.some(name => name.endsWith(".woff2"))
           ? "assets/fonts/[name]-[hash].woff2"
           : asset.names.some(name => name.endsWith(".css"))
-            ? "assets/styles.css"
+            ? "assets/styles-[hash].css"
             : "assets/[name][extname]",
       },
     },

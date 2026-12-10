@@ -29,7 +29,7 @@ jobs:
       - name: Install Python development dependencies
         run: uv sync --locked --python 3.12 --group dev --extra personal-mcp
       - name: Lint Python source with ruff
-        run: uv run --locked ruff check src/krim_agent tests/core/test_hardening_fixes.py tests/core/test_phase2_optimizations.py tests/core/test_composition_refactor.py tests/core/test_observability_o0_and_eval_e0.py
+        run: uv run --locked ruff check src/krim_agent tests/core/test_hardening_fixes.py tests/core/test_phase2_optimizations.py tests/core/test_composition_refactor.py tests/core/test_workspace_isolation_layer.py tests/core/test_observability_o0_and_eval_e0.py
       - name: Type-check hardened core modules with mypy
         run: >-
           uv run --locked mypy
@@ -67,12 +67,17 @@ jobs:
           src/krim_agent/storage/sessions.py
           src/krim_agent/storage/sqlite.py
           src/krim_agent/tools/runtime.py
+          src/krim_agent/workspace_isolation/__init__.py
+          src/krim_agent/workspace_isolation/evidence.py
+          src/krim_agent/workspace_isolation/models.py
+          src/krim_agent/workspace_isolation/paths.py
       - name: Check model gateway and hardening regressions
         run: >-
           uv run --locked python -m pytest -q
           tests/core/test_hardening_fixes.py
           tests/core/test_phase2_optimizations.py
           tests/core/test_composition_refactor.py
+          tests/core/test_workspace_isolation_layer.py
           tests/core/test_observability_o0_and_eval_e0.py
           tests/core/test_model_gateway_settings.py
           tests/core/test_model_gateway_api.py::test_missing_vault_returns_specific_service_error_without_saving

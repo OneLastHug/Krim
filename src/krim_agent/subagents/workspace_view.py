@@ -13,6 +13,7 @@ from typing import Any
 
 from krim_agent.contracts import ServiceError
 from krim_agent.subagents.workspace import WorkspacePort
+from krim_agent.workspace_isolation.paths import normalize_relative_path as _relative
 
 
 @dataclass(frozen=True)
@@ -30,16 +31,6 @@ class WorkspaceViewBinding:
         if (len(parts) < 3 or parts[:2] != [".krim", "subagent-workspaces"]
                 or not self.identity or not self.project_id):
             raise ValueError("parent view must identify a controlled workspace")
-
-
-def _relative(path: str, *, allow_root: bool = True) -> str:
-    if allow_root and path in {"", "."}:
-        return ""
-    if (not isinstance(path, str) or not path or path.startswith("/") or "\\" in path
-            or ":" in path or any(ord(character) < 32 for character in path)
-            or any(part in {"", ".", ".."} for part in path.split("/"))):
-        raise ServiceError("invalid_input", 422)
-    return path
 
 
 class WorkspaceViewPort:

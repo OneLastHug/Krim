@@ -5,6 +5,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from krim_agent.contracts import ServiceError
+from krim_agent.workspace.types import Receipt
+
+__all__ = ["Profile", "Receipt", "Request", "path_parts"]
 
 
 def path_parts(name: str) -> tuple[str, ...]:
@@ -90,15 +93,3 @@ class Request:
             raise ServiceError("artifact_limit")
         if self.cwd != ".":
             path_parts(self.cwd)
-
-
-@dataclass(frozen=True)
-class Receipt:
-    exit_code: int | None
-    stdout: bytes
-    stderr: bytes
-    files: dict[str, bytes]
-    output_complete: bool
-    cleanup: str
-    code: str | None
-    evidence: str

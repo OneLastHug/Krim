@@ -13,7 +13,6 @@ from pathlib import Path
 from typing import Any
 
 from krim_agent.contracts import ServiceError, fingerprint
-from krim_agent.execution.types import Receipt
 from krim_agent.runtime.contracts import settled
 from krim_agent.storage import work
 from krim_agent.storage.sqlite import SQLiteStore
@@ -24,6 +23,7 @@ from krim_agent.workspace.types import (
     ArtifactRevision,
     ExecutionAccess,
     InputSnapshotRequest,
+    Receipt,
 )
 
 

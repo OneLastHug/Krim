@@ -326,3 +326,15 @@ class WorkView(StrictModel):
     effects: tuple[PublicEffect, ...] = Field(max_length=32)
     verification: Verification | None
     effective_fingerprint: Digest | None
+
+
+@dataclass(frozen=True)
+class Receipt:
+    exit_code: int | None
+    stdout: bytes
+    stderr: bytes
+    files: dict[str, bytes]
+    output_complete: bool
+    cleanup: str
+    code: str | None
+    evidence: str
