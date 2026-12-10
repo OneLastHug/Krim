@@ -16,7 +16,7 @@ chmod 700 "${KRIM_HOME}" "${KRIM_HOME}/.data"
 # 1. Generate a per-codespace secret vault master key (0600, symlink-free) so
 # visitors can save their own model gateway API keys in the web UI.
 if [ ! -f "${VAULT_KEY}" ]; then
-  uv run --locked python -c '
+  uv run --frozen python -c '
 import os, sys
 from pathlib import Path
 from krim_agent.account_mcp.secrets import MasterKeyring
@@ -30,13 +30,13 @@ fi
 # Host header, which requires managed auth (or api_key) to pass LocalBoundary.
 if [ ! -f "${LOGIN_KEY_FILE}" ]; then
   BOOTSTRAP_JSON="$(
-    uv run --locked python -m krim_agent account bootstrap \
+    uv run --frozen python -m krim_agent account bootstrap \
       --database "${KRIM_DB}" \
       --display-name "Demo Admin" \
       --request-key "codespace-bootstrap-1"
   )"
   TOKEN="$(
-    printf '%s' "${BOOTSTRAP_JSON}" | uv run --locked python -c '
+    printf '%s' "${BOOTSTRAP_JSON}" | uv run --frozen python -c '
 import json, sys
 data = json.load(sys.stdin)
 token = data.get("token")
@@ -55,7 +55,7 @@ fi
 # loopback with X-Forwarded-Proto: https, which uvicorn trusts by default).
 if [ ! -f "${KRIM_CFG}" ]; then
   cp deployment/krim.yaml.example "${KRIM_CFG}"
-  uv run --locked python -c '
+  uv run --frozen python -c '
 import sys, yaml
 from pathlib import Path
 
@@ -73,7 +73,7 @@ fi
 
 # 4. Start the Krim server in the background if not already running.
 if ! pgrep -f "krim_agent serve --config ${KRIM_CFG}" >/dev/null 2>&1; then
-  nohup uv run --locked python -m krim_agent serve --config "${KRIM_CFG}" >"${LOG_FILE}" 2>&1 &
+  nohup uv run --frozen python -m krim_agent serve --config "${KRIM_CFG}" >"${LOG_FILE}" 2>&1 &
   for _ in $(seq 1 30); do
     if python3 -c 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:8765/healthz", timeout=1)' >/dev/null 2>&1; then
       break
