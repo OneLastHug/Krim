@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { ChevronDown, Folder, RefreshCw, Terminal } from "lucide-react";
 import type { DisplayTheme } from "../lib/use-display-theme";
 import type { Actor, Session } from "../lib/session-contracts";
@@ -20,7 +20,7 @@ import { SessionExecutionControl } from "./SessionExecutionControl";
 import { ChatComposer } from "./ChatComposer";
 import { Button } from "./ui/button";
 import { chatCopy as c, chatReason } from "../lib/copy";
-import { WorkspacePanel } from "./WorkspacePanel";
+const WorkspacePanel = lazy(() => import("./WorkspacePanel").then(module => ({ default: module.WorkspacePanel })));
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "./ui/dialog";
 import { PopoverMenu } from "./popover-menu";
 import { contextCount } from "./ContextSummary";
@@ -199,7 +199,7 @@ export function ChatWorkbench({ theme, apiKey, active, fence, onLegacy, onConnec
         <SessionFeatures key={JSON.stringify([apiKey, chat.actor?.principal_id, chat.actor?.generation, chat.workspace, chat.id])} chat={chat} apiKey={apiKey} active={active} fence={fence} backgroundRunning={subagents.members.some(member => ["running", "approval"].includes(subagentState(member)))} />
       </ChatHistory>
       <SubagentSummary state={subagents} chat={chat}/>
-      {workspaceMode ? <details className="workspace-task-area"><summary><strong>工作区任务</strong><span>输入文件、工作请求与完成条件</span></summary><WorkspacePanel key={JSON.stringify([chat.actor?.principal_id, chat.actor?.generation, chat.workspace, chat.id])} chat={chat} apiKey={apiKey} active={active} fence={fence} /></details> : <ChatComposer chat={{ ...chat, submit: sendWithPreparation }} busy={!!starting} onStart={starting ? undefined : () => { void start(); }} />}
+      {workspaceMode ? <details className="workspace-task-area"><summary><strong>工作区任务</strong><span>输入文件、工作请求与完成条件</span></summary><Suspense fallback={null}><WorkspacePanel key={JSON.stringify([chat.actor?.principal_id, chat.actor?.generation, chat.workspace, chat.id])} chat={chat} apiKey={apiKey} active={active} fence={fence} /></Suspense></details> : <ChatComposer chat={{ ...chat, submit: sendWithPreparation }} busy={!!starting} onStart={starting ? undefined : () => { void start(); }} />}
       <footer className="chat-controls" aria-label="会话控制栏">
         <div className="chat-controls-left"><button type="button" className="control-chip" disabled={!chat.ready} onClick={() => openDevelopmentPanel(chat, "environment")}><Terminal aria-hidden="true"/>Linux 环境</button><button type="button" className="control-chip" disabled={!chat.ready} onClick={() => chat.session ? openDevelopmentPanel(chat, "project") : setProjectPickerOpen(true)}><Folder aria-hidden="true"/>{development.project?.title ?? projects.find(project => project.project_id === newProject)?.title ?? "选择项目"}</button></div>
         <div className="chat-controls-right">

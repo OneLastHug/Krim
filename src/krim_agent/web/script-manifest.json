@@ -2,19 +2,139 @@
   "version": 1,
   "scripts": [
     {
+      "path": "assets/AccountSettings.js",
+      "size_bytes": 46412,
+      "sha256": "08fca44789d16bc43c8f30e3be1d5905015fc9e908e19695096ec0e157c7ec24"
+    },
+    {
+      "path": "assets/Configuration.js",
+      "size_bytes": 50134,
+      "sha256": "ce9810066266257505be36da7fd8d1e4c922660dc404ed2b51b0759f1657738a"
+    },
+    {
+      "path": "assets/EvaluationAutomationPanel.js",
+      "size_bytes": 50483,
+      "sha256": "3f99c61699755ab3232421690d710c21fe61a7916aeda02e47bfcee1c9bf4a4a"
+    },
+    {
+      "path": "assets/EvaluationProductWorkbench.js",
+      "size_bytes": 56945,
+      "sha256": "d0b1e195c8cdb26b1f22135ad0dcfb920c26e95c0031dfd2cf81c9ed14db3ed1"
+    },
+    {
+      "path": "assets/EvaluationWorkbench.js",
+      "size_bytes": 32681,
+      "sha256": "9cb9fa5a15efc7729381b4d1134bd574ce9b37d0e60354cb783ad8e198a87d6f"
+    },
+    {
+      "path": "assets/ModelGatewaySettings.js",
+      "size_bytes": 29883,
+      "sha256": "7fcac40074012c65e4a0b95c6b638f69b4693ae21b3d8a3cd9fb9f74a685310b"
+    },
+    {
+      "path": "assets/ParticipantAvatar.js",
+      "size_bytes": 5311,
+      "sha256": "41c754655f60eae3e24c8f72511365a3b2f7cf35361cbda52626a8666674333c"
+    },
+    {
+      "path": "assets/Rooms.js",
+      "size_bytes": 4407,
+      "sha256": "a4e6673cbf7f4e6896cb1ab66b1ace61e2894a1a22646d066f2360fb62465560"
+    },
+    {
+      "path": "assets/RunComposer.js",
+      "size_bytes": 1267,
+      "sha256": "b12869b268f9b419dcc2811ae1550aa77a69f2638ed3a74ec322b868df7d867c"
+    },
+    {
+      "path": "assets/RunWorkspace.js",
+      "size_bytes": 22200,
+      "sha256": "245a0a3450ac0a3cb88bc9dac336dd510c0e4e2c7c4758c843e489ef1996ae15"
+    },
+    {
+      "path": "assets/Thread.js",
+      "size_bytes": 136631,
+      "sha256": "94ac86abeab95e0e64e81ecd37322b5647ca691c7f64404b3d4f9ae60c2554d1"
+    },
+    {
+      "path": "assets/WorkspacePanel.js",
+      "size_bytes": 33640,
+      "sha256": "62cf11f082ccff1ebe9c8bad0c133a1260592d2d8bcf2fb21f760b43f652dfbe"
+    },
+    {
+      "path": "assets/api.js",
+      "size_bytes": 2076,
+      "sha256": "034ff0bd4e40d6bff3b302ce40febaddebee2b68891a02261703b893bc8cf6ab"
+    },
+    {
       "path": "assets/app.js",
-      "size_bytes": 1552236,
-      "sha256": "ab26b8f08c5e455cef75752c7e4b4594cb8245dca60028493cdbf0e6eed559f7"
+      "size_bytes": 1001813,
+      "sha256": "13a04af33f4352d8cabf9e887cb1ac7c310455622f475bc21b9c0636de47a35f"
+    },
+    {
+      "path": "assets/button.js",
+      "size_bytes": 39091,
+      "sha256": "c6eb7cb2b2804b0f903b38fae328811b3b7190eae4e69a0f9b68271afa3e20b7"
+    },
+    {
+      "path": "assets/contracts.js",
+      "size_bytes": 4123,
+      "sha256": "53bde33b5c7b6fd9fb567901e68574d809581019d295ba9d44bbe2d4d295f0c2"
+    },
+    {
+      "path": "assets/inertValue.js",
+      "size_bytes": 13462,
+      "sha256": "04a21716df5ea7ab0fb993d7c85623990160f1d20e8c49385f36b697d3b6006b"
+    },
+    {
+      "path": "assets/jsx-runtime.js",
+      "size_bytes": 8911,
+      "sha256": "bcb9f6586cd973c2fb2faa4a2d38d4b06660e2fe2806aaa0de1c39306ff0f69a"
     },
     {
       "path": "assets/observability.js",
-      "size_bytes": 67701,
-      "sha256": "f849dccda0623dcd8b4a2dea00edb168e2056aaa44d1b0e18e4aa69f259b8fa2"
+      "size_bytes": 68051,
+      "sha256": "b775b61d0cb774a5a46f9e5333e5841a4d7a87b5a5e51a7015ced05810aeeee6"
+    },
+    {
+      "path": "assets/plus.js",
+      "size_bytes": 384,
+      "sha256": "d200cc5ec7c698ccff31d563dce819633604372ac88fdf98f954f6774c97af72"
+    },
+    {
+      "path": "assets/product-evaluation.js",
+      "size_bytes": 9055,
+      "sha256": "0b456db2d2a7ece52f11f1255d2124d4b2b91274f3fe31f05e09afba597b139f"
     },
     {
       "path": "assets/quality.js",
-      "size_bytes": 27685,
-      "sha256": "0fbab4e8404f3c976648a352a9dfd1e06f6f97255f50d5e5e6548e6b6dec5b99"
+      "size_bytes": 27752,
+      "sha256": "703f10f559c32a2a5cfb2490c051561acd86492d63102f3c89ba0b5ac09d3295"
+    },
+    {
+      "path": "assets/refresh-cw.js",
+      "size_bytes": 346,
+      "sha256": "c5a5ec7ba095dc788234e03d1250a08be6d0ad7ba08513186a41943d6251e8d7"
+    },
+    {
+      "path": "assets/use-model-gateways.js",
+      "size_bytes": 11096,
+      "sha256": "4e370e02090ead070ffa8b92081630bb11bd3a903a39c669acdf9b540995cc69"
+    },
+    {
+      "path": "assets/useOnMount.js",
+      "size_bytes": 993,
+      "sha256": "8b222765bab0eae7fece31c7344dbd7305919d8e436d0e5079ca3025f6c30009"
+    },
+    {
+      "path": "assets/useTimeout.js",
+      "size_bytes": 439,
+      "sha256": "b2deac729e561379789401d1dfa801f98633d43fa86af734caf047d9f2235d0d"
+    },
+    {
+      "path": "assets/user-plus.js",
+      "size_bytes": 335,
+      "sha256": "1584e7a3985a92d8062ea841df5523e93dac3a1df64f04383e09fe50c7503ac4"
     }
   ]
 }

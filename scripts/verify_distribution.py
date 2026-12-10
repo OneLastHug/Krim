@@ -37,6 +37,10 @@ from krim_agent.font_assets import (  # noqa: E402
     FontManifestError,
     load_font_assets,
 )
+from krim_agent.script_assets import (  # noqa: E402
+    ScriptAsset,
+    load_script_assets,
+)
 
 
 def _read_declared_version(root: Path) -> str:
@@ -52,6 +56,8 @@ def _read_declared_version(root: Path) -> str:
 EXPECTED_PYTHON_VERSION = _read_declared_version(ROOT)
 FONT_MANIFEST_SOURCE = f"src/krim_agent/web/{FONT_MANIFEST_FILENAME}"
 FONT_DIRECTORY_SOURCE = "src/krim_agent/web/assets/fonts"
+SCRIPT_MANIFEST_SOURCE = "src/krim_agent/web/script-manifest.json"
+SCRIPT_DIRECTORY_SOURCE = "src/krim_agent/web/assets"
 EXPECTED_SDIST_INCLUDE = [
     "pyproject.toml",
     "README.md",
@@ -194,16 +200,29 @@ def _expand_wheel_files(
     root: Path,
     wheel_paths: list[str],
     font_assets: tuple[FontAsset, ...],
+    script_assets: tuple[ScriptAsset, ...] = (),
 ) -> list[str]:
-    """只展开已校验字体清单明确列出的受管理目录内容。"""
+    """只展开已校验字体/脚本清单明确列出的受管理目录内容。"""
+    managed = {
+        FONT_DIRECTORY_SOURCE,
+        FONT_MANIFEST_SOURCE,
+        SCRIPT_DIRECTORY_SOURCE,
+        SCRIPT_MANIFEST_SOURCE,
+    }
     files = [
         item for item in wheel_paths
-        if item not in {FONT_DIRECTORY_SOURCE, FONT_MANIFEST_SOURCE}
+        if item not in managed
         and (root / item).is_file()
     ]
     if (root / FONT_MANIFEST_SOURCE).is_file():
         files.append(FONT_MANIFEST_SOURCE)
     files.extend(f"src/krim_agent/web/{asset.path}" for asset in font_assets)
+    if (root / SCRIPT_MANIFEST_SOURCE).is_file():
+        files.append(SCRIPT_MANIFEST_SOURCE)
+    for asset in script_assets:
+        path = f"src/krim_agent/web/{asset.path}"
+        if path not in files:
+            files.append(path)
     return sorted(files)
 
 
@@ -293,6 +312,19 @@ def distribution_contract(root: Path = ROOT) -> dict[str, Any]:
         errors.append(f"正式字体资产清单无效：{error}")
         font_assets = ()
 
+    script_manifest_path = root / SCRIPT_MANIFEST_SOURCE
+    script_manifest_configured = (
+        SCRIPT_MANIFEST_SOURCE in wheel_paths if isinstance(wheel_paths, list) else False
+    )
+    script_directory_configured = (
+        SCRIPT_DIRECTORY_SOURCE in wheel_paths if isinstance(wheel_paths, list) else False
+    )
+    try:
+        script_assets = load_script_assets(root / "src/krim_agent/web")
+    except (OSError, ValueError) as error:
+        errors.append(f"正式脚本资产清单无效：{error}")
+        script_assets = ()
+
     if not isinstance(wheel_paths, list) or not all(isinstance(item, str) for item in wheel_paths):
         errors.append("wheel only-include必须是显式路径白名单")
         wheel_paths = []
@@ -300,6 +332,10 @@ def distribution_contract(root: Path = ROOT) -> dict[str, Any]:
         errors.append("wheel only-include存在重复路径")
     if not font_manifest_configured or not font_directory_configured:
         errors.append("wheel必须显式列出字体清单文件及唯一受管理字体目录")
+    if (script_manifest_path.exists() or script_assets) and (
+        not script_manifest_configured or not script_directory_configured
+    ):
+        errors.append("wheel必须显式列出脚本清单文件及受管理脚本资源目录")
     if sdist_include != EXPECTED_SDIST_INCLUDE:
         errors.append(f"sdist白名单应为{EXPECTED_SDIST_INCLUDE!r}，实际为{sdist_include!r}")
     if sdist_exclude != EXPECTED_SDIST_EXCLUDE:
@@ -353,6 +389,22 @@ def distribution_contract(root: Path = ROOT) -> dict[str, Any]:
                     errors.append(f"wheel字体清单必须是普通文件：{item}")
             elif font_manifest_path.exists() or font_manifest_path.is_symlink() or font_assets:
                 errors.append(f"wheel字体清单文件不存在：{item}")
+        elif item == SCRIPT_DIRECTORY_SOURCE:
+            if target.exists() or target.is_symlink():
+                if target.is_symlink() or not target.is_dir():
+                    errors.append(f"wheel受管理脚本资源路径必须是实际目录：{item}")
+            elif script_assets:
+                errors.append(f"脚本清单存在时受管理脚本资源目录不得缺失：{item}")
+        elif item == SCRIPT_MANIFEST_SOURCE:
+            if target.exists() or target.is_symlink():
+                if target.is_symlink() or not target.is_file():
+                    errors.append(f"wheel脚本清单必须是普通文件：{item}")
+            elif (
+                script_manifest_path.exists()
+                or script_manifest_path.is_symlink()
+                or script_assets
+            ):
+                errors.append(f"wheel脚本清单文件不存在：{item}")
         elif not target.is_file():
             errors.append(f"wheel清单文件不存在：{item}")
 
@@ -361,7 +413,7 @@ def distribution_contract(root: Path = ROOT) -> dict[str, Any]:
     if len(wheel_paths) != len([item for item in wheel_paths if item.startswith("src/")]):
         errors.append("wheel白名单中存在src/之外的路径，无法按现有sources映射重建")
 
-    wheel_expanded_paths = _expand_wheel_files(root, wheel_paths, font_assets)
+    wheel_expanded_paths = _expand_wheel_files(root, wheel_paths, font_assets, script_assets)
     if len(wheel_expanded_paths) != len(set(wheel_expanded_paths)):
         errors.append("展开wheel字体清单后出现重复成员")
     wheel_payload_paths = [item.removeprefix("src/") for item in wheel_expanded_paths]

@@ -4,18 +4,12 @@ import { AppearanceSettings } from "./components/AppearanceSettings";
 import { useCallback, useEffect, useRef, useState, type ReactNode, lazy, Suspense } from "react";
 import { object, request } from "./api";
 import { readLoginState, saveLoginState } from "./lib/login-state";
-import { AccountSettings, type AccountTab } from "./components/AccountSettings";
+import type { AccountTab } from "./components/AccountSettings";
 import { ModelGatewaysProvider } from "./hooks/use-model-gateways";
-import { ModelGatewaySettings } from "./components/ModelGatewaySettings";
 import { useAccountIdentity } from "./hooks/use-account-identity";
 import { ChatWorkbench } from "./components/ChatWorkbench";
-import { RunComposer } from "./components/RunComposer";
 import { RunAccess } from "./components/RunAccess";
-import { RunWorkspace } from "./components/RunWorkspace";
 import { useRun } from "./hooks/use-run";
-import { EvaluationWorkbench } from "./components/EvaluationWorkbench";
-import { EvaluationProductWorkbench } from "./components/EvaluationProductWorkbench";
-import { EvaluationAutomationPanel } from "./components/EvaluationAutomationPanel";
 import { Button } from "./components/ui/button";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { KrimSelect } from "./components/ui/krim-select";
@@ -31,13 +25,21 @@ import type { SessionState } from "./hooks/use-session";
 import type { ObsPage } from "./observability/obs-route";
 import { readObsState, writeObsState } from "./observability/obs-route";
 import { Folder, Globe, SquarePlus } from "lucide-react";
-import { Rooms, RoomSearch } from "./features/collaboration/Rooms";
 import { readSurface, selectedRoom } from "./features/collaboration/contracts";
 import { useRooms } from "./features/collaboration/use-collaboration";
-import CollaborationThread from "./features/collaboration/Thread";
-import CollaborationConfiguration from "./features/collaboration/Configuration";
 
 const ObservabilityModule = lazy(() => import("./observability").then(module => ({ default: module.ObservabilityModule })));
+const AccountSettings = lazy(() => import("./components/AccountSettings").then(module => ({ default: module.AccountSettings })));
+const ModelGatewaySettings = lazy(() => import("./components/ModelGatewaySettings").then(module => ({ default: module.ModelGatewaySettings })));
+const RunComposer = lazy(() => import("./components/RunComposer").then(module => ({ default: module.RunComposer })));
+const RunWorkspace = lazy(() => import("./components/RunWorkspace").then(module => ({ default: module.RunWorkspace })));
+const EvaluationWorkbench = lazy(() => import("./components/EvaluationWorkbench").then(module => ({ default: module.EvaluationWorkbench })));
+const EvaluationProductWorkbench = lazy(() => import("./components/EvaluationProductWorkbench").then(module => ({ default: module.EvaluationProductWorkbench })));
+const EvaluationAutomationPanel = lazy(() => import("./components/EvaluationAutomationPanel").then(module => ({ default: module.EvaluationAutomationPanel })));
+const CollaborationRooms = lazy(() => import("./features/collaboration/Rooms").then(module => ({ default: module.Rooms })));
+const CollaborationRoomSearch = lazy(() => import("./features/collaboration/Rooms").then(module => ({ default: module.RoomSearch })));
+const CollaborationThread = lazy(() => import("./features/collaboration/Thread"));
+const CollaborationConfiguration = lazy(() => import("./features/collaboration/Configuration"));
 
 function UnavailablePage({ title, children }: { title: string; children: ReactNode }) {
   return <section className="capability-page" aria-labelledby="capability-heading">
@@ -87,6 +89,9 @@ export function App() {
   const [automationEnabled, setAutomationEnabled] = useState(false);
   const [automationOpen, setAutomationOpen] = useState(false);
   const [chatMount, setChatMount] = useState(0);
+  const [mountedModules, setMountedModules] = useState(() => ({
+    trace: false, productEval: false, automation: false, legacyEval: false,
+  }));
   const { theme, selectTheme } = useDisplayTheme();
   const { readingSize, selectReadingSize } = useReadingSize();
   const isLegacyRouteAvailable = !!identity?.legacy && !identityLoading;
@@ -367,6 +372,29 @@ export function App() {
     setAgentDialog(null); redrawRoute(value => value + 1);
   }
   const legacyEvaluation = productEnabled !== true || currentUrl.searchParams.has("eval_id") || currentUrl.searchParams.get("legacy_eval") === "1";
+  const traceActive = !agentActive && !loggedOut && mode === "trace";
+  const productEvalActive = !agentActive && !!productEnabled && !!identity && (mode === "datasets" || mode === "eval" && !legacyEvaluation && !(automationEnabled && automationOpen)) && !identityLoading;
+  const automationActive = !agentActive && !!automationEnabled && !!identity && mode === "eval" && !legacyEvaluation && automationOpen && !identityLoading;
+  const legacyEvalActive = !agentActive && mode === "eval" && legacyEvaluation && isLegacyRouteAvailable;
+  useEffect(() => {
+    if (
+      (traceActive && !mountedModules.trace)
+      || (productEvalActive && !mountedModules.productEval)
+      || (automationActive && !mountedModules.automation)
+      || (legacyEvalActive && !mountedModules.legacyEval)
+    ) {
+      setMountedModules(previous => ({
+        trace: previous.trace || traceActive,
+        productEval: previous.productEval || productEvalActive,
+        automation: previous.automation || automationActive,
+        legacyEval: previous.legacyEval || legacyEvalActive,
+      }));
+    }
+  }, [traceActive, productEvalActive, automationActive, legacyEvalActive, mountedModules.trace, mountedModules.productEval, mountedModules.automation, mountedModules.legacyEval]);
+  const mountTrace = !loggedOut && (traceActive || mountedModules.trace);
+  const mountProductEval = !!productEnabled && !!identity && (productEvalActive || mountedModules.productEval);
+  const mountAutomation = !!automationEnabled && !!identity && (automationActive || mountedModules.automation);
+  const mountLegacyEval = legacyEvalActive || mountedModules.legacyEval;
   const objectId = mode === "chat" ? selectedChatId
     : mode === "run" ? isLegacyRouteAvailable ? run.id || currentUrl.hash.slice(1) || currentUrl.searchParams.get("run_id") || "" : ""
       : mode === "trace" ? readObsState(currentUrl).run || readObsState(currentUrl).turn
@@ -415,7 +443,7 @@ export function App() {
       apiKey={key}
       onAgent={openAgent}
       onCode={agentActive ? () => { const url = new URL(location.href); url.searchParams.delete("surface"); window.history.pushState(null, "", url); chatFence.current++; setAgentDialog(null); setSurface("code"); } : undefined}
-      collaboration={agentActive ? { canCreate: agentCanWrite, create: () => setAgentDialog("create"), search: () => { if (agentReady) setAgentDialog("search"); }, customize: () => { if (agentReady) setAgentDialog("roles"); }, content: close => agentReady ? <Rooms rooms={agentRooms} error={agentRoomsError} selected={agentRoomId} onSelect={id => { navigateAgent(agentWorkspace, id); close?.(); }}/> : null } : undefined}
+      collaboration={agentActive ? { canCreate: agentCanWrite, create: () => setAgentDialog("create"), search: () => { if (agentReady) setAgentDialog("search"); }, customize: () => { if (agentReady) setAgentDialog("roles"); }, content: close => agentReady ? <Suspense fallback={null}><CollaborationRooms rooms={agentRooms} error={agentRoomsError} selected={agentRoomId} onSelect={id => { navigateAgent(agentWorkspace, id); close?.(); }}/></Suspense> : null } : undefined}
       collaborationTitle={agentRoom?.title}
       collaborationActions={agentReady && <>
         {identity && identity.workspaces.length > 1 && <KrimSelect compact className="workbench-workspace-select" label="协作工作区" value={agentWorkspace} options={identity.workspaces.map(item => [item.workspace_id, workspaceNames[item.workspace_id] ?? item.workspace_id] as const)} onChange={value => navigateAgent(value)} />}
@@ -456,10 +484,18 @@ export function App() {
         {!agentReady ? <UnavailablePage title={loggedOut ? "登录 Krim" : "协作"}>
           {loggedOut ? <Button variant="outline" onClick={() => setKeyOpen(true)}>输入访问密钥</Button> : identityError || "正在读取协作工作区…"}
         </UnavailablePage> : <>
-          {agentRoomId && agentRooms?.some(room => room.id === agentRoomId) ? <CollaborationThread key={JSON.stringify([chatMount, identity?.principal_id, identity?.generation, agentWorkspace, agentRoomId])} apiKey={key} workspace={agentWorkspace} roomId={agentRoomId} canWrite={agentCanWrite} canApprove={agentMember?.approve === true} refresh={agentRefresh} currentUserId={identity?.principal_id} currentUserName={accountName} currentUserAvatar={accountIdentity.profile?.avatar_url} onInvite={() => setAgentDialog("invite")} onTrace={(sessionId, turnId) => openTrace(agentWorkspace, sessionId, turnId)}/>
+          {agentRoomId && agentRooms?.some(room => room.id === agentRoomId) ? <ErrorBoundary title="协作会话加载异常" resetKey={`${chatMount}:${agentWorkspace}:${agentRoomId}`}>
+            <Suspense fallback={<UnavailablePage title="正在加载协作会话">正在载入协作模块。</UnavailablePage>}>
+              <CollaborationThread key={JSON.stringify([chatMount, identity?.principal_id, identity?.generation, agentWorkspace, agentRoomId])} apiKey={key} workspace={agentWorkspace} roomId={agentRoomId} canWrite={agentCanWrite} canApprove={agentMember?.approve === true} refresh={agentRefresh} currentUserId={identity?.principal_id} currentUserName={accountName} currentUserAvatar={accountIdentity.profile?.avatar_url} onInvite={() => setAgentDialog("invite")} onTrace={(sessionId, turnId) => openTrace(agentWorkspace, sessionId, turnId)}/>
+            </Suspense>
+          </ErrorBoundary>
             : <UnavailablePage title="协作会话">{agentRoomsError || (agentRoomId && agentRooms ? "当前身份无法读取这条会话。" : "从侧栏选择群聊或私聊。")}</UnavailablePage>}
-          {agentDialog === "search" && <RoomSearch rooms={agentRooms} onSelect={id => navigateAgent(agentWorkspace, id)} onClose={() => setAgentDialog(null)}/>}
-          {agentDialog && agentDialog !== "search" && <CollaborationConfiguration key={JSON.stringify([chatMount, identity?.principal_id, identity?.generation, agentWorkspace, agentRoomId, agentDialog])} apiKey={key} workspace={agentWorkspace} roomId={agentRoomId} canWrite={agentCanWrite} mode={agentDialog} onClose={() => setAgentDialog(null)} onChanged={id => { setAgentRefresh(value => value + 1); if (id) navigateAgent(agentWorkspace, id); }}/>}
+          {agentDialog === "search" && <Suspense fallback={null}><CollaborationRoomSearch rooms={agentRooms} onSelect={id => navigateAgent(agentWorkspace, id)} onClose={() => setAgentDialog(null)}/></Suspense>}
+          {agentDialog && agentDialog !== "search" && <ErrorBoundary title="协作配置加载异常" resetKey={`${chatMount}:${agentWorkspace}:${agentRoomId}:${agentDialog}`}>
+            <Suspense fallback={null}>
+              <CollaborationConfiguration key={JSON.stringify([chatMount, identity?.principal_id, identity?.generation, agentWorkspace, agentRoomId, agentDialog])} apiKey={key} workspace={agentWorkspace} roomId={agentRoomId} canWrite={agentCanWrite} mode={agentDialog} onClose={() => setAgentDialog(null)} onChanged={id => { setAgentRefresh(value => value + 1); if (id) navigateAgent(agentWorkspace, id); }}/>
+            </Suspense>
+          </ErrorBoundary>}
         </>}
       </> : <>
       <section className={`page-view${!loggedOut ? " chat-page-view" : ""}`} hidden={mode !== "chat"} aria-label="对话页面">
@@ -469,10 +505,14 @@ export function App() {
       <section className="page-view" hidden={mode !== "run"} aria-label="运行记录页面">
         {mode === "run" && (legacy === false ? <UnavailablePage title="运行记录暂不可用">当前身份未提供旧版运行接口。工作区任务仍可从对话入口发起。</UnavailablePage>
           : !isLegacyRouteAvailable ? <UnavailablePage title={identityLoading ? "正在读取身份" : "请连接以读取运行记录"}>{identityError || "确认当前身份的运行能力后显示对应记录。"}</UnavailablePage>
-            : <div className="workbench"><RunComposer run={run} onConnect={() => setKeyOpen(true)}/><RunWorkspace key={run.id} run={run} onCandidate={id => { if (productEnabled) evaluateRun(productWorkspace, id); else { setSourceRun(id); choose("eval"); } }}/></div>)}
+            : <ErrorBoundary title="运行记录模块加载异常" resetKey={`${chatMount}:${run.id}`}>
+              <Suspense fallback={<UnavailablePage title="正在加载运行记录">正在载入运行记录模块。</UnavailablePage>}>
+                <div className="workbench"><RunComposer run={run} onConnect={() => setKeyOpen(true)}/><RunWorkspace key={run.id} run={run} onCandidate={id => { if (productEnabled) evaluateRun(productWorkspace, id); else { setSourceRun(id); choose("eval"); } }}/></div>
+              </Suspense>
+            </ErrorBoundary>)}
       </section>
       <section className="page-view" hidden={mode !== "trace"} aria-label="Trace 页面">
-        {!loggedOut && <ErrorBoundary title="观测模块加载异常" resetKey={`${chatMount}:${mode}:${obsPage}`}>
+        {mountTrace && <ErrorBoundary title="观测模块加载异常" resetKey={`${chatMount}:${mode}:${obsPage}`}>
           <Suspense fallback={<UnavailablePage title="正在加载观测">正在载入观测模块。</UnavailablePage>}>
             <ObservabilityModule key={`observability-${chatMount}`} active={mode === "trace"} apiKey={key} workspace={productWorkspace} identity={identity} identityLoading={identityLoading} theme={theme} page={obsPage} onPageChange={setObsPage} onNavigate={choose} onSession={returnToTraceSession} onEvaluate={productEnabled && productCanWrite ? runId => evaluateRun(productWorkspace, runId) : undefined}/>
           </Suspense>
@@ -480,8 +520,16 @@ export function App() {
       </section>
       {productEnabled && (mode === "datasets" || mode === "eval" && !legacyEvaluation) && (identityLoading || !identity) && <UnavailablePage title={identityLoading ? "正在读取工作区" : "请连接工作区"}>{identityError || "正在确认当前身份与工作区能力。"}</UnavailablePage>}
       {productEnabled && automationEnabled && mode === "eval" && !legacyEvaluation && <nav className="product-eval-actions" aria-label="评测功能"><Button variant={automationOpen ? "ghost" : "secondary"} aria-pressed={!automationOpen} onClick={() => setAutomationOpen(false)}>评测任务</Button><Button variant={automationOpen ? "secondary" : "ghost"} aria-pressed={automationOpen} onClick={() => setAutomationOpen(true)}>持续回归</Button></nav>}
-      {productEnabled && identity && <EvaluationProductWorkbench key={`product-${chatMount}`} apiKey={key} workspace={productWorkspace} identity={identity} canWrite={productCanWrite} canApprove={productCanWrite && productMembership?.approve === true} active={(mode === "datasets" || mode === "eval" && !legacyEvaluation && !(automationEnabled && automationOpen)) && !identityLoading} view={mode === "datasets" ? "datasets" : "eval"} sourceRun={sourceRun} candidateId={currentUrl.searchParams.get("product_candidate_id") ?? undefined} onCandidateSelection={selectProductCandidate} taskId={currentUrl.searchParams.get("product_eval_id") ?? undefined} onTaskSelection={selectProductTask} onRun={isLegacyRouteAvailable ? id => { choose("run"); run.select(id); } : undefined}/>}
-      {automationEnabled && identity && <EvaluationAutomationPanel key={`automation-${chatMount}`} apiKey={key} workspace={productWorkspace} identity={identity} active={mode === "eval" && !legacyEvaluation && automationOpen && !identityLoading} canWrite={productCanWrite} canApprove={productCanWrite && productMembership?.approve === true} isAdmin={productMembership?.role === "admin"} sourceRun={sourceRun} onCandidate={openFeedbackCandidate} onTask={id => { setAutomationOpen(false); selectProductTask(id); }}/> }
+      {mountProductEval && <ErrorBoundary title="评测工作台加载异常" resetKey={`${chatMount}:${mode}:${productWorkspace}`}>
+        <Suspense fallback={<UnavailablePage title="正在加载评测工作台">正在载入评测模块。</UnavailablePage>}>
+          <EvaluationProductWorkbench key={`product-${chatMount}`} apiKey={key} workspace={productWorkspace} identity={identity!} canWrite={productCanWrite} canApprove={productCanWrite && productMembership?.approve === true} active={productEvalActive} view={mode === "datasets" ? "datasets" : "eval"} sourceRun={sourceRun} candidateId={currentUrl.searchParams.get("product_candidate_id") ?? undefined} onCandidateSelection={selectProductCandidate} taskId={currentUrl.searchParams.get("product_eval_id") ?? undefined} onTaskSelection={selectProductTask} onRun={isLegacyRouteAvailable ? id => { choose("run"); run.select(id); } : undefined}/>
+        </Suspense>
+      </ErrorBoundary>}
+      {mountAutomation && <ErrorBoundary title="持续回归模块加载异常" resetKey={`${chatMount}:${productWorkspace}`}>
+        <Suspense fallback={<UnavailablePage title="正在加载持续回归">正在载入持续回归模块。</UnavailablePage>}>
+          <EvaluationAutomationPanel key={`automation-${chatMount}`} apiKey={key} workspace={productWorkspace} identity={identity!} active={automationActive} canWrite={productCanWrite} canApprove={productCanWrite && productMembership?.approve === true} isAdmin={productMembership?.role === "admin"} sourceRun={sourceRun} onCandidate={openFeedbackCandidate} onTask={id => { setAutomationOpen(false); selectProductTask(id); }}/>
+        </Suspense>
+      </ErrorBoundary>}
       <section className="page-view" hidden={mode !== "datasets" || productEnabled === true} aria-label="数据集页面">
         <UnavailablePage title="数据集工作流尚未独立接入">候选审核、样本编辑与冻结目前仍位于旧版评测流程中。{identityLoading ? "正在读取当前身份的能力。" : legacy === false ? "当前身份没有旧版评测能力。" : " 可前往评测查看现有能力。"}</UnavailablePage>
         {isLegacyRouteAvailable && <button className="inline-navigation" type="button" onClick={() => choose("eval")}>打开旧版评测</button>}
@@ -489,25 +537,33 @@ export function App() {
       <section className="page-view" hidden={mode !== "eval" || !legacyEvaluation} aria-label="评测页面">
         {legacy === false ? <UnavailablePage title="旧版评测能力不可用">当前身份未提供旧版评测接口；中性评测页面尚未接入。</UnavailablePage>
           : !isLegacyRouteAvailable && <UnavailablePage title={identityLoading ? "正在读取身份" : "请连接以读取评测"}>{identityError || "确认当前身份的评测能力后显示可用入口。"}</UnavailablePage>}
-        <EvaluationWorkbench apiKey={key} active={mode === "eval" && legacyEvaluation && isLegacyRouteAvailable} available={isLegacyRouteAvailable && legacyEvaluation} sourceRun={sourceRun} onRun={id => { choose("run"); run.select(id); }} beforeSelect={recordEvaluationSelection}/>
+        {mountLegacyEval && <ErrorBoundary title="旧版评测模块加载异常" resetKey={`${chatMount}:${mode}`}>
+          <Suspense fallback={<UnavailablePage title="正在加载评测">正在载入评测模块。</UnavailablePage>}>
+            <EvaluationWorkbench apiKey={key} active={legacyEvalActive} available={isLegacyRouteAvailable && legacyEvaluation} sourceRun={sourceRun} onRun={id => { choose("run"); run.select(id); }} beforeSelect={recordEvaluationSelection}/>
+          </Suspense>
+        </ErrorBoundary>}
       </section>
       <section className="page-view" hidden={mode !== "settings"} aria-label="设置页面">
         {mode === "settings" && !accountIdentity.legacy && <>
-          {identity && accountIdentity.profile ? <AccountSettings key={JSON.stringify([key, identity.principal_id, identity.generation])}
-            apiKey={key} identity={identity} profile={accountIdentity.profile} active tab={accountTab}
-            onTabChange={setAccountTab} onProfileChange={refreshAccount}
-            onKeyChange={value => applyKey(value, true)} onKeyPrepared={value => { saveLoginState({ key: value, loggedOut: false }); preparedKey.current = value; setKeyPrepared(true); }} onLogout={() => logout()}
-            gatewayName={gatewayName} onConnect={() => setKeyOpen(true)} gateways={<ModelGatewaySettings/>} appearance={<AppearanceSettings theme={theme} onTheme={selectTheme} size={readingSize} onSize={selectReadingSize}/>}/>
+          {identity && accountIdentity.profile ? <ErrorBoundary title="账号设置模块加载异常" resetKey={`${chatMount}:${accountTab}`}>
+            <Suspense fallback={<UnavailablePage title="正在加载设置">正在载入账号设置模块。</UnavailablePage>}>
+              <AccountSettings key={JSON.stringify([key, identity.principal_id, identity.generation])}
+                apiKey={key} identity={identity} profile={accountIdentity.profile} active tab={accountTab}
+                onTabChange={setAccountTab} onProfileChange={refreshAccount}
+                onKeyChange={value => applyKey(value, true)} onKeyPrepared={value => { saveLoginState({ key: value, loggedOut: false }); preparedKey.current = value; setKeyPrepared(true); }} onLogout={() => logout()}
+                gatewayName={gatewayName} onConnect={() => setKeyOpen(true)} gateways={<ModelGatewaySettings/>} appearance={<AppearanceSettings theme={theme} onTheme={selectTheme} size={readingSize} onSize={selectReadingSize}/>}/>
+            </Suspense>
+          </ErrorBoundary>
             : <UnavailablePage title={accountIdentity.profileLoading || identityLoading ? "正在读取账号" : "账号设置"}>
               {accountIdentity.profileError || identityError || "使用访问密钥登录后管理个人资料。"}<br/>
               <Button variant="outline" onClick={() => identity ? refreshAccount() : setKeyOpen(true)}>{identity ? "重新读取" : "输入访问密钥"}</Button>
             </UnavailablePage>}
         </>}
-        {accountIdentity.legacy && <section className="settings-page">
+        {mode === "settings" && accountIdentity.legacy && <section className="settings-page">
           <div className="settings-section"><h3>当前账号与工作区</h3>{identity ? <><p>{accountName} · {gatewayName}</p><ul>{identity.workspaces.map(workspace => <li key={workspace.workspace_id}><span>{workspaceNames[workspace.workspace_id] ?? "个人工作区"}</span><span>{workspace.role === "admin" ? "管理员" : workspace.role === "viewer" ? "只读" : "成员"}</span></li>)}</ul><p>{identity.legacy ? "旧版运行与评测能力可用。" : "当前身份提供工作区会话能力。"}</p></> : <p role="status">{identityLoading ? "正在读取账号与工作区能力。" : identityError || "登录后读取账号与工作区能力。"}</p>}</div>
         </section>}
-        {accountIdentity.legacy && <section className="accounts-settings model-gateway-settings-wide"><ModelGatewaySettings/></section>}
-        {accountIdentity.legacy && <AppearanceSettings theme={theme} onTheme={selectTheme} size={readingSize} onSize={selectReadingSize}/>}
+        {mode === "settings" && accountIdentity.legacy && <section className="accounts-settings model-gateway-settings-wide"><ErrorBoundary title="模型接入设置加载异常" resetKey={`${chatMount}:legacy-gateways`}><Suspense fallback={null}><ModelGatewaySettings/></Suspense></ErrorBoundary></section>}
+        {mode === "settings" && accountIdentity.legacy && <AppearanceSettings theme={theme} onTheme={selectTheme} size={readingSize} onSize={selectReadingSize}/>}
       </section>
       </>}
     </WorkbenchLayout>

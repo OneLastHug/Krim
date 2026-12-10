@@ -211,7 +211,7 @@ await build({
   build: { outDir: out, emptyOutDir: true },
   plugins: [{
     name: "agent-ui-provenance",
-    generateBundle(_options, bundle) {
+    writeBundle(_options, bundle) {
       const chunks = Object.values(bundle).filter(item => item.type === "chunk");
       bundleScriptNames = [...new Set(chunks.map(item => item.fileName))].sort();
       modules = [...new Set(chunks.flatMap(item => Object.keys(item.modules)))];
