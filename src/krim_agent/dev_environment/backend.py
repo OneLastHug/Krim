@@ -1,9 +1,10 @@
 """Persistent project containers consuming I's shared repository and authority."""
 from __future__ import annotations
 
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from krim_agent.dev_network.manager import DownloadNetworks
@@ -40,6 +41,85 @@ class DevelopmentBackend:
         self.on_stopped: (
             Callable[[ProcessRecord, RuntimeStatus], Awaitable[None]] | None
         ) = None
+        self._verified_exec_containers: dict[
+            tuple[str, str, str, int, str], tuple[str, float]
+        ] = {}
+        self._exec_cache_ttl = 5.0
+
+    def _invalidate_exec_cache(self, owner_id: str, project_id: str) -> None:
+        stale = [
+            key for key in self._verified_exec_containers
+            if key[0] == owner_id and key[1] == project_id
+        ]
+        for key in stale:
+            self._verified_exec_containers.pop(key, None)
+
+    async def execute_file_worker(
+        self,
+        environment: EnvironmentHandle,
+        source: str,
+        digest: str,
+        stdin_bytes: bytes,
+        *,
+        timeout_seconds: float = 20.0,
+    ) -> tuple[int, str, str] | None:
+        """Run the fixed file worker inside the already-running project container.
+
+        Preserves every security invariant of the project container (runsc,
+        non-root 65532:65532, cap-drop=ALL, no-new-privileges, read-only rootfs,
+        network=none, verified /workspace bind mount) while eliminating per-file
+        container create/boot/destroy overhead. Returns None when fast exec is
+        unavailable so callers fall back to the durable per-command container.
+        """
+        run_with_input: Any = getattr(self.runner, "run_with_input", None)
+        if not callable(run_with_input):
+            return None
+        async with self.locks.hold(environment.owner_id, environment.project_id):
+            env = await self._resolve(environment, "execute")
+            if env.handle.state != "ready":
+                raise EnvironmentError("environment_not_ready")
+            cache_key = (
+                env.handle.owner_id,
+                env.handle.project_id,
+                env.handle.environment_id,
+                env.handle.generation,
+                env.fingerprint,
+            )
+            now = time.monotonic()
+            cached = self._verified_exec_containers.get(cache_key)
+            if cached is not None and cached[1] > now:
+                cid = cached[0]
+            else:
+                state, observed_cid = await self._observation(env)
+                if state != "ready" or observed_cid is None:
+                    self._verified_exec_containers.pop(cache_key, None)
+                    raise EnvironmentError("environment_not_ready")
+                env = await self._save(env, state, observed_cid)
+                cid = observed_cid
+                self._verified_exec_containers[cache_key] = (cid, now + self._exec_cache_ttl)
+            exec_args = (
+                "exec",
+                "--interactive",
+                "--user=" + docker.USER,
+                "--workdir=/workspace",
+                cid,
+                "/usr/bin/python3",
+                "-I",
+                "-c",
+                source,
+                digest,
+            )
+            try:
+                reply = await run_with_input(
+                    exec_args, stdin_bytes, timeout_seconds=timeout_seconds,
+                )
+            except (OSError, EnvironmentError, TimeoutError):
+                self._verified_exec_containers.pop(cache_key, None)
+                return None
+            if reply.code in (0, 1) and reply.stdout.strip().startswith("{"):
+                return reply.code, reply.stdout, reply.stderr
+            self._verified_exec_containers.pop(cache_key, None)
+            return None
 
     async def _network_check(self, spec: RuntimeSpec) -> None:
         await docker.check_network(self.runner, spec)
@@ -164,6 +244,7 @@ class DevelopmentBackend:
         active process receipts make migration fail closed.
         """
         async with self.locks.hold(environment.owner_id, environment.project_id):
+            self._invalidate_exec_cache(environment.owner_id, environment.project_id)
             original = await self.repository.resolve(environment)
             if identity(original.environment) != identity(environment):
                 raise EnvironmentError("environment_binding_drift")
@@ -356,6 +437,7 @@ class DevelopmentBackend:
 
     async def stop(self, environment: EnvironmentHandle) -> EnvironmentHandle:
         async with self.locks.hold(environment.owner_id, environment.project_id):
+            self._invalidate_exec_cache(environment.owner_id, environment.project_id)
             record = await self._resolve(environment, "stop")
             record = await self._save(record, "stopping", record.container_id)
             await self._stop_executions(record)
@@ -371,6 +453,7 @@ class DevelopmentBackend:
     async def recreate(self, environment: EnvironmentHandle, *,
                        previous: EnvironmentRecord) -> EnvironmentHandle:
         async with self.locks.hold(environment.owner_id, environment.project_id):
+            self._invalidate_exec_cache(environment.owner_id, environment.project_id)
             current = await self._resolve(environment, "recreate")
             prior = RuntimeSpec(previous)
             old_id, new_id = identity(prior.handle), identity(current.handle)

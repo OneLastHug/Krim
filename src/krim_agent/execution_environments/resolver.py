@@ -231,14 +231,50 @@ class ExecutionEnvironmentResolver:
             requested=requested, revision=revision, identity=identity, reason=label,
         )
 
+    async def discussion_in_transaction(
+        self, conn: AsyncConnection, *, principal: PrincipalContext,
+        project_id: str, unavailable: str, requested: EnvironmentMode | None = None,
+    ) -> EnvironmentDecision:
+        if unavailable not in {"environment_project_not_ready", "environment_not_prepared",
+                               "environment_not_ready", "environment_not_configured"}:
+            raise ServiceError(unavailable, 409)
+        project = await project_row(conn, principal, project_id)
+        preference = await read_preference(conn, project_id)
+        if requested not in {None, "auto"}:
+            mode, source, revision = requested, "session", 0
+        elif preference is not None and preference.mode != "auto":
+            mode, source, revision = preference.mode, "project", preference.revision
+        else:
+            mode, source, revision = "sandbox", "host", preference.revision if preference else 0
+        target_key = DEVELOPMENT_TARGET if mode == "development" else SANDBOX_TARGET
+        return EnvironmentDecision(
+            kind="none", target_key=target_key, mode=cast(EnvironmentMode, mode),
+            selection_source=cast(EnvironmentSource, source), project_id=project_id,
+            requested=requested, revision=revision, unavailable=unavailable,
+            identity={"discussion_only": True,
+                      "project_environment": project["environment_id"],
+                      "project_owner": project["principal_id"],
+                      "workspace_id": project["workspace_id"],
+                      "runtime": self.runtime_identity(self._targets().get(target_key))},
+            reason="项目执行环境未就绪：仅允许讨论；项目工具和子代理执行须先准备环境",
+        )
+
     async def validate_decision(
         self, conn: AsyncConnection, principal: PrincipalContext, decision: EnvironmentDecision,
         *, defer_project_readiness: bool = False,
     ) -> None:
-        live = await self.decide_in_transaction(
-            conn, principal=principal, project_id=decision.project_id, requested=decision.requested,
-            defer_project_readiness=defer_project_readiness,
-        )
+        if decision.identity.get("discussion_only") is True:
+            if decision.project_id is None or decision.unavailable is None:
+                raise ServiceError("facts_corrupt")
+            live = await self.discussion_in_transaction(
+                conn, principal=principal, project_id=decision.project_id,
+                requested=decision.requested, unavailable=decision.unavailable,
+            )
+        else:
+            live = await self.decide_in_transaction(
+                conn, principal=principal, project_id=decision.project_id,
+                requested=decision.requested, defer_project_readiness=defer_project_readiness,
+            )
         if live != decision:
             raise ServiceError("environment_binding_changed", 409)
 

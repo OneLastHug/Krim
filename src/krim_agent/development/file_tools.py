@@ -39,6 +39,7 @@ class FileInput(StrictModel):
 class WriteInput(FileInput):
     content: str
     expected_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    create_parents: bool = True
 
 
 class RemoveInput(FileInput):
@@ -107,6 +108,19 @@ def mutation_chunks(
     for part in encoder.iterencode(payload):
         for start in range(0, len(part), chunk_size):
             yield part[start:start + chunk_size]
+
+
+def mutation_payload_and_digest(
+    request: WriteInput | EditInput | RemoveInput,
+) -> tuple[bytes, str]:
+    """Return canonical ASCII JSON bytes and SHA-256 hex digest for stdin delivery."""
+    digest = hashlib.sha256()
+    parts: list[bytes] = []
+    for chunk in mutation_chunks(request):
+        raw = chunk.encode("ascii")
+        digest.update(raw)
+        parts.append(raw)
+    return b"".join(parts), digest.hexdigest()
 
 
 def mutation_command(request: WriteInput | EditInput | RemoveInput, source: str) -> str:

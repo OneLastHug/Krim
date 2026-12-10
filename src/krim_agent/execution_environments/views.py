@@ -86,10 +86,18 @@ async def session_capabilities(app: Any, principal: Any, workspace: str, session
         peer = (await conn.execute(select(execution_segments).where(
             execution_segments.c.session_id == session_id,
         ))).mappings().first() if app.store.schema_version >= 25 else None
-        execution = ((await conn.execute(select(execution_deliveries).where(
-            execution_deliveries.c.segment_id == peer["id"],
-        ).order_by(execution_deliveries.c.created_at.desc()).limit(1))).mappings().first()
-                     if peer else None)
+        execution = None
+        if peer:
+            if app.store.schema_version >= 28:
+                from krim_agent.collaboration.execution.phases import phase_history
+
+                execution = (await conn.execute(select(phase_history).where(
+                    phase_history.c.segment_id == peer["id"],
+                ).order_by(phase_history.c.created_at.desc()).limit(1))).mappings().first()
+            else:
+                execution = (await conn.execute(select(execution_deliveries).where(
+                    execution_deliveries.c.segment_id == peer["id"],
+                ).order_by(execution_deliveries.c.created_at.desc()).limit(1))).mappings().first()
         selected_run = run_id
         if selected_run is None:
             selected_run = await conn.scalar(select(turns.c.run_id).where(
@@ -200,7 +208,12 @@ async def session_capabilities(app: Any, principal: Any, workspace: str, session
             supported_project.append(spec.name)
             if facts["project_id"] is None:
                 reason = "project_not_associated"
+            elif frozen is not None and frozen.get("identity", {}).get("discussion_only") is True:
+                reason = frozen.get("unavailable") or "environment_not_ready"
         reason = reason or ceiling_reason(spec, agent, grant)
+        if (frozen is not None and frozen.get("identity", {}).get("discussion_only") is True
+                and spec.name in {"spawn_agent", "send_message"}):
+            reason = frozen.get("unavailable") or "environment_not_ready"
         if spec.name.startswith("memory_") and not facts["memory_enabled"]:
             reason = reason or "feature_not_enabled"
         if spec.name == "view_image" and not (

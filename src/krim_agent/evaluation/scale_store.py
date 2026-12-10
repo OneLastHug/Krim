@@ -100,13 +100,21 @@ async def migrate(conn: AsyncConnection) -> None:
 
 
 def capacity(
-    dataset: DatasetSpec, budget: Budget, context: dict[str, Any] | None = None
+    dataset: DatasetSpec,
+    budget: Budget,
+    context: dict[str, Any] | None = None,
+    *,
+    max_concurrency: int = 2,
 ) -> dict[str, Any]:
     dataset_bytes = len(
         neutral_encoded(dataset.model_dump(mode="json"), max_bytes=DATASET_BYTES).encode()
     )
     planned = len(dataset.cases) * budget.repetitions
-    if not 1 <= planned <= 300 or budget.concurrency not in (1, 2):
+    if (
+        not 1 <= planned <= 300
+        or type(budget.concurrency) is not int
+        or not 1 <= budget.concurrency <= max_concurrency
+    ):
         raise ServiceError("invalid_input", 422)
     reserved = (
         planned * (10 * 1048576 + 65536 + 16384 + 8192 + 1048576) + 16 * 1048576 + 3 * dataset_bytes

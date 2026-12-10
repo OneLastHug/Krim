@@ -345,6 +345,13 @@ class EvalTool(StrictModel):
     result_available: bool | None
     value_fingerprint: str | None
     code: str | None
+    outcome_version: Literal["tool-outcome/1"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    failure_origin: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    failure_disposition: Literal["model_continue", "host_fatal"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class EvalOutput(StrictModel):

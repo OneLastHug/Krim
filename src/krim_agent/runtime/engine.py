@@ -29,6 +29,7 @@ from krim_agent.tools.session import SessionToolScope
 
 from . import model_step
 from .contracts import ExecutionBudget, RunStore
+from .event_throttle import TransientEventThrottle
 from .recovery import SDKResume
 from .sdk_execution import (
     ApprovalRequest,
@@ -67,6 +68,8 @@ class AgentLoop:
         self.session_media: Any | None = None
         # 子代理域服务（Any避免循环导入）；组合层在冻结bindings前注入同一实例。
         self.subagents: Any | None = None
+        self.host_boundary: Any | None = None
+        self.resume_host_facts: Any | None = None
         self._d3_seal = (
             compaction.binding_token(), model_step.binding_token(), builder.binding_token()
         )
@@ -150,8 +153,14 @@ class AgentLoop:
             scope = await self.sandbox.scope(run_id, check, execution_budget)
         policy = SDKExecutionPolicy.from_settings(self.settings)
         compressor: compaction.Compactor | None = None
+        event_throttle = TransientEventThrottle()
 
         async def emit(kind: str, data: dict[str, JsonValue]) -> RunEvent:
+            if not event_throttle.should_persist(kind, data):
+                check_stream()
+                return RunEvent(
+                    run_id=run_id, seq=0, event_id="throttled", kind=kind, data=data,
+                )
             if kind == "model_start" and ordinary_source is not None:
                 await cast(SQLiteStore, self.store).work_read(
                     lambda conn: ordinary_source.verify(conn, run_id)
@@ -266,6 +275,7 @@ class AgentLoop:
                 lambda conn: ordinary_source.verify(conn, run_id)
             )
         authorize_request = getattr(self.session_tool_host, "authorize_model_request", None)
+        boundary_hook, resume_facts_hook = self.host_boundary, self.resume_host_facts
         await execute_sdk(SDKExecutionPlan(
             store=self.store,
             provider=self.provider,
@@ -298,6 +308,14 @@ class AgentLoop:
             resume=cast(SDKResume | None, resume),
             workspace=ordinary is not None,
             on_completed=on_completed,
+            host_boundary=(
+                (lambda boundary, checkpoint: boundary_hook(run_id, boundary, checkpoint))
+                if boundary_hook is not None else None
+            ),
+            resume_host_facts=(
+                (lambda: resume_facts_hook(run_id))
+                if resume_facts_hook is not None else None
+            ),
             # None时省略参数：未注入域服务的宿主完全保留旧行为。
             **({"subagents": self.subagents} if self.subagents is not None else {}),
         ))

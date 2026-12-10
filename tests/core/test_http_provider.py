@@ -509,7 +509,16 @@ async def test_url_credentials_redirect_http_and_transport_failures(instant_slee
             async with HTTPFixture(
                 status=status, headers={"Location": destination.url + "/SECRET"}
             ) as fixture:
-                code = "provider_redirect" if status < 400 else "provider_http_error"
+                expected_codes = {
+                    301: "provider_redirect",
+                    302: "provider_redirect",
+                    307: "provider_redirect",
+                    308: "provider_redirect",
+                    401: "provider_auth_error",
+                    429: "provider_rate_limited",
+                    500: "provider_upstream_unavailable",
+                }
+                code = expected_codes[status]
                 with pytest.raises(ProviderError, match=code):
                     await collect(fixture)
                 attempts = 3 if status in (429, 500) else 1
@@ -657,8 +666,16 @@ async def d2_http_resource_record(request, monkeypatch):
     import os
     from pathlib import Path
 
-    from krim_agent.execution.linux import fds
     from krim_agent.providers import openai_compatible
+
+    def fds() -> dict[str, str]:
+        result: dict[str, str] = {}
+        for fd in os.listdir("/proc/self/fd"):
+            try:
+                result[fd] = os.readlink("/proc/self/fd/" + fd)
+            except FileNotFoundError:
+                pass
+        return result
 
     before = fds()
     existing = asyncio.all_tasks()
@@ -1016,9 +1033,11 @@ async def test_explicit_transient_stream_error_retries_before_content(instant_sl
 
 
 @pytest.mark.parametrize(("code", "local_code"), [
-    ("invalid_api_key", "provider_http_error"),
-    ("invalid_request_error", "provider_http_error"),
-    ("insufficient_quota", "provider_http_error"),
+    ("invalid_api_key", "provider_auth_error"),
+    ("invalid_request_error", "provider_invalid_request"),
+    ("insufficient_quota", "provider_quota_exceeded"),
+    ("context_length_exceeded", "provider_context_length"),
+    ("model_not_found", "provider_model_not_found"),
     ("unknown_remote_error", "provider_protocol"),
 ])
 async def test_explicit_stream_errors_do_not_retry_nontransient_failures(
@@ -1043,7 +1062,7 @@ async def test_transient_stream_error_after_content_never_retries(instant_sleep)
         )
         received = []
         try:
-            with pytest.raises(ProviderError, match="provider_http_error"):
+            with pytest.raises(ProviderError, match="provider_upstream_unavailable"):
                 async for event in provider.stream([Message(role="user", content="test")], []):
                     received.append(event)
             assert any(isinstance(event, ModelText) for event in received)
@@ -1073,10 +1092,16 @@ async def test_transient_http_status_retries_then_succeeds(instant_sleep):
     assert [wait for wait in instant_sleep if wait > 0] == [0.5]
 
 
-@pytest.mark.parametrize("status", [400, 401, 403])
-async def test_non_retryable_http_status_fails_fast(instant_sleep, status):
+@pytest.mark.parametrize(("status", "expected_code"), [
+    (400, "provider_invalid_request"),
+    (401, "provider_auth_error"),
+    (403, "provider_auth_error"),
+    (404, "provider_model_not_found"),
+    (402, "provider_quota_exceeded"),
+])
+async def test_non_retryable_http_status_fails_fast(instant_sleep, status, expected_code):
     async with HTTPFixture(status=status) as fixture:
-        with pytest.raises(ProviderError, match="provider_http_error"):
+        with pytest.raises(ProviderError, match=expected_code):
             await collect(fixture)
         assert len(fixture.requests) == 1
     assert [wait for wait in instant_sleep if wait > 0] == []
@@ -1099,7 +1124,7 @@ async def test_retry_exhaustion_backoff_and_sanitized_logs(instant_sleep, caplog
                         [Message(role="user", content="你好")], []
                     ):
                         received.append(event)
-            assert error.value.code == "provider_http_error"
+            assert error.value.code == "provider_rate_limited"
             assert received == []  # 全程未向调用者转发任何事件
             assert len(fixture.requests) == 3
         finally:
@@ -1111,7 +1136,7 @@ async def test_retry_exhaustion_backoff_and_sanitized_logs(instant_sleep, caplog
     assert sum("exhausted" in record.getMessage() for record in records) == 1
     joined = "\n".join(record.getMessage() for record in records)
     assert "attempt=1/3" in joined and "attempt=2/3" in joined
-    assert "code=provider_http_error" in joined and "status=429" in joined
+    assert "code=provider_rate_limited" in joined and "status=429" in joined
     assert "wait_ms=500" in joined and "wait_ms=1000" in joined
     assert "127.0.0.1" not in joined and "Bearer" not in joined
 
@@ -1129,7 +1154,7 @@ async def test_retry_exhaustion_backoff_and_sanitized_logs(instant_sleep, caplog
 )
 async def test_retry_after_header_is_honored_and_bounded(instant_sleep, value, expected):
     async with HTTPFixture(status=429, headers={"Retry-After": value}) as fixture:
-        with pytest.raises(ProviderError, match="provider_http_error"):
+        with pytest.raises(ProviderError, match="provider_rate_limited"):
             await collect(fixture)
         assert len(fixture.requests) == 3
     assert [wait for wait in instant_sleep if wait > 0] == expected

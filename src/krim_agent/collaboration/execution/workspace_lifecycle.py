@@ -72,7 +72,18 @@ def _artifact(row: Any) -> PeerWorkspaceArtifact:
     raw = row["patch"]
     recovery = (raw if isinstance(raw, dict)
                 and raw.get("format") == "peer-remainder-artifact/1" else None)
-    patch = recovery["patch"] if recovery is not None else raw
+    child = (raw if isinstance(raw, dict) and raw.get("format") == "peer-child-artifact/1"
+             else None)
+    patch = (child["patch"] if child is not None
+             else recovery["patch"] if recovery is not None else raw)
+    child_values: dict[str, Any] = {}
+    if child is not None:
+        from .source_views import ChildWorkspaceFacts
+
+        child_values = {
+            "child_workspace": ChildWorkspaceFacts.model_validate_json(encoded(child["workspace"])),
+            "child_task_id": child["task_id"],
+        }
     return PeerWorkspaceArtifact(
         id=row["id"], preparation_id=row["preparation_id"], segment_id=row["segment_id"],
         source_run_id=row["source_run_id"], write_revision=row["write_revision"],
@@ -81,6 +92,7 @@ def _artifact(row: Any) -> PeerWorkspaceArtifact:
                            if recovery is not None else None),
         recovery_from_action_id=recovery["from_action_id"] if recovery is not None else None,
         recovery_kind=recovery.get("recovery_kind", "remaining") if recovery is not None else None,
+        **child_values,
     )
 
 
@@ -377,7 +389,9 @@ class PeerWorkspaceLifecycle:
                 or patch.workspace_project_id != intent.assignment.workspace_project_id
                 or patch.input_version != expected_baseline.input_version or patch.truncated):
             raise ServiceError("input_revision_conflict")
-        identity = "artifact-" + fingerprint({"preparation": preparation_id, "digest": digest})[:48]
+        identity = "artifact-" + fingerprint({
+            "preparation": preparation_id, "digest": digest, "request_key": request_key,
+        })[:48]
         payload = patch.model_dump(mode="json")
         if recovery_baseline is not None:
             payload = {"format": "peer-remainder-artifact/1", "patch": payload,
@@ -396,6 +410,60 @@ class PeerWorkspaceLifecycle:
             recovery_baseline=recovery_baseline, recovery_from_action_id=recovery_from_action_id,
             recovery_kind=recovery_kind,
         )
+
+    async def save_child_artifact(
+        self, conn: AsyncConnection, preparation_id: str, *, request_key: str,
+        child_task_id: str, source_run_id: str, child_workspace: Any,
+        expected_write_revision: int, patch: WorkspacePatch,
+    ) -> PeerWorkspaceArtifact:
+        current = await self.get_preparation(conn, preparation_id)
+        facts = child_workspace
+        if (current.intent.phase != "ready" or current.binding is None
+                or current.last_write_revision != expected_write_revision
+                or facts.source_view.preparation_id != preparation_id
+                or facts.source_view.segment_id != current.intent.segment_id
+                or facts.assignment.mode != "isolated_write" or facts.assignment is None
+                or facts.baseline is None or patch.directory != facts.assignment.directory
+                or patch.baseline_fingerprint != facts.baseline.fingerprint
+                or patch.source_project_id != current.intent.assignment.source_project_id):
+            raise ServiceError("input_revision_conflict")
+        from .workspace import PeerWorkspaceSnapshot
+
+        # Validate hash/path/change shape without pretending the child copy is
+        # the top-level peer assignment.
+        verifier = PeerWorkspaceSnapshot(
+            agent_id=facts.target_view.agent_id, binding=current.binding,
+            assignment=facts.assignment, baseline=facts.baseline,
+            environment_revision=facts.source_view.environment_revision,
+            authority_key=current.intent.grant_context_key,
+        )
+        verifier.check_patch(patch)
+        digest = fingerprint({"request_key": request_key, "child_task_id": child_task_id,
+                              "source_run_id": source_run_id, "facts": facts.identity,
+                              "patch": patch.fingerprint,
+                              "write_revision": expected_write_revision})
+        prior = (await conn.execute(select(artifacts).where(
+            artifacts.c.preparation_id == preparation_id, artifacts.c.request_key == request_key,
+        ))).mappings().first()
+        if prior is not None:
+            if prior["request_hash"] != digest:
+                raise ServiceError("key_conflict")
+            return _artifact(prior)
+        identity = "artifact-" + fingerprint({
+            "preparation": preparation_id, "request": digest,
+        })[:48]
+        envelope = {"format": "peer-child-artifact/1", "patch": patch.model_dump(mode="json"),
+                    "workspace": facts.model_dump(mode="json"), "task_id": child_task_id}
+        await conn.execute(insert(artifacts).values(
+            id=identity, preparation_id=preparation_id, segment_id=current.intent.segment_id,
+            source_run_id=source_run_id, write_revision=expected_write_revision,
+            request_key=request_key, request_hash=digest, patch=envelope,
+            patch_fingerprint=patch.fingerprint, created_at=self.clock(),
+        ))
+        row = (await conn.execute(select(artifacts).where(
+            artifacts.c.id == identity,
+        ))).mappings().one()
+        return _artifact(row)
 
     async def begin_action(
         self, conn: AsyncConnection, preparation_id: str, request: PeerWorkspaceActionRequest,
@@ -557,7 +625,12 @@ class PeerWorkspaceLifecycle:
         if (active != action_id
                 or current.last_write_revision != action.request.expected_write_revision):
             raise ServiceError("revision_conflict")
-        clean = state == "completed" and (
+        artifact_row = (await conn.execute(select(artifacts).where(
+            artifacts.c.id == action.request.artifact_id,
+        ))).mappings().one()
+        child_artifact = (isinstance(artifact_row["patch"], dict)
+                          and artifact_row["patch"].get("format") == "peer-child-artifact/1")
+        clean = not child_artifact and state == "completed" and (
             action.request.kind == "discard" and removed_files is not None
             or action.request.kind == "integrate" and outcome is not None
             and outcome.state == "integrated" and not outcome.skipped and not outcome.pending
@@ -578,6 +651,9 @@ class PeerWorkspaceLifecycle:
             preparations.c.id == action.preparation_id,
         ).values(
             active_action_id=action_id if state == "unknown" else None,
+            last_write_revision=current.last_write_revision + int(
+                child_artifact and outcome is not None and bool(outcome.applied)
+            ),
             clean_write_revision=current.last_write_revision if clean else None,
             state="retired" if clean else current.intent.phase,
             revision=current.revision + 1, updated_at=self.clock(),

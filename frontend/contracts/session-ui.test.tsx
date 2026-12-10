@@ -3,7 +3,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { StrictMode } from "react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { App } from "../src/App";
-import { CURRENT, INTENTS, KNOWN, readIntents } from "../src/lib/session-requests";
+import { CURRENT, INTENTS, KNOWN, prepareIntent, readDraft, readIntents, saveDraft } from "../src/lib/session-requests";
 import { parseSession } from "../src/lib/session-contracts";
 import { navigationObservation, navigationObservationPage } from "./observability-navigation-fixture";
 
@@ -47,6 +47,44 @@ async function openMorePopover() { await act(async () => (document.querySelector
 // 连接入口在侧栏账号菜单：账号菜单 → 「切换账号」→ Dialog（登录先 GET /v2/me 验证再应用）。
 async function openAccountMenu() { await act(async () => (document.querySelector('[aria-label="账号菜单"]') as HTMLButtonElement).click()); await until(() => expect(document.querySelector(".popover-menu[aria-label='账号菜单']")).toBeTruthy()); }
 
+test.each(["右侧信息栏", "消息栏", "新任务卡片"])("%s 可在创建会话前选择项目并准备环境，三个入口共享真实状态", async entry => {
+  const previousWidth = window.innerWidth;
+  window.innerWidth = 1440;
+  const project = { project_id: "draft-project", environment_id: "sandbox-env", principal_id: "local", workspace_id: "local", title: "草稿图床项目", generation: 0, status: "unprovisioned", created_at: 1, updated_at: 1 };
+  const environment = { owner_id: "local", project_id: project.project_id, environment_id: "draft-env", generation: 1, state: "ready" };
+  let prepared = false;
+  override = (path, options) => {
+    if (path === "/v2/me") return json({ principal_id: "local", generation: 1, legacy: true, target_keys: ["target-development"], workspaces: [{ workspace_id: "local", role: "admin", approve: true }] });
+    if (path === "/v2/me/sandbox/projects?offset=0&limit=100") return json({ items: [project], total: 1, offset: 0, limit: 100 });
+    if (path === "/v2/me/sandbox/projects/draft-project") return json(project);
+    if (path === "/v2/me/development/projects/draft-project/environment") return prepared ? json(environment) : json({ error: { code: "not_found" } }, 404);
+    if (path === "/v2/me/development/projects/draft-project/prepare" && options.method === "POST") { prepared = true; return json(environment); }
+    return undefined;
+  };
+  try {
+    await act(async () => root.render(<StrictMode><App /></StrictMode>));
+    await until(() => expect((container.querySelector('.empty-setup-card[data-kind="project"]') as HTMLButtonElement)?.disabled).toBe(false));
+    const selector = entry === "右侧信息栏" ? '.g-info [title="项目"]' : '.empty-setup-card[data-kind="project"]';
+    await act(async () => (entry === "消息栏" ? button("选择项目") : container.querySelector<HTMLButtonElement>(selector)!).click());
+    await until(() => expect(document.querySelector('input[name="dev-project"][value="draft-project"]')).toBeTruthy());
+    await act(async () => (document.querySelector('input[name="dev-project"][value="draft-project"]') as HTMLInputElement).click());
+    expect(button("使用项目").disabled).toBe(false);
+    await act(async () => button("使用项目").click());
+    await until(() => expect(container.querySelector(`.g-info [title="${project.title}"]`)?.textContent).toContain(project.title));
+    expect(container.querySelector('.empty-setup-card[data-kind="project"]')?.textContent).toContain(project.title);
+    expect(calls.filter(call => call.method !== "GET")).toEqual([]);
+    expect(calls.some(call => call.path.includes("/sandbox/sessions/"))).toBe(false);
+    await act(async () => container.querySelector<HTMLButtonElement>('.g-info [title="Linux 容器"]')!.click());
+    await until(() => expect(button("准备环境").disabled).toBe(false));
+    await act(async () => button("准备环境").click());
+    await until(() => expect(document.querySelector('[role="dialog"]')?.textContent).toContain("已就绪"));
+    expect(container.querySelector('.g-info [title="Linux 容器"]')?.textContent).toContain("已就绪");
+    expect(calls.filter(call => call.method !== "GET").map(call => call.path)).toEqual(["/v2/me/development/projects/draft-project/prepare"]);
+    expect(new URL(location.href).searchParams.has("session")).toBe(false);
+    expect(localStorage.getItem("krim.development.writes/1")).toBe("[]");
+  } finally { window.innerWidth = previousWidth; }
+});
+
 test("侧栏会话只展示标题，不再渲染或朗读创建时间", async () => {
   history.replaceState({}, "", "/ui/?view=chat&workspace=local&session=A");
   override = path => path === "/v2/workspaces/local/sessions?limit=50" ? json([session()]) : undefined;
@@ -76,6 +114,32 @@ test("真实App StrictMode对话入口零自动POST，新建仅由显式操作",
   await until(() => expect(new URL(location.href).searchParams.get("session")).toBe("A"));
 });
 
+test("旧创建结果未知不锁新建入口，新草稿使用独立请求键且保留旧请求", async () => {
+  const base = "/v2/workspaces/local/sessions";
+  let attempts = 0;
+  override = (path, options) => {
+    if (path === base && options.method === "POST" && ++attempts === 1) return Promise.reject(new TypeError("response lost"));
+    return undefined;
+  };
+  await act(async () => root.render(<App />));
+  await until(() => expect(createButton().disabled).toBe(false));
+  await act(async () => createButton().click());
+  const firstDraft = new URL(location.href).searchParams.get("draft");
+  await type("chat-prompt", "旧任务");
+  await act(async () => button("发送").click());
+  await until(() => expect(readIntents(localStorage)).toHaveLength(1));
+  const original = readIntents(localStorage)[0]!;
+  await act(async () => createButton().click());
+  expect(new URL(location.href).searchParams.get("draft")).not.toBe(firstDraft);
+  expect((document.getElementById("chat-prompt") as HTMLTextAreaElement).value).toBe("");
+  await type("chat-prompt", "新任务");
+  await act(async () => button("发送").click());
+  await until(() => expect(calls.filter(call => call.path === base && call.method === "POST")).toHaveLength(2));
+  const creations = calls.filter(call => call.path === base && call.method === "POST");
+  expect((creations[0]!.body as { request_key: string }).request_key).not.toBe((creations[1]!.body as { request_key: string }).request_key);
+  expect(readIntents(localStorage)).toContainEqual(original);
+});
+
 test("会话响应兼容null消息上限和旧整数，并拒绝无效值", () => {
   for (const max_messages of [null, 2, 256]) {
     const value = session();
@@ -87,6 +151,75 @@ test("会话响应兼容null消息上限和旧整数，并拒绝无效值", () =
     const raw = JSON.parse(JSON.stringify({ ...value, context_policy: { ...value.context_policy, max_messages } }));
     expect(() => parseSession(raw)).toThrow();
   }
+});
+
+function seedLegacyUnknownRequest() {
+  const requestScope = { principal_id: "local", generation: 1, workspace_id: "local", session_id: null };
+  const { intent } = prepareIntent(localStorage, requestScope, "session", {
+    title: "你可以管理自己的子代理使用什么模型吗", target_key: "target-http",
+  });
+  saveDraft(localStorage, requestScope, "原始草稿不要删除");
+  override = path => path.includes("/sessions/by-key/") ? json({ error: { code: "not_found" } }, 404) : undefined;
+  return { intent, requestScope };
+}
+
+test("旧请求查找404后可移出当前任务，刷新后不再锁定新草稿", async () => {
+  const original = seedLegacyUnknownRequest();
+  await act(async () => root.render(<App />));
+  await until(() => expect(button("查找原请求")).toBeTruthy());
+  await act(async () => button("查找原请求").click());
+  await until(() => expect(container.textContent).toContain("未找到记录"));
+  expect((document.getElementById("chat-prompt") as HTMLTextAreaElement).disabled).toBe(true);
+  await act(async () => button("移出并开始新任务").click());
+  await until(() => expect((document.getElementById("chat-prompt") as HTMLTextAreaElement).disabled).toBe(false));
+  expect(container.textContent).not.toContain("未找到记录");
+  expect(readIntents(localStorage)).toEqual([original.intent]);
+  expect(readDraft(localStorage, original.requestScope)).toBe("原始草稿不要删除");
+  const freshDraft = new URL(location.href).searchParams.get("draft");
+  expect(freshDraft).toBeTruthy();
+  await type("chat-prompt", "独立的新草稿");
+  await act(async () => root.unmount()); root = createRoot(container);
+  await act(async () => root.render(<App />));
+  await until(() => expect((document.getElementById("chat-prompt") as HTMLTextAreaElement).disabled).toBe(false));
+  expect((document.getElementById("chat-prompt") as HTMLTextAreaElement).value).toBe("独立的新草稿");
+  expect(new URL(location.href).searchParams.get("draft")).toBe(freshDraft);
+  expect(calls.filter(call => call.method !== "GET")).toEqual([]);
+});
+
+test("本机未知记录可明确移除，保留按钮不删除且不会取消服务端任务", async () => {
+  const original = seedLegacyUnknownRequest();
+  await act(async () => root.render(<App />));
+  await until(() => expect(button("移除本机记录")).toBeTruthy());
+  await act(async () => button("移除本机记录").click());
+  await until(() => expect(document.querySelector('[role="dialog"][aria-label="移除本机未确认记录"]')).toBeTruthy());
+  expect(document.body.textContent).toContain("不会取消服务端可能已经接收的任务");
+  expect(readIntents(localStorage)).toEqual([original.intent]);
+  await act(async () => button("保留记录").click());
+  expect(readIntents(localStorage)).toEqual([original.intent]);
+  await act(async () => button("移除本机记录").click());
+  await act(async () => button("确认移除").click());
+  await until(() => expect(readIntents(localStorage)).toEqual([]));
+  await until(() => expect((document.getElementById("chat-prompt") as HTMLTextAreaElement).disabled).toBe(false));
+  expect(container.textContent).not.toContain("提交结果未知");
+  expect(readDraft(localStorage, original.requestScope)).toBe("原始草稿不要删除");
+  expect(calls.filter(call => call.method !== "GET")).toEqual([]);
+});
+
+test("移除其他任务的未知记录不切换或覆盖正在编辑的新草稿", async () => {
+  seedLegacyUnknownRequest();
+  await act(async () => root.render(<App />));
+  await until(() => expect(button("移出并开始新任务")).toBeTruthy());
+  await act(async () => button("移出并开始新任务").click());
+  await type("chat-prompt", "当前草稿必须保留");
+  const route = location.href;
+  const recovery = document.querySelector<HTMLDetailsElement>("details.chat-pending")!;
+  await act(async () => { recovery.open = true; });
+  await act(async () => button("移除本机记录").click());
+  await act(async () => button("确认移除").click());
+  await until(() => expect(readIntents(localStorage)).toEqual([]));
+  expect(location.href).toBe(route);
+  expect((document.getElementById("chat-prompt") as HTMLTextAreaElement).value).toBe("当前草稿必须保留");
+  expect(calls.filter(call => call.method !== "GET")).toEqual([]);
 });
 
 test("真实App创建并重读默认null消息上限的会话", async () => {
@@ -123,7 +256,7 @@ test("身份GET失败后刷新只读恢复且零POST", async () => {
   let reject = true;
   override = path => path === "/v2/me" && reject ? json({ error: { code: "execution_error" } }, 503) : undefined;
   await act(async () => root.render(<StrictMode><App /></StrictMode>));
-  await until(() => expect(container.textContent).toContain("读取失败，请刷新"));
+  await until(() => expect(container.textContent).toContain("服务端内部执行异常"));
   reject = false;
   await act(async () => (document.querySelector('[aria-label="刷新对话"]') as HTMLButtonElement).click());
   await until(() => expect(createButton().disabled).toBe(false));

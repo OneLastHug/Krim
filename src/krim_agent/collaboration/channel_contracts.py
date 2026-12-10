@@ -18,6 +18,7 @@ from krim_agent.collaboration.contracts import (
     Key,
     OpaqueId,
     ParticipantRef,
+    validate_avatar_url,
 )
 from krim_agent.contracts import StrictModel
 
@@ -63,6 +64,12 @@ class VerifiedChannelEvent(StrictModel):
     endpoint: ChannelEndpoint
     author_id: OpaqueId | None = None
     author_kind: Literal["human", "bot", "self", "unknown"] = "unknown"
+    author_display_name: str | None = Field(
+        default=None, max_length=128, exclude_if=lambda value: value is None,
+    )
+    author_avatar_url: str | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
     external_message_id: OpaqueId | None = None
     content: tuple[ContentBlock, ...] = ()
     # Parsed only from authenticated native mentions / explicit top-level commands.
@@ -76,6 +83,25 @@ class VerifiedChannelEvent(StrictModel):
     @classmethod
     def tuple_content(cls, value: object) -> object:
         return tuple(value) if isinstance(value, list) else value
+
+    @field_validator("author_display_name", mode="before")
+    @classmethod
+    def clean_author_display_name(cls, value: object) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("author_display_name must be a string")
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        if len(cleaned) > 128 or any(not ch.isprintable() for ch in cleaned):
+            raise ValueError("invalid author_display_name")
+        return cleaned
+
+    @field_validator("author_avatar_url", mode="before")
+    @classmethod
+    def check_author_avatar_url(cls, value: object) -> str | None:
+        return validate_avatar_url(value)
 
     @model_validator(mode="after")
     def event_scope(self) -> VerifiedChannelEvent:

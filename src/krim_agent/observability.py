@@ -42,23 +42,36 @@ def project_trace(snapshot: RunSnapshot) -> TraceView:
             parent = None if kind == "run" else run.root_span_id
             attributes: dict[str, JsonValue] = {}
             provider = snapshot.target.get("provider")
-            if (
-                kind == "run"
-                and isinstance(provider, dict)
-                and provider.get("behavior_version") == "http-sse/1"
-            ):
+            if kind in {"run", "model"} and isinstance(provider, dict):
                 identity = provider.get("config")
                 if isinstance(identity, dict) and isinstance(identity.get("model"), str):
-                    attributes["provider"] = "http"
+                    if provider.get("behavior_version") == "http-sse/1":
+                        attributes["provider"] = "http"
                     attributes["model"] = identity["model"]
-                    if identity.get("reasoning_effort") == "xhigh":
-                        attributes["reasoning_effort"] = "xhigh"
-                    if snapshot.target.get("key") in {"demo", "target-http"}:
-                        attributes["target_key"] = snapshot.target["key"]
+                    effort = identity.get("reasoning_effort")
+                    if isinstance(effort, str) and effort:
+                        attributes["reasoning_effort"] = effort
+                    thinking = identity.get("thinking")
+                    if isinstance(thinking, str) and thinking:
+                        attributes["thinking"] = thinking
+                    gateway_marker = identity.get("model_gateway")
+                    if isinstance(gateway_marker, dict):
+                        selection = gateway_marker.get("selection")
+                        if isinstance(selection, dict) and isinstance(
+                            selection.get("gateway_id"), str
+                        ):
+                            attributes["gateway_id"] = selection["gateway_id"]
+                target_key = snapshot.target.get("key")
+                if target_key in {"demo", "target-http", "target-development"}:
+                    attributes["target_key"] = target_key
             if snapshot.work is not None:
                 attributes["target_key"] = "target-workspace"
                 if kind == "model" and data.get("purpose") in {"task", "summary"}:
                     attributes["purpose"] = data["purpose"]
+            if kind == "tool":
+                tool_name = data.get("name")
+                if isinstance(tool_name, str) and tool_name:
+                    attributes["tool_name"] = tool_name
             if type(step) is int:
                 attributes["step_index"] = step
             spans[span_id] = SpanView(
@@ -77,7 +90,8 @@ def project_trace(snapshot: RunSnapshot) -> TraceView:
             original = spans[span_id]
             status = (
                 "ok"
-                if event.kind == "model_end" or data.get("status") in {"completed", "ok"}
+                if event.kind == "model_end" and data.get("status") != "failed"
+                or data.get("status") in {"completed", "ok"}
                 else "error"
             )
             if data.get("status") in {"aborted", "cancelled"}:
@@ -85,9 +99,20 @@ def project_trace(snapshot: RunSnapshot) -> TraceView:
             if data.get("status") == "interrupted":
                 status = "interrupted"
             attrs = dict(original.attributes)
+            if event.kind == "model_end" and type(data.get("http_status")) is int:
+                attrs["http_status"] = data["http_status"]
             if event.kind == "tool_end":
                 attrs["executor_started"] = data.get("executor_started")
                 attrs["result_available"] = data.get("result_available")
+                failure_origin = data.get("failure_origin")
+                if isinstance(failure_origin, str) and failure_origin:
+                    attrs["failure_origin"] = failure_origin
+                failure_disposition = data.get("failure_disposition")
+                if isinstance(failure_disposition, str) and failure_disposition:
+                    attrs["failure_disposition"] = failure_disposition
+                decision = data.get("decision")
+                if isinstance(decision, str) and decision:
+                    attrs["decision"] = decision
             code = data.get("code")
             if isinstance(code, str) and code in ERROR_CODES:
                 attrs["code"] = code

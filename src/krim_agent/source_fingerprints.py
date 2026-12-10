@@ -6,7 +6,7 @@ from functools import lru_cache
 from pathlib import Path
 
 
-@lru_cache(maxsize=128)
+@lru_cache(maxsize=512)
 def _read_digest(path: str) -> str:
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 

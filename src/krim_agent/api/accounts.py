@@ -50,7 +50,7 @@ def mount_accounts(app: FastAPI) -> None:
     async def update_profile(body: dict[str, Any], request: Request) -> Any:
         actor = principal(request)
         # 普通账号不能通过个人资料入口修改平台角色或账号状态。
-        if set(body) - {"display_name", "expected_revision", "request_key"}:
+        if set(body) - {"display_name", "avatar_url", "expected_revision", "request_key"}:
             raise ServiceError("invalid_input", 422)
         key, values = _mutation(body, expected="expected_revision")
         return await _identities(request).update_account(

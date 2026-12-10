@@ -50,7 +50,10 @@ def _business(event: VerifiedChannelEvent) -> tuple[str | None, str | None]:
             "kind": event.kind,
         }
     )
-    body = event.model_dump(mode="json", exclude={"event_id", "source_timestamp"})
+    body = event.model_dump(
+        mode="json",
+        exclude={"event_id", "source_timestamp", "author_display_name", "author_avatar_url"},
+    )
     return key, fingerprint(body)
 
 

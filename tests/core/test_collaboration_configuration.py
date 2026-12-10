@@ -18,11 +18,11 @@ def config_file(path: Path, content: str) -> Path:
     return path
 
 
-def test_old_config_does_not_enable_peer_or_channel_admission(tmp_path: Path) -> None:
+def test_default_config_enables_local_collaboration_but_not_channels(tmp_path: Path) -> None:
     path = config_file(tmp_path / "config.yaml", "schema_version: 1\n")
     loaded = load_configuration(path, environment={})
     assert loaded.collaboration == CollaborationConfiguration()
-    assert loaded.collaboration.enabled is False
+    assert loaded.collaboration.enabled is True
     assert loaded.collaboration.channels_enabled is False
     assert loaded.collaboration.default_work_mode == "auto"
     assert loaded.snapshot["collaboration"] == loaded.collaboration.model_dump(mode="json")
@@ -49,7 +49,7 @@ collaboration:
 
 
 @pytest.mark.parametrize("values", [
-    {"channels_enabled": True},
+    {"enabled": False, "channels_enabled": True},
     {"max_active_deliveries": 0},
     {"delivery_lease_seconds": 0.0},
     {"delivery_lease_seconds": 301.0},
@@ -64,10 +64,21 @@ def test_feature_config_cannot_widen_identity_or_model_authority(values: dict[st
         CollaborationConfiguration.model_validate(values)
 
 
-def test_invalid_channel_only_yaml_is_rejected_by_existing_loader(tmp_path: Path) -> None:
+def test_channels_require_collaboration_when_explicitly_disabled(tmp_path: Path) -> None:
     path = config_file(tmp_path / "config.yaml", """schema_version: 1
 collaboration:
+  enabled: false
   channels_enabled: true
 """)
     with pytest.raises(ConfigurationError):
         load_configuration(path, environment={})
+
+
+def test_local_collaboration_can_be_explicitly_disabled(tmp_path: Path) -> None:
+    path = config_file(tmp_path / "config.yaml", """schema_version: 1
+collaboration:
+  enabled: false
+""")
+    loaded = load_configuration(path, environment={})
+    assert loaded.collaboration.enabled is False
+    assert loaded.collaboration.channels_enabled is False

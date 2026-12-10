@@ -214,7 +214,7 @@ async def test_sdk_http_error_retries_bounded_and_does_not_leak_body():
             OpenAICompatibleConfig(base_url=fixture.url, model="fixture")
         )
         try:
-            with pytest.raises(ProviderError, match="provider_http_error"):
+            with pytest.raises(ProviderError, match="provider_rate_limited"):
                 _ = [
                     event
                     async for event in provider.stream([Message(role="user", content="x")], [])

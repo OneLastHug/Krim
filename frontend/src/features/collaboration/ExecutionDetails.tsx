@@ -1,22 +1,31 @@
 // S7b 成员执行详情：只读 v2 能力视图 + 投递状态 + 停止/审批/交互答复。
 // 身份不匹配一律清空并显示服务端错误；能力视图 owner-only，被动成员看到投递状态与无权提示，
 // 不回退到其他记录。launch.run_id 即使完成后仍为 null（r10 捕获），须经 turn 端点解析，不猜测。
+import { AlertCircle, Bot, ChevronDown, Cpu, Layers, ShieldAlert, Wrench } from "lucide-react";
+import { ParticipantAvatar } from "./ParticipantAvatar";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { request } from "../../api";
 import { chatReason } from "../../lib/copy";
-import { memberTitle, subagentState, type SubagentMember } from "../../lib/subagent-contracts";
+import type { SubagentMember } from "../../lib/subagent-contracts";
 import { parseInteractionState, type InteractionAnswerBody, type InteractionCancelBody, type InteractionRequest, type InteractionState } from "../../lib/interaction-contracts";
 import { UserQuestion } from "../../components/UserQuestion";
 import { Button } from "../../components/ui/button";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "../../components/ui/dialog";
-import { SubagentStatus } from "../../components/SubagentPanel";
+import { ScopedSubagentDialog } from "../../components/ScopedSubagentDialog";
+import { listScopedSubagents } from "../../lib/subagent-scoped-client";
+import type { ScopedMemberSummary } from "../../lib/subagent-scoped-contracts";
+import { usePeerWorkspace } from "../../hooks/use-peer-workspace";
+import { PeerWorkspaceReview } from "./PeerWorkspaceReview";
+import ExecutionPreviews from "./ExecutionPreviews";
 
 export interface ExecutionDetailsProps {
   apiKey: string;
   workspace: string;
   roomId: string;
   memberId: string;
+  deliveryId?: string;
   memberName: string;
+  memberAvatar?: string | null;
   canWrite: boolean;
   canApprove?: boolean;
   refresh: number;
@@ -71,7 +80,7 @@ export interface CapabilityRecord {
 }
 
 interface DeliveryPage {
-  entries: { id: string; targetId: string; status: string; code: string | null; launch: { sessionId: string; turnId: string; runId: string | null } | null }[];
+  entries: { id: string; targetId: string; status: string; code: string | null; createdAt: number | null; launch: { sessionId: string; turnId: string; runId: string | null } | null }[];
   complete: boolean;
 }
 
@@ -88,20 +97,19 @@ const statusLabels: Record<string, string> = {
   completed: "已完成", failed: "失败", cancelled: "已停止",
 };
 
-const stateLabels: Record<string, string> = {
-  running: "运行中", approval: "等待批准", completed: "已完成", error: "失败", idle: "空闲", closed: "已关闭",
-};
-
 const terminalStatuses = ["completed", "failed", "cancelled"];
 
 const reasonLabels: Record<string, string> = {
+  workspace_initialization_failed: "工作区初始化未能启动，请查看准备记录",
+  work_mode_selection_required: "自动工作区规划未完成，任务执行尚未开始",
+  project_service_running: "项目常驻服务仍占用工作区，请先停止对应服务",
   model_images_unavailable: "所选模型未开启图像能力", feature_not_enabled: "功能未启用",
   not_provided_by_environment: "当前环境不提供", project_not_associated: "未关联项目",
   role_excluded: "角色未允许", source_not_authorized: "来源未授权",
   delegation_not_authorized: "未获子代理委派", peer_management_not_delegated: "未向群内成员开放管理",
   requires_mcp_resource_source: "需要 MCP 资源来源", mcp_connection_not_opened: "MCP 连接未打开",
   web_service_not_configured: "Web 服务未配置", project_readonly: "项目只允许读取",
-  environment_binding_changed: "环境绑定已变更，请使用新会话", environment_not_configured: "环境未配置",
+  environment_binding_changed: "项目环境已切换，此执行记录只读；后续任务使用当前项目环境", environment_not_configured: "环境未配置",
   environment_not_prepared: "项目环境尚未准备", environment_not_ready: "环境当前不可执行",
   environment_project_not_ready: "项目尚未就绪", permission_denied: "当前来源无权执行",
   requires_runtime_recheck: "历史记录，需运行时复核后才能执行", cancelled: "执行已停止",
@@ -111,7 +119,7 @@ const selectionSources: Record<string, string> = { project: "项目默认", sess
 const modelSources: Record<string, string> = {
   role: "角色指定", session: "会话指定", account_default: "账号默认", frozen: "按冻结选择", host: "宿主模型",
 };
-const policies: Record<string, string> = { manual: "逐次确认", auto: "按现有会话规则", bypass: "按来源授权执行" };
+const policies: Record<string, string> = { manual: "逐次确认", auto: "规则与模型自动评估", bypass: "按来源授权执行" };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -154,15 +162,17 @@ export function parseDeliveries(value: unknown): DeliveryPage {
     const target = isRecord(raw.target) ? raw.target : null;
     const owner = target ? targetId(target) : null;
     if (!id || !status || !owner) throw new Error("记录格式无效");
+    const createdAt = raw.created_at === undefined || raw.created_at === null ? null : raw.created_at;
+    if (createdAt !== null && (typeof createdAt !== "number" || !Number.isFinite(createdAt) || createdAt < 0)) throw new Error("记录格式无效");
     const launch = raw.launch;
     if (launch === null || launch === undefined) {
-      entries.push({ id, targetId: owner, status, code: text(raw.code), launch: null });
+      entries.push({ id, targetId: owner, status, code: text(raw.code), createdAt, launch: null });
       continue;
     }
     if (!isRecord(launch) || typeof launch.session_id !== "string" || typeof launch.turn_id !== "string"
       || !(typeof launch.run_id === "string" || launch.run_id === null)) throw new Error("记录格式无效");
     entries.push({
-      id, targetId: owner, status, code: text(raw.code),
+      id, targetId: owner, status, code: text(raw.code), createdAt,
       launch: { sessionId: launch.session_id, turnId: launch.turn_id, runId: launch.run_id },
     });
   }
@@ -282,31 +292,40 @@ function count(value: unknown): string {
 }
 
 function Facts({ rows }: { rows: [string, string][] }) {
-  return <dl className="grid grid-cols-[minmax(7em,auto)_1fr] gap-x-4 gap-y-1.5 text-sm">
-    {rows.map(([name, value]) => <div key={name} className="col-span-2 grid grid-cols-subgrid">
-      <dt className="text-muted-foreground">{name}</dt>
-      <dd className="break-all">{value}</dd>
+  return <dl className="collab-kv">
+    {rows.map(([name, value]) => <div key={name} className="collab-kv-row">
+      <dt>{name}</dt>
+      <dd>{value}</dd>
     </div>)}
   </dl>;
 }
 
-function Section({ title, children }: { title: string; children: ReactNode }) {
-  return <section className="mt-4 border-t pt-3">
-    <h3 className="mb-2 text-sm font-medium">{title}</h3>
-    {children}
+function Section({ title, icon, badge, children }: { title: string; icon?: ReactNode; badge?: ReactNode; children: ReactNode }) {
+  return <section className="collab-card">
+    <div className="collab-card-head">
+      <h3>{icon}{title}</h3>
+      {badge}
+    </div>
+    <div className="collab-card-body">
+      {children}
+    </div>
   </section>;
 }
 
 const EMPTY_LAUNCH: MemberLaunch = { deliveryId: "", status: "", code: null, sessionId: "", turnId: "", runId: null };
 
-export default function ExecutionDetails({ apiKey, workspace, roomId, memberId, memberName, canWrite, canApprove = canWrite, refresh, onClose, onChanged, onTrace }: ExecutionDetailsProps) {
+export default function ExecutionDetails({ apiKey, workspace, roomId, memberId, deliveryId: requestedDeliveryId = "", memberName, memberAvatar, canWrite, canApprove = false, refresh, onClose, onChanged, onTrace }: ExecutionDetailsProps) {
   const [error, setError] = useState<Failure | null>(null);
   const [launches, setLaunches] = useState<MemberLaunch[] | null>(null);
+  const [launchesOwner, setLaunchesOwner] = useState("");
   const [selected, setSelected] = useState(0);
+  const [phasePick, setPhasePick] = useState<{ deliveryId: string; sessionId: string; turnId: string; runId: string | null; status: string; isCurrent: boolean } | null>(null);
   const [runId, setRunId] = useState<string | null>(null);
   const [runResolved, setRunResolved] = useState(false);
   const [record, setRecord] = useState<CapabilityRecord | null>(null);
-  const [subagents, setSubagents] = useState<SubagentMember[] | null>(null);
+  const [subagents, setSubagents] = useState<ScopedMemberSummary[] | null>(null);
+  const [childPrincipal, setChildPrincipal] = useState<{ id: string; generation: number } | null>(null);
+  const [child, setChild] = useState<{ identity: string; agentId: string; title: string } | null>(null);
   const [subagentError, setSubagentError] = useState<string | null>(null);
   const [subagentsTruncated, setSubagentsTruncated] = useState(false);
   const [interactions, setInteractions] = useState<InteractionState | null>(null);
@@ -315,15 +334,35 @@ export default function ExecutionDetails({ apiKey, workspace, roomId, memberId, 
   const [busy, setBusy] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [stopError, setStopError] = useState<string | null>(null);
-  const scope = `${apiKey}\u0000${workspace}\u0000${roomId}\u0000${memberId}`;
+  const scope = `${apiKey}\u0000${workspace}\u0000${roomId}\u0000${memberId}\u0000${requestedDeliveryId}`;
   const scopeRef = useRef(scope);
   scopeRef.current = scope;
   const generation = useRef(0);
   const active = useRef<AbortController | null>(null);
-  const current = launches !== null && selected >= 0 && selected < launches.length ? launches[selected]! : EMPTY_LAUNCH;
+  const launch = launchesOwner === scope && launches !== null && selected >= 0 && selected < launches.length ? launches[selected]! : EMPTY_LAUNCH;
+  const workspaceState = usePeerWorkspace({ apiKey, target: { workspace, conversationId: roomId, agentId: memberId, deliveryId: launch.deliveryId || undefined, identityKey: scope }, canWrite, canApprove, enabled: launchesOwner === scope && launches !== null, refresh });
+  const activePhase = workspaceState.phase?.current;
+  const pickedPhase = phasePick?.deliveryId === launch.deliveryId ? workspaceState.review?.execution.phases.find(value => value.session_id === phasePick.sessionId && value.turn_id === phasePick.turnId && value.run_id === phasePick.runId) : null;
+  const displayedPhase = pickedPhase ?? activePhase;
+  const selectedPhase = displayedPhase?.session_id && displayedPhase.turn_id ? { deliveryId: launch.deliveryId, sessionId: displayedPhase.session_id, turnId: displayedPhase.turn_id, runId: displayedPhase.run_id, status: displayedPhase.status, isCurrent: displayedPhase.is_current } : null;
+  const current = selectedPhase ? { ...launch, ...selectedPhase } : launch;
+  const detailSnapshot = useRef({ scope, launches: launchesOwner === scope ? launches : null, selected, current });
+  detailSnapshot.current = { scope, launches: launchesOwner === scope ? launches : null, selected, current };
+  const historicalPhase = !!selectedPhase && !selectedPhase.isCurrent;
+  const phaseControls = !!workspaceState.review && !workspaceState.error && !workspaceState.review.read_only_reason && !historicalPhase;
+  const phaseIdentity = JSON.stringify([current.deliveryId, current.sessionId, current.turnId, current.runId]);
+  const pollingIdentity = JSON.stringify([scope, phaseIdentity, historicalPhase]);
+  const pollingScope = useRef({ identity: pollingIdentity, epoch: 0 });
+  if (pollingScope.current.identity !== pollingIdentity) pollingScope.current = { identity: pollingIdentity, epoch: pollingScope.current.epoch + 1 };
+  const pollingEpoch = pollingScope.current.epoch;
+  const mutationBusy = useRef(false);
+  mutationBusy.current = busy || stopping;
+  const pollingActive = !!current.sessionId && !!current.turnId && !historicalPhase
+    && (["queued", "running", "awaiting", "held", "accepted", "waiting_input", "waiting_child", "waiting_resource", "awaiting_approval"].includes(current.status)
+      || ["queued", "running", "awaiting"].includes(record?.runStatus ?? "") || !!record?.pending.length || !!interactions?.pending.length);
 
   function clear() {
-    setError(null); setRunId(null); setRunResolved(false); setRecord(null); setSubagents(null);
+    setError(null); setRunId(null); setRunResolved(false); setRecord(null); setSubagents(null); setChildPrincipal(null);
     setSubagentError(null); setSubagentsTruncated(false); setInteractions(null);
     setInteractionError(null); setActionError(null); setStopError(null);
   }
@@ -336,8 +375,9 @@ export default function ExecutionDetails({ apiKey, workspace, roomId, memberId, 
     return { controller, live: () => !controller.signal.aborted && generation.current === gen && scopeRef.current === scope };
   }, [scope]);
 
-  const loadDetail = useCallback(async (launch: MemberLaunch, signal: AbortSignal, live: () => boolean) => {
-    clear();
+  const loadDetail = useCallback(async (launch: MemberLaunch, signal: AbortSignal, live: () => boolean, silent = false) => {
+    if (!launch.sessionId || !launch.turnId) { clear(); setRunResolved(true); return; }
+    if (!silent) clear();
     let resolved = launch.runId;
     try {
       // r10 捕获：完成的 launch.run_id 仍为 null；从精确 turn 解析运行，不用其他运行猜。
@@ -365,7 +405,7 @@ export default function ExecutionDetails({ apiKey, workspace, roomId, memberId, 
         setError({ code: "invalid_record", text: "返回记录与所选执行不一致，已停止显示。" });
         return;
       }
-      setRecord(parsed);
+      setRecord(parsed); setError(null);
     } catch (requestError) {
       if (!live()) return;
       setRunId(resolved); setRunResolved(Boolean(resolved));
@@ -374,11 +414,11 @@ export default function ExecutionDetails({ apiKey, workspace, roomId, memberId, 
       return;
     }
     try {
-      const page = await request(`/v2/workspaces/${encodeURIComponent(workspace)}/sessions/${encodeURIComponent(launch.sessionId)}/subagents?limit=50`, apiKey, undefined, signal);
-      const result = parseSubagents(page);
+      const result = await listScopedSubagents(apiKey, workspace, launch.sessionId, { rootTurnId: launch.turnId, limit: 50 }, signal);
       if (!live()) return;
-      setSubagents(result.members);
-      setSubagentsTruncated(result.truncated);
+      setChildPrincipal({ id: result.scope.principal_id, generation: result.scope.generation });
+      setSubagents(result.subagents.filter(member => member.role !== "root"));
+      setSubagentsTruncated(result.next_cursor !== null);
     } catch (requestError) {
       if (!live()) return;
       setSubagents(null); setSubagentsTruncated(false);
@@ -389,6 +429,7 @@ export default function ExecutionDetails({ apiKey, workspace, roomId, memberId, 
       const state = parseInteractionState(raw);
       if (!live()) return;
       setInteractions({ ...state, pending: state.pending.filter(item => item.session_id === launch.sessionId && item.turn_id === launch.turnId && item.run_id === resolved) });
+      setInteractionError(null);
     } catch (requestError) {
       if (!live()) return;
       setInteractions(null);
@@ -396,10 +437,11 @@ export default function ExecutionDetails({ apiKey, workspace, roomId, memberId, 
     }
   }, [apiKey, workspace]);
 
-  const load = useCallback(async (pick = 0) => {
+  const load = useCallback(async (pick?: number) => {
+    const previous = detailSnapshot.current.scope === scope ? detailSnapshot.current : null;
+    const preserve = previous?.launches !== null && previous?.launches !== undefined;
     const { controller, live } = begin();
-    clear();
-    setLaunches(null); setSelected(0);
+    if (!preserve) { clear(); setLaunches(null); setLaunchesOwner(""); setSelected(0); }
     try {
       const entries: DeliveryPage["entries"] = [];
       let after = "";
@@ -411,35 +453,99 @@ export default function ExecutionDetails({ apiKey, workspace, roomId, memberId, 
         after = result.entries.at(-1)!.id;
       }
       if (!live()) return;
-      // 服务端按 id 升序返回；倒序后最新投递排第一。只取本成员的投递，绝不混入其他成员的记录。
+      // UUID 不表示创建顺序；保留未启动投递，并优先使用服务端创建时间。
       const mine: MemberLaunch[] = entries
-        .filter(entry => entry.targetId === memberId && entry.launch !== null)
-        .map(entry => ({ deliveryId: entry.id, status: entry.status, code: entry.code, ...entry.launch! }))
-        .reverse();
-      setLaunches(mine);
-      if (!mine.length) return;
-      const index = Math.min(pick, mine.length - 1);
+        .filter(entry => entry.targetId === memberId)
+        .reverse().sort((left, right) => left.createdAt !== null && right.createdAt !== null ? right.createdAt - left.createdAt : 0)
+        .map(entry => ({ ...EMPTY_LAUNCH, deliveryId: entry.id, status: entry.status, code: entry.code, ...entry.launch }));
+      const requestedIndex = requestedDeliveryId ? mine.findIndex(item => item.deliveryId === requestedDeliveryId) : -1;
+      if (requestedDeliveryId && requestedIndex < 0) throw new Error("记录格式无效");
+      setLaunches(mine); setLaunchesOwner(scope);
+      if (!mine.length) { clear(); return; }
+      const previousDelivery = preserve ? previous.current.deliveryId : "";
+      const previousIndex = mine.findIndex(item => item.deliveryId === previousDelivery);
+      const activeIndex = mine.findIndex(item => item.sessionId && ["running", "queued"].includes(item.status));
+      const index = previousIndex >= 0 ? previousIndex : requestedIndex >= 0 ? requestedIndex : Math.min(pick ?? Math.max(activeIndex, 0), mine.length - 1);
       setSelected(index);
-      await loadDetail(mine[index]!, controller.signal, live);
+      const sameDelivery = preserve && mine[index]!.deliveryId === previousDelivery;
+      await loadDetail(sameDelivery ? { ...mine[index]!, sessionId: previous.current.sessionId, turnId: previous.current.turnId, runId: previous.current.runId } : mine[index]!, controller.signal, live, sameDelivery);
     } catch (requestError) {
       if (!live()) return;
-      setLaunches(null);
+      setLaunches(null); setLaunchesOwner("");
       setError(failure(requestError));
     }
-  }, [apiKey, workspace, roomId, memberId, begin, loadDetail]);
+  }, [apiKey, workspace, roomId, memberId, requestedDeliveryId, begin, loadDetail]);
 
   useEffect(() => {
-    clear();
-    void load(0);
+    void load();
     return () => { active.current?.abort(); };
   }, [load, refresh]);
+
+  useEffect(() => {
+    if (!selectedPhase?.sessionId || !selectedPhase.turnId) return;
+    const { controller, live } = begin();
+    void loadDetail(current, controller.signal, live);
+    return () => controller.abort();
+  }, [phaseIdentity, loadDetail, begin]);
+
+  // Poll only the selected live phase. Successful reads replace facts in place so
+  // the existing question subtree, draft and focused control stay mounted.
+  useEffect(() => {
+    if (!pollingActive) return;
+    const controller = new AbortController();
+    const selectedSession = current.sessionId, selectedTurn = current.turnId;
+    const expectedRun = current.runId ?? runId;
+    const selectedIdentity = pollingIdentity, selectedEpoch = pollingEpoch;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const owns = () => !controller.signal.aborted && scopeRef.current === scope
+      && pollingScope.current.identity === selectedIdentity && pollingScope.current.epoch === selectedEpoch;
+    const schedule = () => { if (owns()) timer = setTimeout(() => { void poll(); }, 1500); };
+    async function poll() {
+      if (!owns()) return;
+      if (mutationBusy.current) { schedule(); return; }
+      const readGeneration = generation.current;
+      const live = () => owns() && generation.current === readGeneration && !mutationBusy.current;
+      const base = `/v2/workspaces/${encodeURIComponent(workspace)}/sessions/${encodeURIComponent(selectedSession)}`;
+      let stop = false;
+      try {
+        const turn = parseTurn(await request(`${base}/turns/${encodeURIComponent(selectedTurn)}`, apiKey, undefined, controller.signal));
+        if (!live()) return;
+        if (turn.sessionId !== selectedSession || turn.turnId !== selectedTurn
+          || expectedRun && turn.runId !== expectedRun) throw new Error("记录格式无效");
+        if (!turn.runId) return;
+        const selectedRun = turn.runId;
+        const [capabilityRaw, interactionRaw] = await Promise.all([
+          request(`${base}/execution-environment?run_id=${encodeURIComponent(selectedRun)}`, apiKey, undefined, controller.signal),
+          request(`${base}/interactions`, apiKey, undefined, controller.signal),
+        ]);
+        const capability = parseCapability(capabilityRaw), interaction = parseInteractionState(interactionRaw);
+        if (!live()) return;
+        if (capability.sessionId !== selectedSession || capability.runId !== selectedRun) throw new Error("记录格式无效");
+        const after = parseTurn(await request(`${base}/turns/${encodeURIComponent(selectedTurn)}`, apiKey, undefined, controller.signal));
+        if (!live()) return;
+        if (after.sessionId !== selectedSession || after.turnId !== selectedTurn || after.runId !== selectedRun) throw new Error("记录格式无效");
+        setRunId(selectedRun); setRunResolved(true); setRecord(capability); setError(null);
+        setInteractions({ ...interaction, pending: interaction.pending.filter(item => item.session_id === selectedSession && item.turn_id === selectedTurn && item.run_id === selectedRun) });
+        setInteractionError(null);
+        stop = terminalStatuses.includes(after.status) && !["queued", "running", "awaiting"].includes(capability.runStatus ?? "")
+          && capability.pending.length === 0 && interaction.pending.every(item => item.session_id !== selectedSession || item.turn_id !== selectedTurn || item.run_id !== selectedRun);
+      } catch (requestError) {
+        if (!live()) return;
+        setRecord(null); setInteractions(null); setError(failure(requestError, true));
+        const status = requestError instanceof Error && "status" in requestError ? requestError.status : null;
+        stop = status === 401 || status === 403 || status === 404 || requestError instanceof Error && requestError.message === "记录格式无效";
+      } finally { if (!stop) schedule(); }
+    }
+    schedule();
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [apiKey, workspace, scope, pollingIdentity, pollingEpoch, pollingActive, current.runId, runId]);
 
   function sessionBase() {
     return `/v2/workspaces/${encodeURIComponent(workspace)}/sessions/${encodeURIComponent(current.sessionId)}`;
   }
 
   async function control(call: () => Promise<unknown>, marker: string) {
-    if (busy || !canWrite) return;
+    if (busy || !phaseControls || !canWrite) return;
     setBusy(true); setActionError(null);
     try {
       await call();
@@ -453,7 +559,7 @@ export default function ExecutionDetails({ apiKey, workspace, roomId, memberId, 
   }
 
   async function stop() {
-    if (!current.deliveryId || stopping || !canWrite) return;
+    if (!current.deliveryId || stopping || !canWrite || !phaseControls) return;
     setStopping(true); setStopError(null);
     try {
       await request(`/v2/workspaces/${encodeURIComponent(workspace)}/collaboration/conversations/${encodeURIComponent(roomId)}/deliveries/${encodeURIComponent(current.deliveryId)}/cancel`, apiKey, {});
@@ -467,7 +573,7 @@ export default function ExecutionDetails({ apiKey, workspace, roomId, memberId, 
   }
 
   async function replyApproval(item: CapabilityRecord["pending"][number], allow: boolean, scopeSession: boolean) {
-    if (!canApprove || !record || !current.turnId || !item.argumentsHash || !item.toolHash) return;
+    if (!phaseControls || !canApprove || !record || !current.turnId || !item.argumentsHash || !item.toolHash) return;
     const requestKey = crypto.randomUUID();
     await control(() => request(`${sessionBase()}/turns/${encodeURIComponent(current.turnId)}/approvals/${encodeURIComponent(item.requestId)}`, apiKey, {
       request_key: requestKey, call_id: item.callId,
@@ -483,7 +589,7 @@ export default function ExecutionDetails({ apiKey, workspace, roomId, memberId, 
   }
 
   async function replyToQuestion(item: InteractionRequest, action: "answer" | "cancel", body: InteractionAnswerBody | InteractionCancelBody) {
-    if (!canWrite || item.session_id !== current.sessionId || item.turn_id !== current.turnId || item.run_id !== runId) return;
+    if (!phaseControls || !canWrite || item.session_id !== current.sessionId || item.turn_id !== current.turnId || item.run_id !== runId) return;
     await request(`${sessionBase()}/interactions/${encodeURIComponent(item.id)}/${action}`, apiKey, body);
     onChanged();
   }
@@ -491,12 +597,14 @@ export default function ExecutionDetails({ apiKey, workspace, roomId, memberId, 
   function select(index: number) {
     const launch = launches?.[index];
     if (!launch) return;
-    setSelected(index);
+    setSelected(index); setPhasePick(null);
     const { controller, live } = begin();
     void loadDetail(launch, controller.signal, live);
   }
 
   const issue = record ? reasonLabel(record.bindingError ?? record.sourceError ?? record.environmentReason) : "";
+  const environmentChanged = record?.bindingError === "environment_binding_changed" || workspaceState.review?.read_only_reason === "environment_binding_changed";
+  const latestExecutionIndex = launches?.findIndex(item => !!item.sessionId) ?? -1;
   const rows: [string, string][] = record ? [
     ["会话 ID", record.sessionId],
     ["运行 ID", record.runId ?? "尚未运行"],
@@ -519,111 +627,184 @@ export default function ExecutionDetails({ apiKey, workspace, roomId, memberId, 
     ["审批策略", policies[record.executionPolicy] ?? record.executionPolicy],
   ] : [];
 
+  const statusTone = current.status === "running" || current.status === "queued" ? "is-info"
+    : current.status === "waiting_input" || current.status === "waiting_child" || current.status === "waiting_resource" || current.status === "held" ? "is-warn"
+      : current.status === "failed" ? "is-danger"
+        : current.status === "completed" ? "is-ok" : "";
+
   return <Dialog open onOpenChange={open => { if (!open) onClose(); }}>
-    <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-2xl" aria-labelledby="collab-execution-title" aria-describedby="collab-execution-description">
-      <DialogHeader>
-        <DialogTitle id="collab-execution-title">{memberName} · 执行环境与能力</DialogTitle>
-        <p id="collab-execution-description" className="text-muted-foreground text-sm">显示该成员在此会话中的执行配置记录。</p>
+    <DialogContent className="collab-dialog is-wide" aria-labelledby="collab-execution-title" aria-describedby="collab-execution-description">
+      <DialogHeader className="collab-dialog-header">
+        <div className="collab-dialog-header-row">
+          <ParticipantAvatar id={memberId} name={memberName} kind="agent" avatarUrl={memberAvatar} size="sm" showKindBadge />
+          <DialogTitle id="collab-execution-title">{memberName} · 执行环境与能力</DialogTitle>
+          {current.status && <span className={`collab-badge ${statusTone}`}>{statusLabels[current.status] ?? current.status}</span>}
+        </div>
+        <p id="collab-execution-description" data-slot="dialog-description">查看该成员在当前会话中的冻结配置、工作区审阅、待审批操作与子代理记录。</p>
       </DialogHeader>
-      {error && <div className="text-destructive text-sm" role="alert">{error.text}{error.code && <code className="ml-2">{error.code}</code>}</div>}
-      {launches !== null && !launches.length && <p className="text-muted-foreground text-sm" role="status">该成员还没有已启动的执行记录。</p>}
-      {launches !== null && launches.length > 1 && <div className="mt-3">
-        <label className="text-muted-foreground text-sm" htmlFor="collab-execution-select">执行记录</label>
-        <select id="collab-execution-select" className="mt-1 w-full rounded-md border bg-transparent p-2 text-sm" value={selected} onChange={event => select(Number(event.target.value))}>
-          {launches.map((launch, index) => <option key={launch.deliveryId} value={index}>
-            {statusLabels[launch.status] ?? launch.status}{launch.runId ? " · " + launch.runId.slice(0, 8) : ""}
-          </option>)}
-        </select>
-      </div>}
-      {launches !== null && launches.length > 0 && runResolved && !runId && !error
-        ? <p className="mt-3 text-muted-foreground text-sm" role="status">投递已启动，运行尚未开始；开始后此处显示配置记录。</p>
-        : null}
-      {launches === null && !error && <p role="status">正在读取执行记录…</p>}
-      {record && <>
-        {issue && <div className="text-destructive text-sm" role="alert">{issue}</div>}
-        {actionError && <div className="text-destructive text-sm" role="alert">{actionError}</div>}
-        <div className="mt-3"><Facts rows={rows}/></div>
-        {record.rolePrompt && <Section title="冻结角色提示词"><p className="whitespace-pre-wrap break-words text-sm">{record.rolePrompt}</p></Section>}
-        {record.pending.length > 0 && <Section title="等待审批">
-          <p className="text-muted-foreground mb-2 text-sm">此请求等待原会话中的人工批复；答复需要审批能力，由服务端核验。</p>
-          {record.pending.map(item => <div key={item.requestId} className="mb-2">
-            <p>{item.name}</p>
-            <pre className="overflow-x-auto rounded-md bg-muted p-2 text-xs">{JSON.stringify(item.arguments, null, 2)}</pre>
-            <div className="mt-1 flex gap-2">
-              <Button variant="outline" size="sm" disabled={busy || !canWrite || !canApprove || !item.argumentsHash || !item.toolHash} onClick={() => void replyApproval(item, true, false)}>允许一次</Button>
-              <Button variant="outline" size="sm" disabled={busy || !canWrite || !canApprove || !item.argumentsHash || !item.toolHash} onClick={() => void replyApproval(item, true, true)}>允许本会话</Button>
-              <Button variant="outline" size="sm" disabled={busy || !canWrite || !canApprove || !item.argumentsHash || !item.toolHash} onClick={() => void replyApproval(item, false, false)}>拒绝</Button>
+
+      <div className="collab-dialog-body">
+        {error && <div className="collab-callout is-danger" role="alert"><AlertCircle aria-hidden="true" /><span>{error.text}{error.code && <code style={{ marginLeft: 8 }}>{error.code}</code>}</span></div>}
+        {launches !== null && !launches.length && <div className="collab-empty-box" role="status"><Bot aria-hidden="true" /><span>该成员还没有已启动的执行记录。</span></div>}
+
+        {launches !== null && launches.length > 1 && <div className="collab-field">
+          <label htmlFor="collab-execution-select">执行记录（共 {launches.length} 次）</label>
+          <div className="collab-select-wrap">
+            <select id="collab-execution-select" value={selected} onChange={event => select(Number(event.target.value))}>
+              {launches.map((item, index) => <option key={item.deliveryId} value={index}>
+                {statusLabels[item.status] ?? item.status}{!item.sessionId ? " · 未启动" : item.runId ? " · " + item.runId.slice(0, 8) : ""}{item.code ? " · " + item.code : ""}
+              </option>)}
+            </select>
+            <ChevronDown aria-hidden="true" />
+          </div>
+        </div>}
+
+        {current.deliveryId && !current.sessionId && <div className="collab-callout is-warn" role="status"><span>投递尚未启动{current.code ? `：${reasonLabel(current.code)}（${current.code}）` : "，尚未生成执行会话。"}</span></div>}
+        {launches !== null && launches.length > 0 && current.sessionId && runResolved && !runId && !error
+          ? <div className="collab-callout" role="status"><span>投递已启动，运行尚未开始；开始后此处显示配置记录。</span></div>
+          : null}
+        {launches === null && !error && <p className="collab-hint" role="status">正在读取执行记录…</p>}
+
+        {historicalPhase && <div className="collab-callout is-warn" role="status"><AlertCircle aria-hidden="true" /><span>正在查看历史阶段，只读。</span></div>}
+
+        {record && record.sessionId === current.sessionId && (!current.runId || record.runId === current.runId) && <>
+          {issue && <div className={`collab-callout ${environmentChanged ? "is-warn" : "is-danger"}`} role={environmentChanged ? "status" : "alert"}><AlertCircle aria-hidden="true" /><span>{issue}</span>{environmentChanged && latestExecutionIndex >= 0 && launches?.[latestExecutionIndex]?.deliveryId !== current.deliveryId && <Button variant="outline" size="sm" onClick={() => select(latestExecutionIndex)}>查看最新执行</Button>}</div>}
+          {actionError && <div className="collab-callout is-danger" role="alert"><AlertCircle aria-hidden="true" /><span>{actionError}</span></div>}
+
+          {record.pending.length > 0 && <section className="collab-exec-urgent">
+            <div className="collab-exec-urgent-head">
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}><ShieldAlert size={14} aria-hidden="true" />等待审批</span>
+              <span className="collab-badge is-warn">{record.pending.length} 项待处理</span>
             </div>
-          </div>)}
-        </Section>}
-        <Section title="等待回答">
-          {interactionError && <p className="text-destructive text-sm" role="alert">{interactionError}</p>}
-          {interactions === null && !interactionError && <p className="text-muted-foreground text-sm">正在读取等待回答的请求…</p>}
-          {interactions && !interactionError && interactions.pending.length === 0
-            ? <p className="text-muted-foreground text-sm">这次执行没有等待回答的问题。</p> : null}
-          {interactions?.pending.map(item => item.kind === "user_input" ? <UserQuestion key={item.id} request={item} disabled={busy || !canWrite}
-            onAnswer={(request, body) => replyToQuestion(request, "answer", body)}
-            onCancel={(request, body) => replyToQuestion(request, "cancel", body)}/>
-            : <div key={item.id} className="mb-3 rounded-md border p-2">
-              <p className="text-sm font-medium">计划确认</p>
-              <pre className="mt-1 overflow-x-auto rounded-md bg-muted p-2 text-xs">{item.payload.plan}</pre>
-              <div className="mt-2 flex flex-wrap gap-2">
-                <Button variant="outline" size="sm" disabled={busy || !canWrite} onClick={() => void answerInteraction(item, { answers: [], confirmed: true })}>确认执行</Button>
-                <Button variant="outline" size="sm" disabled={busy || !canWrite} onClick={() => void answerInteraction(item, { answers: [], confirmed: false })}>保持计划</Button>
+            <div className="collab-exec-urgent-body">
+              <p className="collab-hint">此请求等待原会话中的人工批复；答复需要审批能力，由服务端核验。</p>
+              {record.pending.map(item => <div key={item.requestId} className="collab-card">
+                <div className="collab-card-head">
+                  <h4><code>{item.name}</code></h4>
+                </div>
+                <div className="collab-card-body">
+                  <pre className="collab-code-pre">{JSON.stringify(item.arguments, null, 2)}</pre>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+                    <Button variant="default" size="sm" disabled={busy || !phaseControls || !canWrite || !canApprove || !item.argumentsHash || !item.toolHash} onClick={() => void replyApproval(item, true, false)}>允许一次</Button>
+                    <Button variant="outline" size="sm" disabled={busy || !phaseControls || !canWrite || !canApprove || !item.argumentsHash || !item.toolHash} onClick={() => void replyApproval(item, true, true)}>允许本会话</Button>
+                    <Button variant="outline" size="sm" disabled={busy || !phaseControls || !canWrite || !canApprove || !item.argumentsHash || !item.toolHash} onClick={() => void replyApproval(item, false, false)}>拒绝</Button>
+                  </div>
+                </div>
+              </div>)}
+            </div>
+          </section>}
+
+          <Section title="等待回答" icon={<AlertCircle aria-hidden="true" />} badge={interactions?.pending.length ? <span className="collab-badge is-warn">{interactions.pending.length} 项</span> : undefined}>
+            {interactionError && <p className="collab-callout is-danger" role="alert">{interactionError}</p>}
+            {interactions === null && !interactionError && <p className="collab-hint">正在读取等待回答的请求…</p>}
+            {interactions && !interactionError && interactions.pending.length === 0
+              ? <p className="collab-hint">这次执行没有等待回答的问题。</p> : null}
+            {interactions?.pending.map(item => item.kind === "user_input" ? <UserQuestion key={item.id} request={item} disabled={busy || !canWrite || !phaseControls}
+              onAnswer={(request, body) => replyToQuestion(request, "answer", body)}
+              onCancel={(request, body) => replyToQuestion(request, "cancel", body)}/>
+              : <div key={item.id} className="collab-card">
+                <div className="collab-card-head"><h4>计划确认</h4></div>
+                <div className="collab-card-body">
+                  <pre className="collab-code-pre">{item.payload.plan}</pre>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+                    <Button variant="default" size="sm" disabled={busy || !canWrite || !phaseControls} onClick={() => void answerInteraction(item, { answers: [], confirmed: true })}>确认执行</Button>
+                    <Button variant="outline" size="sm" disabled={busy || !canWrite || !phaseControls} onClick={() => void answerInteraction(item, { answers: [], confirmed: false })}>保持计划</Button>
+                  </div>
+                </div>
+              </div>)}
+          </Section>
+        </>}
+
+        <PeerWorkspaceReview key={`${scope}:${launch.deliveryId}`} state={workspaceState} canWrite={canWrite && !historicalPhase} canApprove={canApprove && !historicalPhase} onInspectPhase={phase => { if (phase.turn_id) setPhasePick({ deliveryId: launch.deliveryId, sessionId: phase.session_id, turnId: phase.turn_id, runId: phase.run_id, status: phase.status, isCurrent: phase.is_current }); }}/>
+
+        {record && record.sessionId === current.sessionId && (!current.runId || record.runId === current.runId) && <>
+          <Section title="运行配置与环境" icon={<Cpu aria-hidden="true" />} badge={<span className="collab-badge is-plain">{record.environmentLabel}</span>}>
+            <Facts rows={rows}/>
+          </Section>
+
+          {record.environment?.kind === "development" && record.projectId && runId && <Section title="项目预览">
+            <ExecutionPreviews key={`${scope}:${current.deliveryId}:${runId}`} apiKey={apiKey} workspace={workspace} roomId={roomId} memberId={memberId} deliveryId={current.deliveryId} runId={runId} refresh={refresh}/>
+          </Section>}
+
+          {record.rolePrompt && <Section title="冻结角色提示词" icon={<Bot aria-hidden="true" />}>
+            <pre className="collab-code-pre" style={{ fontFamily: "var(--krim-font-sans)" }}>{record.rolePrompt}</pre>
+          </Section>}
+
+          <Section title="会话上下文" icon={<Layers aria-hidden="true" />}>
+            {record.contextPolicy ? <>
+              <div className="collab-exec-stat-grid">
+                <div className="collab-exec-stat"><span>上下文上限</span><strong>{count(record.contextPolicy.max_tokens)} tokens</strong></div>
+                <div className="collab-exec-stat"><span>压缩触发</span><strong>{count(record.contextPolicy.compaction_trigger_tokens)} tokens</strong></div>
+                <div className="collab-exec-stat"><span>保留输出</span><strong>{count(record.contextPolicy.reserved_output_tokens)} tokens</strong></div>
               </div>
-            </div>)}
-        </Section>
-        <Section title="会话上下文">
-          {record.contextPolicy ? <Facts rows={[
-            ["上下文上限", count(record.contextPolicy.max_tokens) + " tokens"],
-            ["压缩触发", count(record.contextPolicy.compaction_trigger_tokens) + " tokens"],
-            ["保留输出", count(record.contextPolicy.reserved_output_tokens) + " tokens"],
-            ["字节 / 消息上限", count(record.contextPolicy.max_bytes) + " / " + count(record.contextPolicy.max_messages)],
-            ["计数器", typeof record.contextPolicy.counter_version === "string" ? record.contextPolicy.counter_version : "—"],
-          ]}/> : <p className="text-muted-foreground text-sm">尚无会话上下文配置记录。</p>}
-        </Section>
-        <Section title="环境工具集合">
-          {record.environmentTools.length ? <p className="break-words text-sm">{record.environmentTools.join("、")}</p>
-            : <p className="text-muted-foreground text-sm">无项目工具</p>}
-        </Section>
-        <Section title="授权范围与执行前提">
-          <ul className="divide-y text-sm">
-            {record.tools.map(row => <li key={row.name} className="flex justify-between gap-3 py-1.5">
-              <code>{row.name}</code>
-              <span className="text-muted-foreground text-right">{row.unavailableReason
-                ? reasonLabel(row.unavailableReason)
-                : row.approval === "policy_evaluated_at_call" ? "按会话策略与具体参数审批" : "授权范围内，执行前复核"}</span>
-            </li>)}
-          </ul>
-        </Section>
-        <Section title="最近一次实际模型工具">
-          {record.lastRequestTools !== null && record.lastRequestTools.length
-            ? <p className="break-words text-sm">{record.lastRequestTools.join("、")}</p>
-            : <p className="text-muted-foreground text-sm">尚未向模型发送请求</p>}
-        </Section>
-        <Section title="子代理">
-          {subagentError && <p className="text-destructive text-sm" role="alert">{subagentError}</p>}
-          {subagents !== null && subagents.length > 0 && <ul className="divide-y text-sm">
-            {subagents.map(member => <li key={member.agent_id} className="flex items-center gap-2 py-1.5">
-              <SubagentStatus member={member}/>
-              <span>{memberTitle(member)}</span>
-              <code className="text-muted-foreground">{member.path}</code>
-              <span className="text-muted-foreground ml-auto">{stateLabels[subagentState(member)] ?? subagentState(member)}</span>
-            </li>)}
-          </ul>}
-          {subagents !== null && !subagents.length && <p className="text-muted-foreground text-sm">这次执行没有后台子代理。</p>}
-          {subagentsTruncated && <p className="text-muted-foreground mt-1 text-sm">子代理较多，仅显示前 50 个。</p>}
-          {subagents === null && !subagentError && <p className="text-muted-foreground text-sm">正在读取子代理列表…</p>}
-        </Section>
-      </>}
-      <DialogFooter>
-        {record && onTrace && <Button variant="outline" onClick={() => onTrace(current.sessionId, current.turnId)}>查看 Trace</Button>}
-        <Button variant="outline" disabled={!canWrite || stopping || !current.deliveryId
+              <Facts rows={[
+                ["字节 / 消息上限", count(record.contextPolicy.max_bytes) + " / " + count(record.contextPolicy.max_messages)],
+                ["计数器", typeof record.contextPolicy.counter_version === "string" ? record.contextPolicy.counter_version : "—"],
+              ]}/>
+            </> : <p className="collab-hint">尚无会话上下文配置记录。</p>}
+          </Section>
+
+          <Section title="工具与授权范围" icon={<Wrench aria-hidden="true" />} badge={<span className="collab-badge is-plain">{record.eligible.length} / {record.tools.length} 可用</span>}>
+            <div className="collab-field">
+              <span className="collab-hint">环境工具集合</span>
+              {record.environmentTools.length ? <p style={{ margin: 0, fontSize: 12, overflowWrap: "anywhere" }}>{record.environmentTools.join("、")}</p>
+                : <p className="collab-hint">无项目工具</p>}
+            </div>
+            <div className="collab-field">
+              <span className="collab-hint">最近一次实际模型工具</span>
+              {record.lastRequestTools !== null && record.lastRequestTools.length
+                ? <p style={{ margin: 0, fontSize: 12, overflowWrap: "anywhere" }}>{record.lastRequestTools.join("、")}</p>
+                : <p className="collab-hint">尚未向模型发送请求</p>}
+            </div>
+            <div className="collab-field">
+              <span className="collab-hint">授权范围与执行前提</span>
+              <ul className="collab-tool-auth-list">
+                {record.tools.map(row => <li key={row.name} className="collab-tool-auth-row">
+                  <code>{row.name}</code>
+                  <span>{row.unavailableReason
+                    ? reasonLabel(row.unavailableReason)
+                    : row.approval === "policy_evaluated_at_call" ? "按会话策略与具体参数审批" : "授权范围内，执行前复核"}</span>
+                </li>)}
+              </ul>
+            </div>
+          </Section>
+
+          <Section title="子代理" icon={<Bot aria-hidden="true" />} badge={subagents !== null ? <span className="collab-badge is-plain">{subagents.length} 项</span> : undefined}>
+            {subagentError && <p className="collab-callout is-danger" role="alert">{subagentError}</p>}
+            {subagents !== null && subagents.length > 0 && <div className="collab-list">
+              {subagents.map(member => <div key={member.agent_id} className="collab-list-row">
+                <ParticipantAvatar id={member.agent_id} name={member.profile} kind="agent" size="xs" />
+                <div className="collab-list-row-main">
+                  <div className="collab-list-row-title">
+                    <strong>{member.profile}</strong>
+                    <code style={{ fontSize: 11, color: "var(--muted-foreground)" }}>{member.path}</code>
+                  </div>
+                </div>
+                <span className={`collab-badge ${member.status === "closed" ? "" : member.scope.capabilities.write ? "is-info" : "is-ok"}`}>
+                  {member.status === "closed" ? "已关闭" : member.scope.capabilities.write ? "当前执行" : "只读"}
+                </span>
+                <Button variant="outline" size="sm" onClick={() => setChild({ identity: `${scope}:${current.sessionId}:${current.turnId}`, agentId: member.agent_id, title: member.profile })}>查看</Button>
+              </div>)}
+            </div>}
+            {subagents !== null && !subagents.length && <p className="collab-hint">这次执行没有后台子代理。</p>}
+            {subagentsTruncated && <p className="collab-hint">子代理较多，仅显示前 50 个。</p>}
+            {subagents === null && !subagentError && <p className="collab-hint">正在读取子代理列表…</p>}
+          </Section>
+        </>}
+
+        {stopError && <div className="collab-callout is-danger" role="alert"><AlertCircle aria-hidden="true" /><span>{stopError}</span></div>}
+      </div>
+
+      <DialogFooter className="collab-dialog-footer">
+        <div className="collab-footer-start">
+          {record && onTrace && <Button variant="outline" size="sm" onClick={() => onTrace(current.sessionId, current.turnId)}>查看 Trace</Button>}
+        </div>
+        <Button variant="outline" disabled={!canWrite || !phaseControls || stopping || !current.deliveryId
           || terminalStatuses.includes(current.status)}
           onClick={() => void stop()}>{stopping ? "停止中…" : "停止执行"}</Button>
-        <Button variant="outline" onClick={onClose}>关闭</Button>
+        <Button variant="ghost" onClick={onClose}>关闭</Button>
       </DialogFooter>
-      {stopError && <p className="text-destructive text-sm" role="alert">{stopError}</p>}
     </DialogContent>
+    {child?.identity === `${scope}:${current.sessionId}:${current.turnId}` && <ScopedSubagentDialog apiKey={apiKey} target={{ workspace, sessionId: current.sessionId, agentId: child.agentId, rootTurnId: current.turnId, identityKey: `${scope}:${current.sessionId}:${current.turnId}`, ...(childPrincipal ? { principal: childPrincipal } : {}) }} title={child.title} canWrite={canWrite && phaseControls} canApprove={canApprove && phaseControls} onClose={() => setChild(null)}/>}
   </Dialog>;
 }

@@ -164,8 +164,20 @@ def mutate(root: str, request: dict[str, Any]) -> dict[str, str | int | bool | N
                 if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
                     raise FileRejected("artifact_invalid")
                 os.unlink(name, dir_fd=staging)
+        create_parents = (
+            request["operation"] == "write" and bool(request.get("create_parents", False))
+        )
         for name in names[:-1]:
-            parent = os.open(name, flags, dir_fd=parent)
+            try:
+                parent = os.open(name, flags, dir_fd=parent)
+            except FileNotFoundError:
+                if not create_parents:
+                    raise
+                try:
+                    os.mkdir(name, 0o755, dir_fd=parent)
+                except FileExistsError:
+                    pass
+                parent = os.open(name, flags, dir_fd=parent)
             opened.append(parent)
         original = None
         original_fd = None

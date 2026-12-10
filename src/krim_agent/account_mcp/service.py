@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import hmac
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Mapping
+from collections import OrderedDict
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 
@@ -244,9 +246,172 @@ class AccountMCPService:
         store: SQLiteStore,
         identities: IdentityService | None,
         vault: SecretVault | None,
+        *,
+        pool_idle_ttl: float = 0.0,
+        max_pooled_connections: int = 32,
     ) -> None:
         self.store, self.identities, self.vault = store, identities, vault
         self._request_locks: dict[tuple[str, str], asyncio.Lock] = {}
+        self._pool_idle_ttl = max(0.0, float(pool_idle_ttl))
+        self._max_pooled_connections = max(1, int(max_pooled_connections))
+        self._pool: OrderedDict[tuple[str, str], tuple[MCPConnection, float]] = OrderedDict()
+        self._pool_lock = asyncio.Lock()
+        self._closed = False
+
+    @staticmethod
+    def _pool_key(principal_id: str, server: MCPServerConfig) -> tuple[str, str]:
+        payload = encoded(
+            {
+                "name": server.name,
+                "transport": server.transport,
+                "url": server.url,
+                "allowed_hosts": sorted(server.allowed_hosts),
+                "selected_tools": list(server.selected_tools),
+                "readonly_tools": sorted(server.readonly_tools),
+                "timeout_seconds": server.timeout_seconds,
+                "headers": [
+                    [name, value.get_secret_value()]
+                    for name, value in sorted((server.headers or {}).items())
+                ],
+            }
+        ).encode("utf-8")
+        return principal_id, hashlib.sha256(payload).hexdigest()
+
+    async def _checkout_connection(
+        self, principal_id: str | None, server: MCPServerConfig
+    ) -> tuple[MCPConnection, tuple[str, str] | None]:
+        if principal_id is None or self._pool_idle_ttl <= 0.0 or self._closed:
+            connection = MCPConnection(server, egress_policy=_mcp_egress_policy(server))
+            await connection.connect()
+            return connection, None
+
+        key = self._pool_key(principal_id, server)
+        now = time.monotonic()
+        expired: list[MCPConnection] = []
+        reused: MCPConnection | None = None
+        async with self._pool_lock:
+            for existing_key, (conn, expires_at) in list(self._pool.items()):
+                if expires_at <= now or conn.closed:
+                    self._pool.pop(existing_key, None)
+                    expired.append(conn)
+            entry = self._pool.pop(key, None)
+            if entry is not None:
+                conn, expires_at = entry
+                if expires_at > now and not conn.closed:
+                    reused = conn
+                else:
+                    expired.append(conn)
+        if expired:
+            await asyncio.gather(*(c.close() for c in expired), return_exceptions=True)
+        if reused is not None:
+            return reused, key
+
+        connection = MCPConnection(server, egress_policy=_mcp_egress_policy(server))
+        await connection.connect()
+        return connection, key
+
+    async def _release_connections(
+        self, entries: Sequence[tuple[tuple[str, str] | None, MCPConnection]]
+    ) -> None:
+        to_close: list[MCPConnection] = []
+        if self._pool_idle_ttl <= 0.0 or self._closed:
+            to_close.extend(conn for _, conn in entries)
+        else:
+            now = time.monotonic()
+            deadline = now + self._pool_idle_ttl
+            async with self._pool_lock:
+                for existing_key, (conn, expires_at) in list(self._pool.items()):
+                    if expires_at <= now or conn.closed:
+                        self._pool.pop(existing_key, None)
+                        to_close.append(conn)
+                for key, conn in entries:
+                    if key is None or conn.closed or self._closed:
+                        to_close.append(conn)
+                        continue
+                    existing = self._pool.pop(key, None)
+                    if existing is not None:
+                        to_close.append(existing[0])
+                    self._pool[key] = (conn, deadline)
+                    self._pool.move_to_end(key)
+                    while len(self._pool) > self._max_pooled_connections:
+                        _, (evicted, _) = self._pool.popitem(last=False)
+                        to_close.append(evicted)
+        if to_close:
+            results = await asyncio.gather(
+                *(conn.close() for conn in to_close), return_exceptions=True
+            )
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
+
+    async def evict_principal(self, principal_id: str) -> None:
+        """Immediately close all pooled MCP connections for a principal."""
+        evicted: list[MCPConnection] = []
+        async with self._pool_lock:
+            for key in list(self._pool.keys()):
+                if key[0] == principal_id:
+                    conn, _ = self._pool.pop(key)
+                    evicted.append(conn)
+        if evicted:
+            await asyncio.gather(*(conn.close() for conn in evicted), return_exceptions=True)
+
+    async def reencrypt_all_credentials(self) -> dict[str, int]:
+        """Re-encrypt stored MCP credential envelopes encrypted under retired key_ids."""
+        from krim_agent.account_mcp.secrets import AuthenticatedSecretVault
+
+        if not isinstance(self.vault, AuthenticatedSecretVault):
+            raise ServiceError("mcp_unavailable", 503)
+        vault = self.vault
+
+        async def operation(conn: AsyncConnection) -> dict[str, int]:
+            rows = (
+                (
+                    await conn.execute(
+                        select(
+                            mcp_connections.c.id,
+                            mcp_connections.c.principal_id,
+                            mcp_connections.c.credential_revision,
+                            mcp_connections.c.credential_envelope,
+                        ).where(mcp_connections.c.credential_envelope.is_not(None))
+                    )
+                )
+                .mappings()
+                .all()
+            )
+            scanned = len(rows)
+            rotated = 0
+            for row in rows:
+                envelope = row["credential_envelope"]
+                if not isinstance(envelope, str):
+                    continue
+                context = self._secret_context(
+                    str(row["principal_id"]), str(row["id"]), int(row["credential_revision"])
+                )
+                updated_envelope, changed = vault.reencrypt_if_stale(context, envelope)
+                if changed:
+                    await conn.execute(
+                        update(mcp_connections)
+                        .where(
+                            mcp_connections.c.id == row["id"],
+                            mcp_connections.c.credential_revision == row["credential_revision"],
+                        )
+                        .values(credential_envelope=updated_envelope)
+                    )
+                    rotated += 1
+            return {"scanned": scanned, "rotated": rotated}
+
+        return await self.store._write(operation)
+
+    async def close(self) -> None:
+        """Close all idle pooled MCP connections on service shutdown."""
+        self._closed = True
+        evicted: list[MCPConnection] = []
+        async with self._pool_lock:
+            while self._pool:
+                _, (conn, _) = self._pool.popitem(last=False)
+                evicted.append(conn)
+        if evicted:
+            await asyncio.gather(*(conn.close() for conn in evicted), return_exceptions=True)
 
     def actor(self, actor: PrincipalContext) -> PrincipalContext:
         if self.store.schema_version < 12:
@@ -310,8 +475,7 @@ class AccountMCPService:
         self, actor: PrincipalContext, operation: Callable[[AsyncConnection], Awaitable[Any]]
     ) -> Any:
         self.actor(actor)
-        async with self.store.lock, self.store.engine.begin() as conn:
-            result = await operation(conn)
+        result = await self.store.read(operation)
         self.actor(actor)
         return result
 
@@ -544,9 +708,11 @@ class AccountMCPService:
             )
             return result, receipt
 
-        return await self._mutate(
+        updated = await self._mutate(
             actor, body, "update-connection:" + connection_id, operation, secret=secret
         )
+        await self.evict_principal(actor.principal_id)
+        return updated
 
     async def delete_connection(
         self, actor: PrincipalContext, connection_id: str, body: ConnectionDelete
@@ -610,7 +776,9 @@ class AccountMCPService:
                     )
             return {"id": connection_id, "deleted": True}, None
 
-        return await self._mutate(actor, body, "delete-connection:" + connection_id, operation)
+        deleted = await self._mutate(actor, body, "delete-connection:" + connection_id, operation)
+        await self.evict_principal(actor.principal_id)
+        return deleted
 
     async def session_selection(
         self,
@@ -836,13 +1004,13 @@ class AccountMCPService:
         bound = _BoundScope(resolve, scope)
         if scope is not None:
             bound.admit(scope)
-        connections: list[MCPConnection] = []
+        owner_principal = scope.actor.principal_id if scope is not None else None
+        checked_out: list[tuple[tuple[str, str] | None, MCPConnection]] = []
         specs: list[ToolSpec] = []
         try:
             for server in configs:
-                connection = MCPConnection(server, egress_policy=_mcp_egress_policy(server))
-                connections.append(connection)
-                await connection.connect()
+                connection, pool_key = await self._checkout_connection(owner_principal, server)
+                checked_out.append((pool_key, connection))
                 for spec in mcp_tools(connection, namespace="account"):
                     original = spec.external_executor
                     if original is None:
@@ -851,7 +1019,9 @@ class AccountMCPService:
                         replace(spec, external_executor=_scoped_external(original, bound))
                     )
         except BaseException:
-            await asyncio.gather(*(item.close() for item in connections), return_exceptions=True)
+            await asyncio.gather(
+                *(conn.close() for _, conn in checked_out), return_exceptions=True
+            )
             raise
 
         async def policy(invocation: Invocation) -> Decision:
@@ -860,12 +1030,22 @@ class AccountMCPService:
             await bound.resolve(invocation)
             return "ask"
 
-        return AccountMCPBundle(ToolBundle(tuple(specs), policy), tuple(connections), bound)
+        connections = tuple(conn for _, conn in checked_out)
+        release = (
+            (lambda: self._release_connections(checked_out))
+            if self._pool_idle_ttl > 0.0 and owner_principal is not None
+            else None
+        )
+        return AccountMCPBundle(
+            ToolBundle(tuple(specs), policy), connections, bound, release=release
+        )
 
     async def configurations_for_turn(self, turn_id: str) -> tuple[MCPServerConfig, ...]:
-        async with self.store.lock, self.store.engine.begin() as conn:
+        async def _load(conn: AsyncConnection) -> Any:
             row = await conn.execute(select(turn_mcp).where(turn_mcp.c.turn_id == turn_id))
-            found = row.mappings().first()
+            return row.mappings().first()
+
+        found = await self.store.read(_load)
         if found is None:
             return ()
         snapshot = found["snapshot"]
@@ -993,10 +1173,13 @@ class AccountMCPBundle:
         bundle: ToolBundle,
         connections: tuple[MCPConnection, ...],
         bound: _BoundScope,
+        *,
+        release: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         self.bundle = bundle
         self.connections = connections
         self._bound = bound
+        self._release = release
         self._close_task: asyncio.Task[None] | None = None
 
     @property
@@ -1025,6 +1208,9 @@ class AccountMCPBundle:
         await settled(self._close_task)
 
     async def _close(self) -> None:
+        if self._release is not None:
+            await self._release()
+            return
         results = await asyncio.gather(
             *(connection.close() for connection in self.connections),
             return_exceptions=True,

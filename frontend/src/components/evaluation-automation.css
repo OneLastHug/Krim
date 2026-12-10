@@ -23,14 +23,17 @@
   gap: 32px;
   min-width: 0;
 }
-.automation-column { display: grid; align-content: start; gap: 28px; min-width: 0; }
+.automation-column { display: grid; align-content: start; gap: 16px; min-width: 0; }
 .automation-section {
   display: grid;
   align-content: start;
   gap: 14px;
   min-width: 0;
-  padding-top: 18px;
-  border-top: 1px solid var(--border);
+  padding: 18px 20px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--input-surface, var(--background));
+  box-shadow: 0 1px 2px rgb(0 0 0 / 3%);
 }
 .automation-section-heading h2 { margin: 0; font-size: 14px; font-weight: 600; }
 .automation-table-scroll { max-width: 100%; overflow-x: auto; }

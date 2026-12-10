@@ -74,6 +74,23 @@ async def test_settings_api_persists_without_configured_model_and_hides_secrets(
         assert view.default_selection.model_id == "custom-model"
 
 
+async def test_missing_vault_returns_specific_service_error_without_saving(tmp_path):
+    async with await open_application(tmp_path / "missing-vault.sqlite") as app:
+        api = create_app(application=app)
+        api.state.application = app
+        body = configuration()
+        body["gateways"][0]["api_key"] = "vault-api-test-credential"
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=api), base_url="http://127.0.0.1"
+        ) as client:
+            response = await client.put("/v2/me/model-gateways", json=body)
+            assert response.status_code == 503
+            assert response.json()["error"]["code"] == "secret_vault_unconfigured"
+            assert "vault-api-test-credential" not in response.text
+            current = await client.get("/v2/me/model-gateways")
+            assert current.json()["revision"] == 0
+
+
 async def test_draft_discovery_endpoint_resolves_keys_and_keeps_document(tmp_path, monkeypatch):
     path = tmp_path / "draft-discovery.sqlite"
     async with await open_application(path) as app:

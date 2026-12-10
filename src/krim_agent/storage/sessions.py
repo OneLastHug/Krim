@@ -44,7 +44,7 @@ from krim_agent.execution_environments.contracts import (
     runtime_target_fingerprint,
 )
 from krim_agent.extensions import ExtensionService, extension_messages, load_turn_extensions
-from krim_agent.runtime.contracts import RunSnapshot, settled
+from krim_agent.runtime.contracts import RunSnapshot
 from krim_agent.security import PrincipalContext
 from krim_agent.sessions.types import ControlView, SessionCreate, SessionView, TurnRequest, TurnView
 from krim_agent.workspace.types import ExecutionAccess, WorkspaceTurnRequest
@@ -61,6 +61,7 @@ from .models import (
     work_turns,
 )
 from .sandbox_models import sandbox_projects, sandbox_session_bindings, sandbox_turn_contracts
+from .session_origins import code_sessions, session_origins
 from .subagent_models import (
     subagent_child_runs,
     subagent_members,
@@ -186,19 +187,7 @@ def implementation_only_upgrade(frozen: Any, current: Any) -> bool:
 
 
 async def read[T](store: SQLiteStore, operation: Callable[[AsyncConnection], Awaitable[T]]) -> T:
-    if store.closed:
-        raise ServiceError("closed")
-
-    async def owned() -> T:
-        async with store.lock, store.engine.begin() as conn:
-            return await operation(conn)
-
-    try:
-        return await settled(owned())
-    except ServiceError:
-        raise
-    except Exception:
-        raise ServiceError("storage_unavailable", 503) from None
+    return await store.read(operation)
 
 
 def require(store: SQLiteStore) -> None:
@@ -330,7 +319,9 @@ async def list_sessions(
 
     async def operation(conn: AsyncConnection) -> list[SessionView]:
         if store.schema_version < 14:
-            query = select(sessions).where(sessions.c.workspace_id == workspace)
+            query = select(sessions).where(
+                sessions.c.workspace_id == workspace, code_sessions(store.schema_version),
+            )
             if not admin:
                 query = query.where(sessions.c.owner_id == owner)
             rows = (
@@ -357,7 +348,7 @@ async def list_sessions(
                 session_lifecycle.c.revision.label("lifecycle_revision"),
             )
             .select_from(lifecycle_join)
-            .where(sessions.c.workspace_id == workspace)
+            .where(sessions.c.workspace_id == workspace, code_sessions(store.schema_version))
         )
         if not admin or store.schema_version >= 19:
             query = query.where(sessions.c.owner_id == owner)
@@ -419,10 +410,15 @@ async def create_session(
     *, principal: PrincipalContext | None = None, use_default_project: bool = True,
     environment: EnvironmentDecision | None = None,
     environment_resolver: ExecutionEnvironmentResolver | None = None,
+    origin: Literal["code", "collaboration", "dependency_preparation"] = "code",
 ) -> SessionView:
     require(store)
     if type(use_default_project) is not bool:
         raise ServiceError("invalid_input", 422)
+    if origin not in {"code", "collaboration", "dependency_preparation"}:
+        raise ServiceError("invalid_input", 422)
+    if origin != "code" and store.schema_version < 29:
+        raise ServiceError("schema_upgrade_required")
     # Preserve the existing create-key hash for the default host behavior.
     document = body.model_dump(mode="json")
     if body.project_id is None:
@@ -467,6 +463,12 @@ async def create_session(
         if old is not None:
             if old["request_hash"] != digest:
                 raise ServiceError("key_conflict")
+            if store.schema_version >= 29:
+                saved_origin = await conn.scalar(select(session_origins.c.origin).where(
+                    session_origins.c.session_id == old["id"],
+                ))
+                if (saved_origin or "code") != origin:
+                    raise ServiceError("key_conflict")
             if store.schema_version >= 14:
                 lifecycle = await session_lifecycle_row(conn, old["id"])
                 if lifecycle is not None and lifecycle["deleted_at"] is not None:
@@ -544,6 +546,10 @@ async def create_session(
             closed_at=None,
         )
         await conn.execute(insert(sessions).values(**row))
+        if origin != "code":
+            await conn.execute(insert(session_origins).values(
+                session_id=session_id, origin=origin,
+            ))
         if store.schema_version >= 19:
             from .execution_policy import initialize
             from .project_sessions import bind_new_session

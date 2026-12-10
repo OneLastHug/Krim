@@ -10,7 +10,12 @@ from pydantic import Field, field_validator, model_validator
 from sqlalchemy import insert, select, update
 from sqlalchemy.ext.asyncio import AsyncConnection
 
-from krim_agent.collaboration.contracts import AgentRef, AgentVersion, Key
+from krim_agent.collaboration.contracts import (
+    AgentRef,
+    AgentVersion,
+    Key,
+    validate_avatar_url,
+)
 from krim_agent.collaboration.repository import new_id
 from krim_agent.contracts import ServiceError, StrictModel
 from krim_agent.model_gateway.contracts import GatewaySelection
@@ -30,11 +35,17 @@ class AgentConfiguration(StrictModel):
     model_selection: GatewaySelection | None = None
     tools: tuple[Key, ...] | None = None
     may_delegate: bool = False
+    avatar_url: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @field_validator("tools", mode="before")
     @classmethod
     def tuple_tools(cls, value: object) -> object:
         return tuple(value) if isinstance(value, list) else value
+
+    @field_validator("avatar_url", mode="before")
+    @classmethod
+    def check_avatar_url(cls, value: object) -> str | None:
+        return validate_avatar_url(value)
 
     @model_validator(mode="after")
     def valid_configuration(self) -> AgentConfiguration:

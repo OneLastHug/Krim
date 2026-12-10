@@ -78,13 +78,14 @@ class MailboxWakeups:
                     if remaining <= 0:
                         return []
                     try:
-                        await asyncio.wait_for(signal.condition.wait(), remaining)
+                        await asyncio.wait_for(signal.condition.wait(), min(remaining, 1.0))
                     except TimeoutError:
                         # A commit may have raced the timeout. One final durable
                         # read establishes what this receipt actually contains.
                         rows = await read(after_seq)
                         check()
-                        return rows
+                        if rows or asyncio.get_running_loop().time() >= deadline:
+                            return rows
         finally:
             signal.waiters -= 1
             if signal.closed and not signal.waiters:

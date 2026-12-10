@@ -20,6 +20,12 @@ def supervisor(monkeypatch):
         configuration=SimpleNamespace(delivery_lease_seconds=4.0),
     ))
     monkeypatch.setattr(service, "bind", AsyncMock(return_value=SimpleNamespace(turn_id="turn")))
+    monkeypatch.setattr(
+        service, "_refresh_binding_claim", AsyncMock(side_effect=lambda owned: owned),
+    )
+    monkeypatch.setattr(service, "_advance_work_mode", AsyncMock(return_value=None))
+    monkeypatch.setattr(service, "_with_preparation_lease", AsyncMock(return_value=None))
+    monkeypatch.setattr(service, "settle_workspace_preparation", AsyncMock())
     monkeypatch.setattr(service, "_bind_run", AsyncMock())
     monkeypatch.setattr(service, "_save_claim", AsyncMock())
     monkeypatch.setattr(service, "_complete", AsyncMock())

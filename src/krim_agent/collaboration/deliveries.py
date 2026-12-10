@@ -48,6 +48,8 @@ class DeliveryService:
         self.store = store
         self.authorizer = authorizer
         self.repository = CollaborationRepository(store)
+        self.terminal_hook: Any = None
+        self.control_hook: Any = None
 
     async def _allowed(self, conn: AsyncConnection, intent: DeliveryIntent) -> bool:
         await self.repository.check_target_in_transaction(conn, intent.grant, intent.target)
@@ -338,6 +340,11 @@ class DeliveryService:
                 return
             row = await self._owned(conn, claim)
             if reply_message_id is not None:
+                from krim_agent.collaboration.execution import phases
+
+                current_phase = await phases.current(conn, claim.delivery.id)
+                expected_run = (current_phase["run_id"] if current_phase is not None else
+                                (row["launch"] or {}).get("run_id"))
                 reply = (
                     (
                         await conn.execute(
@@ -355,9 +362,8 @@ class DeliveryService:
                     or reply["body"]["topic_id"] != row["intent"]["topic_id"]
                     or reply["body"]["output_audience"] != row["intent"]["grant"]["output_audience"]
                     or (
-                        row["launch"] is not None
-                        and row["launch"].get("run_id") is not None
-                        and reply["body"]["origin"].get("source_run_id") != row["launch"]["run_id"]
+                        expected_run is not None
+                        and reply["body"]["origin"].get("source_run_id") != expected_run
                     )
                     or reply["body"]["sender"]
                     != {
@@ -381,6 +387,8 @@ class DeliveryService:
                 f"delivery.{status}",
                 {"delivery_id": row["id"], "code": code},
             )
+            if self.terminal_hook is not None:
+                await self.terminal_hook(conn, {**row, "status": status, "code": code})
 
         async def confirm() -> bool | None:
             return True if await self.store.work_read(applied) else None
@@ -442,6 +450,13 @@ class DeliveryService:
                 )
                 .values(expires_at=renewed.expires_at)
             )
+            if self.store.schema_version >= 25:
+                from krim_agent.storage.collaboration_execution_models import execution_threads
+
+                await conn.execute(update(execution_threads).where(
+                    execution_threads.c.preparing_delivery_id == claim.delivery.id,
+                    execution_threads.c.preparing_epoch == claim.epoch,
+                ).values(preparing_until=renewed.expires_at))
             return renewed
 
         async def confirm() -> DeliveryClaim | None:
@@ -553,11 +568,12 @@ class DeliveryService:
                 raise ServiceError("permission_denied", 403)
             intent = delivery_intent(row)
             # Group management never confers control of another requester's execution.
-            if (
-                grant.principal != intent.grant.principal
-                or grant.requester != intent.grant.requester
-            ):
+            if grant.principal != intent.grant.principal:
                 raise ServiceError("permission_denied", 403)
+            if grant.requester != intent.grant.requester:
+                if self.control_hook is None:
+                    raise ServiceError("permission_denied", 403)
+                await self.control_hook(conn, grant, intent.grant)
             if row["status"] in TERMINAL_DELIVERIES:
                 return
             await conn.execute(
@@ -630,17 +646,54 @@ class DeliveryService:
                 .all()
             )
             # Public status projection intentionally omits grant snapshots and worker ownership.
-            return tuple(
-                {
-                    "id": row["id"],
-                    "message_id": row["message_id"],
-                    "target": row["intent"]["target"],
-                    "status": row["status"],
-                    "launch": row["launch"],
-                    "code": row["code"],
-                    "reply_message_id": row["reply_message_id"],
-                }
-                for row in rows
-            )
+            from krim_agent.storage.collaboration_execution_models import execution_continuations
+
+            projected = []
+            for row in rows:
+                continuation = (await conn.execute(select(execution_continuations).where(
+                    execution_continuations.c.delivery_id == row["id"],
+                ))).mappings().one_or_none()
+                next_launch = continuation["next_launch"] if continuation else None
+                failure_stage = None
+                if row["status"] in {"failed", "cancelled"}:
+                    from krim_agent.storage.models import run_events, turns
+
+                    launch = next_launch or row["launch"]
+                    failure_stage = "workspace_binding"
+                    if launch is not None:
+                        run_id = await conn.scalar(select(turns.c.run_id).where(
+                            turns.c.id == launch["turn_id"],
+                        ))
+                        failure_stage = "execution_admission"
+                        if run_id is not None:
+                            last_tool = await conn.scalar(select(run_events.c.data).where(
+                                run_events.c.run_id == run_id, run_events.c.kind == "tool_end",
+                            ).order_by(run_events.c.seq.desc()).limit(1))
+                            if last_tool is not None and last_tool.get("status") != "ok":
+                                failure_stage = (
+                                    "workspace_preparation"
+                                    if last_tool.get("host_operation") == "workspace_prepare"
+                                    else "tool_authorization"
+                                    if last_tool.get("executor_started") is False
+                                    else "tool_execution"
+                                )
+                            elif await conn.scalar(select(run_events.c.seq).where(
+                                run_events.c.run_id == run_id, run_events.c.kind == "model_start",
+                            ).limit(1)) is not None:
+                                failure_stage = "model_execution"
+                if row["code"] == "project_service_running":
+                    failure_stage = "resource_conflict"
+                projected.append({
+                    "id": row["id"], "message_id": row["message_id"],
+                    "created_at": row["created_at"],
+                    "target": row["intent"]["target"], "status": row["status"],
+                    "launch": next_launch or row["launch"],
+                    **({"planning_launch": row["launch"]} if next_launch else {}),
+                    "code": row["code"], "reply_message_id": row["reply_message_id"],
+                    **({"failure_stage": "workspace_planning"
+                        if row["code"] == "work_mode_selection_required" else failure_stage}
+                       if failure_stage is not None else {}),
+                })
+            return tuple(projected)
 
         return await self.store.work_read(read)

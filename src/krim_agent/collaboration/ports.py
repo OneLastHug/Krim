@@ -171,7 +171,7 @@ class WorkspaceResolver(Protocol):
     """
 
     async def select(
-        self, request: WorkspaceRequest, *, grant: GrantContext,
+        self, request: WorkspaceRequest, *, grant: GrantContext, activate: bool = True,
     ) -> WorkspaceDecision: ...
 
     async def recheck(

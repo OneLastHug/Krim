@@ -35,17 +35,18 @@ from krim_agent.development.contracts import OperationIdentity, OperationReceipt
 from krim_agent.runtime.contracts import ExecutionBudget
 from krim_agent.runtime.recovery import BOOTSTRAP_CHECKPOINT_FORMAT, BootstrapResume
 from krim_agent.runtime.sdk_execution import Parked
-from krim_agent.subagents.workspace import (
-    SKIP_DIRECTORIES,
+from krim_agent.subagents.workspace import WorkspaceIsolation, WorkspacePort
+from krim_agent.tools.core import Invocation
+from krim_agent.workspace_isolation import (
     IntegrationOutcome,
     WorkspaceAssignment,
     WorkspaceBaseline,
-    WorkspaceIsolation,
     WorkspacePatch,
-    WorkspacePort,
+    baseline_fingerprint,
+    patch_fingerprint,
+    validate_managed_path,
     workspace_directory,
 )
-from krim_agent.tools.core import Invocation
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -58,40 +59,19 @@ SUMMARY_KIND = "workspace_action_summary"
 _DISPLAY_TOOL = "workspace_action"
 
 
-def _managed_path(path: str) -> None:
-    if (not path or path.startswith("/") or "\\" in path or ":" in path
-            or any(ord(char) < 32 for char in path)
-            or any(part in {"", ".", ".."} for part in path.split("/"))):
-        raise ValueError("action paths must be canonical project-relative paths")
-    if any(part in SKIP_DIRECTORIES for part in path.split("/")):
-        raise ValueError("action paths must stay outside managed namespaces")
+_managed_path = validate_managed_path
+_baseline_fingerprint = baseline_fingerprint
+_patch_fingerprint = patch_fingerprint
 
 
 def _outcome_with_tuple_lists(value: object) -> object:
     if not isinstance(value, dict):
         raise ServiceError("facts_corrupt")
     result = dict(value)
-    for key in ("applied", "skipped", "pending"):
+    for key in ("applied", "skipped", "pending", "conflicts"):
         if isinstance(result.get(key), list):
             result[key] = tuple(result[key])
     return result
-
-
-def _baseline_fingerprint(baseline: WorkspaceBaseline) -> str:
-    return fingerprint({
-        "mode": baseline.mode, "project_id": baseline.project_id,
-        "input_version": baseline.input_version,
-        "manifest": [entry.model_dump(mode="json") for entry in baseline.manifest],
-        "head": baseline.head, "truncated": baseline.truncated,
-    })
-
-
-def _patch_fingerprint(patch: WorkspacePatch) -> str:
-    return fingerprint({
-        "baseline": patch.baseline_fingerprint,
-        "changes": [change.model_dump(mode="json") for change in patch.changes],
-        "truncated": patch.truncated,
-    })
 
 
 class PeerActionContext(StrictModel):
@@ -218,6 +198,15 @@ class PeerWorkspaceActionRunner:
         if existing is None:
             replay = self._replay_approval(resume, identity, ownership)
             if replay is False:
+                if resume is None or resume.replies.get(identity.call_id) is not False:
+                    raise ServiceError("facts_corrupt")
+                check()
+                await self.host.authorize(action_context)
+                # A verified negative reply proves no action was admitted.
+                # Settle the original action so its waiting consumer can read
+                # the refusal; never manufacture an operation or write receipt.
+                await self._finish(action_context, "failed")
+                check()
                 raise ServiceError("approval_denied")
             if replay is None:
                 await self._park_for_approval(
@@ -329,7 +318,10 @@ class PeerWorkspaceActionRunner:
                 or resume.identity != identity.model_dump(mode="json")
                 or resume.ownership != ownership.model_dump(mode="json")):
             raise ServiceError("facts_corrupt")
-        return resume.replies.get(identity.call_id) is True
+        reply = resume.replies.get(identity.call_id)
+        if type(reply) is not bool:
+            raise ServiceError("facts_corrupt")
+        return reply
 
     async def _park_for_approval(
         self,
@@ -404,7 +396,7 @@ class PeerWorkspaceActionRunner:
                 fresh = await isolation.collect(action.assignment, action.baseline)
                 if fresh.fingerprint != action.patch_fingerprint:
                     raise ServiceError("artifact_conflict")
-                removed = await isolation.discard(action.assignment)
+                removed = await isolation.discard(action.assignment, action.baseline)
                 if port.after_effect_error is not None:
                     # Confirmed removals are preserved as a failed partial.
                     failure = port.after_effect_error

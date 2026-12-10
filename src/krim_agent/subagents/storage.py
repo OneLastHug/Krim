@@ -945,11 +945,16 @@ class SubagentStore:
 
         return await self._query(operation)
 
-    async def accept_spawn(self, request: AcceptSpawn) -> dict[str, Any]:
+    async def accept_spawn(
+        self, request: AcceptSpawn, *,
+        before_accept: Callable[[AsyncConnection], Awaitable[None]] | None = None,
+    ) -> dict[str, Any]:
         """启动接受点：同一事务建初始任务、发首条消息并绑定当前任务。"""
         input_hash = _digest(request.input)
 
         async def operation(conn: AsyncConnection) -> dict[str, Any]:
+            if before_accept is not None:
+                await before_accept(conn)
             member = await _member_row(conn, request.agent_id)
             activation = await _activation_row(conn, request.activation_id)
             if activation["agent_id"] != member["id"]:
@@ -1022,6 +1027,8 @@ class SubagentStore:
                 "created_at": _now(),
                 "finished_at": None,
             }
+            if before_accept is not None:
+                await before_accept(conn)
             await conn.execute(insert(subagent_tasks).values(**task_values))
             send_key = "spawn:" + member["request_key"]
             message_values = {
@@ -1065,12 +1072,16 @@ class SubagentStore:
                 .mappings()
                 .one()
             )
+            if before_accept is not None:
+                await before_accept(conn)
             return self._spawn_receipt(member, activation, task, message, created=True)
 
         async def confirm() -> dict[str, Any] | None:
             found = await self._spawn_task(request.agent_id)
             if found is None or found["task"]["input_hash"] != input_hash:
                 return None
+            if before_accept is not None:
+                await self._query(before_accept)
             return found | {"created": found["task_id"] is not None and False}
 
         return await self._submit(operation, confirm)
@@ -1482,13 +1493,52 @@ class SubagentStore:
 
     # ---------- 消息 ----------
 
-    async def accept_message(self, request: SendMessage) -> dict[str, Any]:
+    async def accept_message(
+        self, request: SendMessage, *, guard: Callable[..., Awaitable[None]] | None = None,
+        task_guard: Callable[..., Awaitable[None]] | None = None,
+    ) -> dict[str, Any]:
         """接受消息并分配目标序号；send_key 重放返回原回执，不重复入队。"""
         body_hash = _digest(request.body)
         send_key_hash = _digest(request.send_key)
         message_id = str(uuid.uuid4())
 
+        async def matches_receipt(conn: AsyncConnection, row: Any) -> bool:
+            if (row["body_hash"] != body_hash or row["kind"] != request.kind
+                    or row["wake"] != request.wake or row["sender_id"] != request.sender_id
+                    or row["tree_id"] != request.tree_id):
+                return False
+            if row["task_id"] == request.task_id:
+                return True
+            if request.task_id is not None or row["task_id"] is None:
+                return False
+            bound = (await conn.execute(select(subagent_tasks).where(
+                subagent_tasks.c.id == row["task_id"],
+                subagent_tasks.c.agent_id == request.target_id,
+                subagent_tasks.c.tree_id == request.tree_id,
+            ))).mappings().one_or_none()
+            return bound is not None and (
+                request.kind != "task" or bound["input_hash"] == body_hash
+            )
+
         async def operation(conn: AsyncConnection) -> dict[str, Any]:
+            if guard is not None or task_guard is not None:
+                existing = (await conn.execute(select(subagent_messages).where(
+                    subagent_messages.c.target_id == request.target_id,
+                    subagent_messages.c.send_key_hash == send_key_hash,
+                ))).mappings().first()
+                if existing is not None:
+                    if not await matches_receipt(conn, existing):
+                        raise ServiceError("key_conflict")
+                    if guard is not None:
+                        await guard(conn, replay=True)
+                    if task_guard is not None:
+                        await task_guard(conn, replay=True, task_id=existing["task_id"])
+                    return {"message_id": existing["id"], "seq": existing["seq"],
+                            "task_id": existing["task_id"], "created": False, "target": None}
+                if guard is not None:
+                    await guard(conn, replay=False)
+                if task_guard is not None:
+                    await task_guard(conn, replay=False, task_id=None)
             tree = await _tree_row(conn, request.tree_id)
             if tree["status"] != TREE_OPEN:
                 raise SubagentError(
@@ -1642,7 +1692,9 @@ class SubagentStore:
                     "ordinal": seq,
                     "status": "accepted",
                     "run_id": None,
-                    "parent_run_id": None,
+                    "parent_run_id": (tree["root_run_id"]
+                                      if request.body.get("child_workspace") is not None
+                                      and task_guard is not None else None),
                     "source_version": tree["input_version"],
                     "provider_version": provider_version,
                     "profile_version": member["profile_version"],
@@ -1715,6 +1767,8 @@ class SubagentStore:
                 "checkpoint_id": None,
                 "accepted_at": _now(),
             }
+            if guard is not None:
+                await guard(conn, replay=False)
             await conn.execute(insert(subagent_messages).values(**values))
             if binding_task_id is not None and request.kind == "task":
                 await conn.execute(
@@ -1748,6 +1802,10 @@ class SubagentStore:
                 if member["current_task_id"] is not None
                 else None
             )
+            if guard is not None:
+                await guard(conn, replay=False)
+            if task_guard is not None:
+                await task_guard(conn, replay=False, task_id=message["task_id"])
             return {
                 "message_id": message["id"],
                 "seq": message["seq"],
@@ -1758,18 +1816,18 @@ class SubagentStore:
 
         async def confirm() -> dict[str, Any] | None:
             async def operation(conn: AsyncConnection) -> Any:
-                return (
-                    (
-                        await conn.execute(
-                            select(subagent_messages).where(
-                                subagent_messages.c.target_id == request.target_id,
-                                subagent_messages.c.send_key_hash == send_key_hash,
-                            )
-                        )
-                    )
-                    .mappings()
-                    .first()
-                )
+                row = (await conn.execute(select(subagent_messages).where(
+                    subagent_messages.c.target_id == request.target_id,
+                    subagent_messages.c.send_key_hash == send_key_hash,
+                ))).mappings().first()
+                if row is not None and (guard is not None or task_guard is not None):
+                    if not await matches_receipt(conn, row):
+                        return None
+                    if guard is not None:
+                        await guard(conn, replay=True)
+                    if task_guard is not None:
+                        await task_guard(conn, replay=True, task_id=row["task_id"])
+                return row
 
             replay = await self._query(operation)
             if replay is None or replay["body_hash"] != body_hash:
@@ -1811,7 +1869,10 @@ class SubagentStore:
 
         return await self._query(operation)
 
-    async def message_by_key(self, target_id: str, send_key: str) -> dict[str, Any] | None:
+    async def message_by_key(
+        self, target_id: str, send_key: str, *,
+        guard: Callable[..., Awaitable[None]] | None = None,
+    ) -> dict[str, Any] | None:
         """按（目标, 发送键哈希）找回已接受消息的原回执；供重试路径先查后判。
 
         返回 message_id/seq/task_id/body/body_hash/send_key_hash/sender_id/
@@ -1835,6 +1896,8 @@ class SubagentStore:
             )
             if row is None:
                 return None
+            if guard is not None:
+                await guard(conn, replay=True)
             receipt = _message_view(row)
             receipt["send_key_hash"] = row["send_key_hash"]
             if row["task_id"] is not None:

@@ -62,8 +62,8 @@ def interaction_bundle(service: InteractionService, resolve: SessionScopeResolve
     )
     specs = tuple(ToolSpec(
         name=name, parameters=parameters, executor=unavailable,
-        output_schema={"type": "object"}, version="interaction/1",
-        implementation_digest=fingerprint({"name": name, "implementation": "interaction/1"}),
+        output_schema={"type": "object"}, version="interaction/2",
+        implementation_digest=fingerprint({"name": name, "implementation": "interaction/2"}),
         risk="write", capability="session_state", scoped_executor=execute,
         description=description,
     ) for name, parameters, description in definitions)

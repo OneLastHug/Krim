@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { RequestError } from "../src/api.ts";
 import { parseTurn } from "../src/lib/session-contracts.ts";
-import { INTENTS, KNOWN, performIntent, prepareIntent, readIntents } from "../src/lib/session-requests.ts";
+import { INTENTS, KNOWN, discardIntent, performIntent, prepareIntent, readIntents, readDraft, saveDraft } from "../src/lib/session-requests.ts";
 
 class Memory implements Storage {
   values = new Map<string, string>();
@@ -33,6 +33,23 @@ try {
   const sessionIntent = prepareIntent(store, { ...scope, session_id: null }, "session", { title: "新开发会话", target_key: "target-development", project_id: "P1" });
   assert.equal(sessionIntent.first, true); assert.equal(sessionIntent.intent.body.project_id, "P1");
   assert.equal(readIntents(store).at(-1)!.body.project_id, "P1"); checks++;
+  const independent = new Memory();
+  const firstDraftScope = { ...scope, session_id: null, draft_id: "first-draft" };
+  const firstDraft = prepareIntent(independent, firstDraftScope, "session", { title: "first", target_key: "target-http" });
+  const anotherTab = prepareIntent(new Memory(), firstDraftScope, "session", { title: "first", target_key: "target-http" });
+  assert.equal(firstDraft.intent.body.request_key, anotherTab.intent.body.request_key);
+  const nextDraft = prepareIntent(independent, { ...firstDraftScope, draft_id: "next-draft" }, "session", { title: "next", target_key: "target-http" });
+  assert.equal(nextDraft.first, true);
+  assert.notEqual(nextDraft.intent.body.request_key, firstDraft.intent.body.request_key);
+  assert.equal(readIntents(independent).length, 2); checks++;
+  saveDraft(independent, firstDraftScope, "保留原始草稿");
+  discardIntent(independent, firstDraft.intent);
+  assert.deepEqual(readIntents(independent), [nextDraft.intent]);
+  assert.equal(readDraft(independent, firstDraftScope), "保留原始草稿");
+  assert.throws(() => discardIntent(independent, { ...nextDraft.intent, body: { ...nextDraft.intent.body, title: "已漂移" } }));
+  assert.deepEqual(readIntents(independent), [nextDraft.intent]);
+  discardIntent(independent, firstDraft.intent);
+  assert.equal(independent.getItem(KNOWN), null); checks++;
   const malformed = JSON.parse(JSON.stringify(sessionIntent.intent)) as { id: string; body: { project_id: unknown } };
   malformed.id = "other"; malformed.body.project_id = 7;
   store.setItem(INTENTS, JSON.stringify([malformed]));

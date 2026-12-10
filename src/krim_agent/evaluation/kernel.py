@@ -15,9 +15,28 @@ from .runner import ItemWork, execute_item
 
 
 class EvalKernel:
-    def __init__(self, repository: EvalRepository) -> None:
+    def __init__(
+        self,
+        repository: EvalRepository,
+        *,
+        max_active_tasks: int = 1,
+        max_active_per_scope: int | None = None,
+        max_trial_concurrency: int = 2,
+    ) -> None:
+        if type(max_active_tasks) is not int or max_active_tasks < 1:
+            raise ValueError("max_active_tasks must be a positive integer")
+        if max_active_per_scope is not None and (
+            type(max_active_per_scope) is not int or max_active_per_scope < 1
+        ):
+            raise ValueError("max_active_per_scope must be a positive integer or None")
+        if type(max_trial_concurrency) is not int or not 1 <= max_trial_concurrency <= 16:
+            raise ValueError("max_trial_concurrency must be between 1 and 16")
         self.repository = repository
+        self.max_active_tasks = max_active_tasks
+        self.max_active_per_scope = max_active_per_scope
+        self.max_trial_concurrency = max_trial_concurrency
         self.tasks: dict[str, asyncio.Task[None]] = {}
+        self._task_scopes: dict[str, str] = {}
         self.current: dict[str, ItemWork] = {}
         self._inflight: dict[tuple[str, str, int], ItemWork] = {}
         self._workers: dict[str, set[asyncio.Task[None]]] = {}
@@ -80,7 +99,16 @@ class EvalKernel:
                 if old["request_hash"] != fingerprint(request):
                     raise ServiceError("key_conflict")
                 return old
-            if any(not t.done() for t in self.tasks.values()):
+            active_ids = [tid for tid, task in self.tasks.items() if not task.done()]
+            if len(active_ids) >= self.max_active_tasks:
+                raise ServiceError("capacity", 429)
+            req_scope = request.get("scope")
+            if (
+                self.max_active_per_scope is not None
+                and isinstance(req_scope, str)
+                and sum(1 for tid in active_ids if self._task_scopes.get(tid) == req_scope)
+                >= self.max_active_per_scope
+            ):
                 raise ServiceError("capacity", 429)
             mode = self.repository.mode(request)
             adapter = self.repository.adapter(request) if mode == "execute" else None
@@ -160,6 +188,8 @@ class EvalKernel:
                         )
                     )
                     self.tasks[snapshot["id"]] = task
+                    if isinstance(req_scope, str):
+                        self._task_scopes[snapshot["id"]] = req_scope
                     task.add_done_callback(task_done)
                 except ServiceError as error:
                     await self.repository.finish(snapshot["id"], "failed", error.code)
@@ -274,11 +304,14 @@ class EvalKernel:
                     if not isinstance(repository, PagedEvalRepository):
                         raise ServiceError("facts_corrupt")
                     paged_repository = repository
-                if plan.concurrency not in {1, 2}:
+                if (
+                    type(plan.concurrency) is not int
+                    or not 1 <= plan.concurrency <= self.max_trial_concurrency
+                ):
                     raise ServiceError("facts_corrupt")
                 await repository.set_running(task_id)
                 guard()
-                queue: asyncio.Queue[Any] = asyncio.Queue(maxsize=2)
+                queue: asyncio.Queue[Any] = asyncio.Queue(maxsize=max(2, plan.concurrency))
                 sentinel = object()
 
                 def failed(error: BaseException) -> None:
@@ -527,6 +560,7 @@ class EvalKernel:
                 producer_live[0] = False
                 context.reset(parent_token)
                 self._workers.pop(task_id, None)
+                self._task_scopes.pop(task_id, None)
                 self._finalizing.discard(task_id)
                 self._cancelled.discard(task_id)
 

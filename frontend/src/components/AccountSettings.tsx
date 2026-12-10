@@ -21,12 +21,12 @@ import {
 } from "../lib/accounts";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
+import { KrimSelect } from "./ui/krim-select";
 import { Label } from "./ui/label";
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle } from "./ui/dialog";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "./ui/dialog";
 import { PopoverMenu } from "./popover-menu";
 import {
   Check,
-  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Clock,
@@ -162,27 +162,24 @@ const toTarget = (view: AccountView): ConfirmTarget => ({
   key: view.key,
 });
 
-function SelectWrap({ label, value, disabled, onChange, options }: {
+function SelectWrap({ label, value, disabled, onChange, options, compact = false }: {
   label: string;
   value: string;
   disabled?: boolean;
   onChange: (value: string) => void;
   options: readonly (readonly [string, string])[];
+  compact?: boolean;
 }) {
   return (
-    <span className="account-select-wrap">
-      <select
-        aria-label={label}
-        value={value}
-        disabled={disabled}
-        onChange={event => onChange(event.target.value)}
-      >
-        {options.map(([optionValue, optionText]) => (
-          <option key={optionValue} value={optionValue}>{optionText}</option>
-        ))}
-      </select>
-      <ChevronDown aria-hidden="true" />
-    </span>
+    <KrimSelect
+      className="account-select-wrap"
+      label={label}
+      value={value}
+      disabled={disabled}
+      compact={compact}
+      options={options}
+      onChange={onChange}
+    />
   );
 }
 
@@ -198,12 +195,28 @@ function SettingsDialog({ open, onClose, title, description, wide, footer, child
   return (
     <Dialog open={open} onOpenChange={value => { if (!value) onClose(); }}>
       <DialogContent className={`account-dialog-content${wide ? " account-dialog-wide" : ""}`}>
-        <DialogTitle className="account-dialog-title">{title}</DialogTitle>
-        {description ? <DialogDescription className="account-dialog-description">{description}</DialogDescription> : null}
+        <DialogHeader className="account-dialog-header">
+          <DialogTitle className="account-dialog-title">{title}</DialogTitle>
+          {description ? <DialogDescription className="account-dialog-description">{description}</DialogDescription> : null}
+        </DialogHeader>
         <div className="account-dialog-body">{children}</div>
         {footer ? <DialogFooter className="account-dialog-footer">{footer}</DialogFooter> : null}
       </DialogContent>
     </Dialog>
+  );
+}
+
+function AccountAvatarBadge({ name, avatarUrl, large = false }: { name: string; avatarUrl?: string | null; large?: boolean }) {
+  const [broken, setBroken] = useState(false);
+  useEffect(() => { setBroken(false); }, [avatarUrl]);
+  const src = avatarUrl?.trim() ?? "";
+  const valid = /^https?:\/\//i.test(src) || /^data:image\/(png|jpeg|jpg|webp|gif);base64,/i.test(src);
+  return (
+    <span className={`account-avatar${large ? " is-large" : ""}`} aria-hidden="true">
+      {valid && !broken
+        ? <img src={src} alt="" referrerPolicy="no-referrer" onError={() => setBroken(true)} />
+        : (name.trim().charAt(0) || "?").toUpperCase()}
+    </span>
   );
 }
 
@@ -263,6 +276,7 @@ export function AccountSettings({
 
   const [toast, setToast] = useState("");
   const [nameDraft, setNameDraft] = useState<string | null>(null);
+  const [avatarDraft, setAvatarDraft] = useState<string | null>(null);
   const [nameConflict, setNameConflict] = useState(false);
   const [nameFeedback, setNameFeedback] = useState("");
   const [nameError, setNameError] = useState("");
@@ -348,6 +362,7 @@ export function AccountSettings({
     // profile 版本变化（含 focus 外部更新）：有未保存草稿且与服务端名称不同时保留草稿并标记冲突，
     // 不静默覆盖；只有用户主动「重新读取」或草稿与服务端一致（如自己保存成功后的回读）才丢弃。
     const serverName = profile?.display_name ?? "";
+    const serverAvatar = profile?.avatar_url ?? "";
     setNameFeedback("");
     setRenameUnconfirmed(null);
     setNameError("");
@@ -357,8 +372,12 @@ export function AccountSettings({
       setNameDraft(null);
       setNameConflict(false);
     }
+    if (avatarDraft === null || avatarDraft.trim() === serverAvatar) {
+      setAvatarDraft(null);
+    }
   }, [profile?.revision]);
   const displayNameValue = nameDraft ?? profile?.display_name ?? "";
+  const avatarValue = avatarDraft ?? profile?.avatar_url ?? "";
   const submitRename = async () => {
     if (!profile || saveNameBusy) return;
     const owner = sessionKey;
@@ -369,9 +388,17 @@ export function AccountSettings({
     setRenamePending({ key });
     setSaveNameBusy(true);
     try {
-      await accountsApi.updateProfile(apiKey, { display_name: name, expected_revision: profile.revision }, key);
+      const payload: { display_name: string; expected_revision: number; avatar_url?: string } = {
+        display_name: name,
+        expected_revision: profile.revision,
+      };
+      if (avatarDraft !== null && avatarDraft.trim() !== (profile.avatar_url ?? "")) {
+        payload.avatar_url = avatarDraft.trim();
+      }
+      await accountsApi.updateProfile(apiKey, payload, key);
       if (sessionRef.current !== owner) return;
       setRenamePending(null);
+      setAvatarDraft(null);
       setNameFeedback("已保存");
       showToast("个人资料已更新。");
       onProfileChange();
@@ -771,86 +798,160 @@ export function AccountSettings({
       {tab === "gateways" && gateways}
       {tab === "appearance" && appearance}
       {tab === "profile" && (profile ? (
-        <>
+        <div className="account-profile-stack">
           <div className="account-heading">
             <div>
               <h2>个人资料</h2>
-              <p>管理你在 Krim 中的名称和访问密钥。</p>
+              <p>管理你在 Krim 中的名称、头像和访问密钥。</p>
             </div>
-          </div>
-          <div className="account-field account-profile-name">
-            <Label htmlFor="account-display-name">显示名称</Label>
-            <Input
-              id="account-display-name"
-              className="account-input"
-              value={displayNameValue}
-              maxLength={64}
-              autoComplete="off"
-              onChange={event => { setNameDraft(event.target.value); setNameConflict(false); setNameFeedback(""); setRenamePending(null); setNameError(""); }}
-              onKeyDown={event => { if (event.key === "Enter") { event.preventDefault(); void submitRename(); } }}
-            />
-            <p className="account-hint">这会显示在账号菜单和管理列表中。</p>
-          </div>
-          {nameConflict && (
-            <div className="account-notice account-notice-warning account-notice-row" role="alert">
-              <span>资料已在其他页面更新。重新读取后再保存。</span>
-              <Button variant="outline" type="button" onClick={() => { setNameDraft(null); setNameConflict(false); onProfileChange(); }}>重新读取</Button>
-            </div>
-          )}
-          {renameUnconfirmed && (
-            <div className="account-notice account-notice-warning" role="alert">
-              <Clock aria-hidden="true" />上次保存的结果尚未确认，重新保存已暂时禁用。
-              <div className="account-unknown-actions">
-                <Button variant="outline" type="button" onClick={onProfileChange}>重新读取资料</Button>
-                {admin && <Button variant="ghost" type="button" disabled={renameQueryBusy} onClick={() => void queryRenameUnknown()}>查询原操作结果</Button>}
-              </div>
-              <p className="account-hint">请先核对资料是否已保存：重新读取后若名称未变即可再次保存。{admin ? "" : "若仍有疑问，请联系管理员按请求标识核对。"}</p>
-              <p className="account-hint">请求标识 <span className="account-mono">{renameUnconfirmed.requestKey}</span></p>
-              {renameUnconfirmed.info ? <p className="account-hint">{renameUnconfirmed.info}</p> : null}
-              {renameUnconfirmed.error ? <p className="account-inline-error">{renameUnconfirmed.error}</p> : null}
-            </div>
-          )}
-          {nameError ? <p className="account-inline-error" role="alert">{nameError}</p> : null}
-          <div className="account-form-actions account-save-row">
-            <Button type="button" disabled={saveNameBusy || renameUnconfirmed !== null} onClick={() => void submitRename()}>保存更改</Button>
-            {nameFeedback ? <span className="account-hint" role="status">{nameFeedback}</span> : null}
           </div>
 
-          <section className="account-section">
-            <h3>当前接入</h3>
-            <dl className="account-detail-list">
-              <div className="account-detail-row"><dt>接入方式</dt><dd>{gatewayName ?? "API 网关"}</dd></div>
-              <div className="account-detail-row"><dt>工作区</dt><dd title={profile.workspaces.map(item => workspaceLabel(item)).join("、")}>{profile.workspaces.map(item => workspaceLabel(item)).join("、") || "—"}</dd></div>
-              <div className="account-detail-row"><dt>平台角色</dt><dd>{ROLE_TEXT[profile.platform_role]}</dd></div>
-            </dl>
-            <div className="account-key-actions">
-              <Button variant="ghost" type="button" onClick={onConnect}>切换账号</Button>
+          <section className="account-card">
+            <div className="account-profile-hero">
+              <AccountAvatarBadge name={displayNameValue || profile.display_name} avatarUrl={avatarValue} large />
+              <div className="account-profile-hero-meta">
+                <div className="account-profile-hero-title">
+                  <strong>{displayNameValue || profile.display_name}</strong>
+                  <span className="account-role-pill">{ROLE_TEXT[profile.platform_role]}</span>
+                  <StatusBadge status={profile.status} />
+                </div>
+                <p>{profile.workspaces.map(item => workspaceLabel(item)).join(" · ") || "暂无工作区"} · {gatewayName ?? "API 网关"}</p>
+              </div>
+            </div>
+            <div className="account-card-body">
+              <div className="account-profile-fields">
+                <div className="account-field account-profile-name">
+                  <Label htmlFor="account-display-name">显示名称</Label>
+                  <Input
+                    id="account-display-name"
+                    className="account-input"
+                    value={displayNameValue}
+                    maxLength={64}
+                    autoComplete="off"
+                    onChange={event => { setNameDraft(event.target.value); setNameConflict(false); setNameFeedback(""); setRenamePending(null); setNameError(""); }}
+                    onKeyDown={event => { if (event.key === "Enter") { event.preventDefault(); void submitRename(); } }}
+                  />
+                  <p className="account-hint">这会显示在账号菜单、协作会话和管理列表中。</p>
+                </div>
+                <div className="account-field">
+                  <Label htmlFor="account-avatar-url">头像链接（可选）</Label>
+                  <div className="account-avatar-input-row">
+                    <Input
+                      id="account-avatar-url"
+                      className="account-input"
+                      value={avatarValue}
+                      maxLength={2048}
+                      placeholder="https://example.com/avatar.png"
+                      autoComplete="off"
+                      onChange={event => { setAvatarDraft(event.target.value); setNameFeedback(""); setNameError(""); }}
+                      onKeyDown={event => { if (event.key === "Enter") { event.preventDefault(); void submitRename(); } }}
+                    />
+                    {avatarValue.trim() && (
+                      <Button variant="ghost" size="sm" type="button" onClick={() => { setAvatarDraft(""); setNameFeedback(""); setNameError(""); }}>清除</Button>
+                    )}
+                  </div>
+                  <p className="account-hint">支持 https:// 图片地址；留空时使用名称首字头像。</p>
+                </div>
+              </div>
+              {nameConflict && (
+                <div className="account-notice account-notice-warning account-notice-row" role="alert">
+                  <span>资料已在其他页面更新。重新读取后再保存。</span>
+                  <Button variant="outline" size="sm" type="button" onClick={() => { setNameDraft(null); setAvatarDraft(null); setNameConflict(false); onProfileChange(); }}>重新读取</Button>
+                </div>
+              )}
+              {renameUnconfirmed && (
+                <div className="account-notice account-notice-warning" role="alert">
+                  <Clock aria-hidden="true" />上次保存的结果尚未确认，重新保存已暂时禁用。
+                  <div className="account-unknown-actions">
+                    <Button variant="outline" size="sm" type="button" onClick={onProfileChange}>重新读取资料</Button>
+                    {admin && <Button variant="ghost" size="sm" type="button" disabled={renameQueryBusy} onClick={() => void queryRenameUnknown()}>查询原操作结果</Button>}
+                  </div>
+                  <p className="account-hint">请先核对资料是否已保存：重新读取后若名称未变即可再次保存。{admin ? "" : "若仍有疑问，请联系管理员按请求标识核对。"}</p>
+                  <p className="account-hint">请求标识 <span className="account-mono">{renameUnconfirmed.requestKey}</span></p>
+                  {renameUnconfirmed.info ? <p className="account-hint">{renameUnconfirmed.info}</p> : null}
+                  {renameUnconfirmed.error ? <p className="account-inline-error">{renameUnconfirmed.error}</p> : null}
+                </div>
+              )}
+              {nameError ? <p className="account-inline-error" role="alert">{nameError}</p> : null}
+            </div>
+            <div className="account-card-footer">
+              <span className="account-hint" role="status">{nameFeedback || "保存后将同步到当前账号的所有视图。"}</span>
+              <Button type="button" size="sm" disabled={saveNameBusy || renameUnconfirmed !== null} onClick={() => void submitRename()}>保存更改</Button>
             </div>
           </section>
 
-          <section className="account-section">
-            <h3>访问密钥</h3>
-            <p className="account-section-description">用于登录此账号。轮换后，旧密钥将立即失效。</p>
-            <dl className="account-detail-list">
-              <div className="account-detail-row"><dt>密钥标识</dt><dd className="account-mono">{profile.key?.masked ?? "尚未签发"}</dd></div>
-              <div className="account-detail-row"><dt>最近使用</dt><dd title={formatTimeFull(profile.key?.last_used_at ?? null)}>{formatTime(profile.key?.last_used_at ?? null)}</dd></div>
-              <div className="account-detail-row"><dt>状态</dt><dd>{keyState(profile)}</dd></div>
-            </dl>
-            {selfTarget && (
-              <div className="account-key-actions">
-                {profile.key?.status === "active" && <Button variant="outline" type="button" onClick={() => openConfirm("rotate-self", selfTarget)}>轮换密钥</Button>}
-                {profile.key !== null && <Button variant="ghost" className="account-danger-action" type="button" onClick={() => openConfirm("revoke-self", selfTarget)}>吊销密钥</Button>}
+          <section className="account-card">
+            <div className="account-card-head">
+              <div>
+                <h3>当前接入</h3>
+                <p>当前登录会话关联的接入方式与工作区身份。</p>
+              </div>
+              <Button variant="outline" size="sm" type="button" onClick={onConnect}>切换账号</Button>
+            </div>
+            <div className="account-card-body">
+              <dl className="account-info-grid">
+                <div className="account-info-tile">
+                  <dt>接入方式</dt>
+                  <dd>{gatewayName ?? "API 网关"}</dd>
+                </div>
+                <div className="account-info-tile">
+                  <dt>工作区</dt>
+                  <dd title={profile.workspaces.map(item => workspaceLabel(item)).join("、")}>{profile.workspaces.map(item => workspaceLabel(item)).join("、") || "—"}</dd>
+                </div>
+                <div className="account-info-tile">
+                  <dt>平台角色</dt>
+                  <dd>{ROLE_TEXT[profile.platform_role]}</dd>
+                </div>
+              </dl>
+            </div>
+          </section>
+
+          <section className="account-card">
+            <div className="account-card-head">
+              <div>
+                <h3>访问密钥</h3>
+                <p>用于登录此账号。轮换后，旧密钥将立即失效。</p>
+              </div>
+              <span className={`account-key-pill${profile.key?.status === "active" ? " is-active" : ""}`}>
+                {keyState(profile)}
+              </span>
+            </div>
+            <div className="account-card-body">
+              <div className="account-key-summary">
+                <div className="account-key-token-box">
+                  <KeyRound aria-hidden="true" />
+                  <span className="account-mono">{profile.key?.masked ?? "尚未签发"}</span>
+                </div>
+                <dl className="account-key-meta">
+                  <div>
+                    <dt>最近使用</dt>
+                    <dd title={formatTimeFull(profile.key?.last_used_at ?? null)}>{formatTime(profile.key?.last_used_at ?? null)}</dd>
+                  </div>
+                  <div>
+                    <dt>状态</dt>
+                    <dd>{keyState(profile)}</dd>
+                  </div>
+                </dl>
+              </div>
+              {profile.key?.status === "revoked" && <p className="account-hint">当前密钥已吊销。若持有新的有效密钥，可切换账号重新进入。</p>}
+              <details className="account-metadata">
+                <summary>账号信息</summary>
+                <dl className="account-detail-list">
+                  <div className="account-detail-row"><dt>账号 ID</dt><dd className="account-mono">{profile.principal_id}</dd></div>
+                </dl>
+              </details>
+            </div>
+            {selfTarget && (profile.key?.status === "active" || profile.key !== null) && (
+              <div className="account-card-footer">
+                <span className="account-hint">密钥仅在签发或轮换时展示一次，请妥善保管。</span>
+                <div className="account-footer-actions">
+                  {profile.key?.status === "active" && <Button variant="outline" size="sm" type="button" onClick={() => openConfirm("rotate-self", selfTarget)}>轮换密钥</Button>}
+                  {profile.key !== null && <Button variant="ghost" size="sm" className="account-danger-action" type="button" onClick={() => openConfirm("revoke-self", selfTarget)}>吊销密钥</Button>}
+                </div>
               </div>
             )}
-            {profile.key?.status === "revoked" && <p className="account-hint">当前密钥已吊销。若持有新的有效密钥，可切换账号重新进入。</p>}
-            <details className="account-metadata">
-              <summary>账号信息</summary>
-              <dl className="account-detail-list">
-                <div className="account-detail-row"><dt>账号 ID</dt><dd className="account-mono">{profile.principal_id}</dd></div>
-              </dl>
-            </details>
           </section>
-        </>
+        </div>
       ) : (
         <div className="account-empty" aria-busy="true">
           <p>正在读取账号资料。</p>
@@ -912,7 +1013,7 @@ export function AccountSettings({
             </div>
           )}
           {listState === "ready" && list && list.total > 0 && (
-            <>
+            <div className="account-table-card">
               <table className="account-table">
                 <colgroup>
                   <col style={{ width: "34%" }} /><col style={{ width: "21%" }} /><col style={{ width: "19%" }} /><col style={{ width: "19%" }} /><col style={{ width: "7%" }} />
@@ -931,7 +1032,7 @@ export function AccountSettings({
                     <tr key={item.principal_id}>
                       <td>
                         <button type="button" className="account-cell" onClick={() => { setRowMenu(null); setEditId(item.principal_id); }} aria-label={`查看 ${item.display_name}`}>
-                          <span className="account-avatar" aria-hidden="true">{item.display_name.charAt(0)}</span>
+                          <AccountAvatarBadge name={item.display_name} avatarUrl={item.avatar_url} />
                           <span className="account-name-wrap">
                             <span className="account-name" title={item.display_name}>
                               {item.display_name}
@@ -978,7 +1079,7 @@ export function AccountSettings({
                   <Button variant="ghost" size="icon-sm" type="button" aria-label="下一页" disabled={listEnd >= list.total} onClick={() => setPageNumber(value => value + 1)}><ChevronRight aria-hidden="true" /></Button>
                 </div>
               </div>
-            </>
+            </div>
           )}
           <PopoverMenu
             open={rowMenu !== null}
@@ -1048,7 +1149,7 @@ export function AccountSettings({
             </div>
           )}
           {eventsState === "ready" && events && events.total > 0 && (
-            <>
+            <div className="account-table-card">
               <table className="account-table account-table-audit">
                 <thead>
                   <tr>
@@ -1061,7 +1162,7 @@ export function AccountSettings({
                 <tbody>
                   {events.items.map(item => (
                     <tr key={item.id}>
-                      <td>{ACTION_TEXT[item.action] ?? item.action}</td>
+                      <td><span className="account-action-pill">{ACTION_TEXT[item.action] ?? item.action}</span></td>
                       <td className="account-name" title={item.target ?? ""}>{item.target ?? "—"}</td>
                       <td>{item.actor}</td>
                       <td className="account-muted" title={formatTimeFull(item.at)}>{formatTime(item.at)}</td>
@@ -1077,7 +1178,7 @@ export function AccountSettings({
                   <Button variant="ghost" size="icon-sm" type="button" aria-label="下一页" disabled={eventsEnd >= events.total} onClick={() => setEventsPage(value => value + 1)}><ChevronRight aria-hidden="true" /></Button>
                 </div>
               </div>
-            </>
+            </div>
           )}
         </>
       ))}
@@ -1146,10 +1247,7 @@ export function AccountSettings({
         open={unknown !== null}
         onClose={() => setUnknown(null)}
         title={unknown?.title ?? ""}
-        footer={<>
-          <Button variant="outline" type="button" onClick={() => setUnknown(null)}>关闭</Button>
-          {unknown?.queryable && <Button type="button" disabled={unknownBusy} onClick={() => void queryUnknown()}>查询原操作结果</Button>}
-        </>}
+        footer={unknown?.queryable ? <Button type="button" disabled={unknownBusy} onClick={() => void queryUnknown()}>查询原操作结果</Button> : undefined}
       >
         {unknown && (
           <>
@@ -1496,10 +1594,7 @@ function EditAccountDialog({ apiKey, principalId, selfEdit, refreshSignal, onClo
       wide
       onClose={onClose}
       title="账号详情"
-      footer={<>
-        <Button variant="outline" type="button" onClick={onClose}>关闭</Button>
-        <Button type="button" disabled={busy || detail === null} onClick={() => void submit()}>保存更改</Button>
-      </>}
+      footer={<Button type="button" disabled={busy || detail === null} onClick={() => void submit()}>保存更改</Button>}
     >
       {loadError ? (
         <div className="account-empty" role="alert">
@@ -1565,41 +1660,43 @@ function EditAccountDialog({ apiKey, principalId, selfEdit, refreshSignal, onClo
             </div>
           )}
 
-          <div className="account-modal-divider" />
-          <div className="account-section-title"><h3>账号状态</h3><StatusBadge status={detail.status} /></div>
-          <div className="account-section-title account-section-title-gap"><h3>访问密钥</h3><span className="account-muted">{keyState(detail)}</span></div>
-          <p className="account-small-paragraph account-mono">{detail.key?.masked ?? "尚未签发访问密钥"}</p>
-          {target && (
-            <div className="account-key-actions">
-              <Button variant="outline" type="button" onClick={() => onIssue(target)}>{detail.key?.status === "active" ? "重新签发密钥" : "签发密钥"}</Button>
-              {detail.key?.status === "active" && <Button variant="ghost" className="account-danger-action" type="button" onClick={() => onRevoke(target)}>吊销</Button>}
-            </div>
-          )}
+          <div className="account-modal-section">
+            <div className="account-section-title"><h3>账号状态</h3><StatusBadge status={detail.status} /></div>
+            <div className="account-section-title account-section-title-gap"><h3>访问密钥</h3><span className="account-muted">{keyState(detail)}</span></div>
+            <p className="account-key-inline account-mono">{detail.key?.masked ?? "尚未签发访问密钥"}</p>
+            {target && (
+              <div className="account-key-actions">
+                <Button variant="outline" size="sm" type="button" onClick={() => onIssue(target)}>{detail.key?.status === "active" ? "重新签发密钥" : "签发密钥"}</Button>
+                {detail.key?.status === "active" && <Button variant="ghost" size="sm" className="account-danger-action" type="button" onClick={() => onRevoke(target)}>吊销</Button>}
+              </div>
+            )}
+          </div>
 
-          <div className="account-modal-divider" />
-          <div className="account-section-title"><h3>工作区权限</h3></div>
-          {memberships === null ? (
-            <p className="account-hint" role="status">{membershipsError || "正在读取工作区权限。"}</p>
-          ) : (
-            <>
-              {personalMembership && <div className="account-workspace-permission">
-                <span>{workspaceLabel(personalMembership)}<small>账号自有工作区，保留管理权限</small></span>
-                <span className="account-muted">管理员</span>
-              </div>}
-              {memberships.items.length === 0 && <p className="account-hint">尚未分配工作区权限。</p>}
-              {sharedMemberships.map(item => (
-                <div className="account-workspace-permission" key={item.workspace_id}>
-                  <span title={item.display_name}>{workspaceLabel(item)}</span>
-                  <SelectWrap
-                    label={`${workspaceLabel(item)}的角色`}
-                    value={roleEdits[item.workspace_id] ?? item.role}
-                    onChange={value => setRoleEdits(current => ({ ...current, [item.workspace_id]: value as MembershipRole }))}
-                    options={WORKSPACE_ROLE_OPTIONS}
-                  />
-                </div>
-              ))}
-            </>
-          )}
+          <div className="account-modal-section">
+            <div className="account-section-title"><h3>工作区权限</h3></div>
+            {memberships === null ? (
+              <p className="account-hint" role="status">{membershipsError || "正在读取工作区权限。"}</p>
+            ) : (
+              <>
+                {personalMembership && <div className="account-workspace-permission">
+                  <span>{workspaceLabel(personalMembership)}<small>账号自有工作区，保留管理权限</small></span>
+                  <span className="account-role-pill">管理员</span>
+                </div>}
+                {memberships.items.length === 0 && <p className="account-hint">尚未分配工作区权限。</p>}
+                {sharedMemberships.map(item => (
+                  <div className="account-workspace-permission" key={item.workspace_id}>
+                    <span title={item.display_name}>{workspaceLabel(item)}</span>
+                    <SelectWrap
+                      label={`${workspaceLabel(item)}的角色`}
+                      value={roleEdits[item.workspace_id] ?? item.role}
+                      onChange={value => setRoleEdits(current => ({ ...current, [item.workspace_id]: value as MembershipRole }))}
+                      options={WORKSPACE_ROLE_OPTIONS}
+                    />
+                  </div>
+                ))}
+              </>
+            )}
+          </div>
           <details className="account-metadata">
             <summary>账号信息</summary>
             <dl className="account-detail-list">

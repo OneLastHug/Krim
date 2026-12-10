@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+from collections import OrderedDict
 from collections.abc import Mapping
 from typing import Any, cast
 
@@ -28,6 +29,7 @@ from .contracts import GatewaySelection
 from .service import ModelGatewayService
 
 _MARKER_KEY = "model_gateway"
+DEFAULT_MAX_CACHED_BINDINGS = 64
 
 # 自定义模型不得绕过宿主对 base provider 的传输/安全上限：这些字段按
 # "更严者生效"继承 base 配置（None 表示该维不设应用层硬限，不放大）。
@@ -148,26 +150,49 @@ class GatewayRuntime:
         runs: RunService,
         *,
         templates: Mapping[str, RunBinding] | None = None,
+        max_cached_bindings: int = DEFAULT_MAX_CACHED_BINDINGS,
     ) -> None:
+        if max_cached_bindings < 1:
+            raise ValueError("max_cached_bindings must be at least 1")
         self.gateways = gateways
         self.runs = runs
         self.templates: Mapping[str, RunBinding] = templates or {}
+        self._max_cached_bindings = max_cached_bindings
         self.closed = False
         self._lock = asyncio.Lock()
-        self._by_marker: dict[str, RunBinding] = {}
-        self._by_descriptor: dict[str, RunBinding] = {}
-        self._providers: list[GatewayProvider] = []
+        self._by_marker: OrderedDict[str, tuple[RunBinding, str, GatewayProvider]] = OrderedDict()
+        self._by_descriptor: dict[str, tuple[str, RunBinding]] = {}
+        self._retired_providers: list[GatewayProvider] = []
+
+    @property
+    def _providers(self) -> list[GatewayProvider]:
+        return [entry[2] for entry in self._by_marker.values()]
 
     def _template(self, target_key: str) -> RunBinding | None:
         """装配底座：model:null模板优先，其次公共bindings；都没有返回None。"""
         return self.templates.get(target_key) or self.runs.bindings.get(target_key)
+
+    def _has_active_runs(self) -> bool:
+        tasks = getattr(self.runs, "tasks", None)
+        return bool(tasks and any(not task.done() for task in tasks.values()))
+
+    async def _reap_retired(self) -> None:
+        if not self._retired_providers or self._has_active_runs():
+            return
+        async with self._lock:
+            if not self._retired_providers or self._has_active_runs():
+                return
+            retired, self._retired_providers = self._retired_providers, []
+        await asyncio.gather(*(provider.close() for provider in retired), return_exceptions=True)
 
     async def close(self) -> None:
         async with self._lock:
             if self.closed:
                 return
             self.closed = True
-            providers, self._providers = self._providers, []
+            providers = [entry[2] for entry in self._by_marker.values()]
+            providers.extend(self._retired_providers)
+            self._retired_providers = []
             self.templates = {}
             self._by_marker.clear()
             self._by_descriptor.clear()
@@ -239,8 +264,11 @@ class GatewayRuntime:
         if owner_id is not None and owner_id != principal_id:
             raise ServiceError("permission_denied", 403)
         expected = fingerprint(frozen_target)
-        cached = self._by_descriptor.get(expected)
-        if cached is not None:
+        cached_entry = self._by_descriptor.get(expected)
+        if cached_entry is not None:
+            marker_key, cached = cached_entry
+            if marker_key in self._by_marker:
+                self._by_marker.move_to_end(marker_key)
             return cached
         base = self._template(target_key)
         if base is None:
@@ -272,12 +300,14 @@ class GatewayRuntime:
             config = _bounded_config(config, base.loop.provider.config)
         marker = _marker_value(principal_id, revision, selection)
         marker_key = fingerprint({"target_key": target_key, "marker": marker})
-        cached = self._by_marker.get(marker_key)
-        if cached is not None:
+        cached_entry = self._by_marker.get(marker_key)
+        if cached_entry is not None:
+            cached = cached_entry[0]
             if expected is not None and fingerprint(
                 parse_json(cached.descriptor_json)
             ) != expected:
                 raise ServiceError("target_binding_changed")
+            self._by_marker.move_to_end(marker_key)
             return cached
         provider = GatewayProvider(
             config,
@@ -292,23 +322,39 @@ class GatewayRuntime:
             await provider.close()
             raise
         actual = fingerprint(parse_json(binding.descriptor_json))
+        evicted_providers: list[GatewayProvider] = []
         async with self._lock:
             if self.closed:
                 await provider.close()
                 raise ServiceError("closed", 503)
-            existing = self._by_marker.get(marker_key)
-            if existing is not None:
+            existing_entry = self._by_marker.get(marker_key)
+            if existing_entry is not None:
                 await provider.close()
+                existing = existing_entry[0]
                 if expected is not None and fingerprint(
                     parse_json(existing.descriptor_json)
                 ) != expected:
                     raise ServiceError("target_binding_changed")
+                self._by_marker.move_to_end(marker_key)
                 return existing
             if expected is not None and actual != expected:
                 # 工具/宿主配置漂移：完整 descriptor 不再等于冻结行，宁可拒绝。
                 await provider.close()
                 raise ServiceError("target_binding_changed")
-            self._by_marker[marker_key] = binding
-            self._by_descriptor[actual] = binding
-            self._providers.append(provider)
+            while len(self._by_marker) >= self._max_cached_bindings:
+                old_key, (_old_binding, old_fp, old_provider) = self._by_marker.popitem(last=False)
+                current_desc = self._by_descriptor.get(old_fp)
+                if current_desc is not None and current_desc[0] == old_key:
+                    self._by_descriptor.pop(old_fp, None)
+                if self._has_active_runs():
+                    self._retired_providers.append(old_provider)
+                else:
+                    evicted_providers.append(old_provider)
+            self._by_marker[marker_key] = (binding, actual, provider)
+            self._by_descriptor[actual] = (marker_key, binding)
+        if evicted_providers:
+            await asyncio.gather(
+                *(old.close() for old in evicted_providers), return_exceptions=True
+            )
+        await self._reap_retired()
         return binding

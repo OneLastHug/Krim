@@ -34,11 +34,15 @@ class PreviewConnectBridge:
         *,
         expected_uid: int,
         expected_gid: int,
+        preview_port: int = 443,
     ) -> None:
+        if type(preview_port) is not int or not 1 <= preview_port <= 65535:
+            raise ProxyError("bridge_target_denied")
         self.socket_path = Path(socket_path)
         self.expected_host = fixed_host(expected_host)
         self.authorize = authorize
         self.expected_uid, self.expected_gid = expected_uid, expected_gid
+        self.preview_port = preview_port
         self.server: asyncio.AbstractServer | None = None
         self.tasks: set[asyncio.Task[None]] = set()
         self.tunnels = 0
@@ -165,7 +169,9 @@ class PreviewConnectBridge:
                 self.tunnels += 1
                 tunnel = True
                 async with asyncio.timeout(3):
-                    remote_reader, upstream = await asyncio.open_connection("127.0.0.1", 443)
+                    remote_reader, upstream = await asyncio.open_connection(
+                        "127.0.0.1", self.preview_port
+                    )
                     await self.check()  # no business bytes before the second check
                     writer.write(b"OK\n")
                     await writer.drain()

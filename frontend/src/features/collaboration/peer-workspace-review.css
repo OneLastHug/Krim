@@ -1,0 +1,237 @@
+/* Peer Workspace Review Card & Nested Review Dialogs */
+.peer-ws {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--collab-surface, var(--input-surface));
+  padding: 13px 14px;
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.peer-ws-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border);
+}
+
+.peer-ws h3,
+.peer-ws h4 {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--foreground);
+}
+
+.peer-ws-facts {
+  display: grid;
+  grid-template-columns: 96px minmax(0, 1fr);
+  gap: 7px 14px;
+  margin: 0;
+}
+
+.peer-ws-facts dt {
+  color: var(--muted-foreground);
+}
+
+.peer-ws-facts dd {
+  margin: 0;
+  min-width: 0;
+  color: var(--foreground);
+  overflow-wrap: anywhere;
+}
+
+.peer-ws-fact-row {
+  display: contents;
+}
+
+.peer-ws code {
+  font: 11px/1.6 var(--krim-font-mono);
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.peer-ws-note {
+  margin: 0;
+  color: var(--muted-foreground);
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.peer-ws details {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--background);
+  overflow: hidden;
+}
+
+.peer-ws details > summary {
+  padding: 8px 11px;
+  min-height: 34px;
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--foreground);
+}
+
+.peer-ws details > ul,
+.peer-ws details > dl {
+  margin: 0;
+  padding: 8px 11px 10px;
+  border-top: 1px solid var(--border);
+  list-style: none;
+  display: grid;
+  gap: 7px;
+}
+
+.peer-ws li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.peer-ws-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  justify-content: flex-end;
+}
+
+.peer-ws-field {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--foreground);
+}
+
+.peer-ws-field select,
+.peer-ws-field textarea {
+  min-width: 0;
+  max-width: 100%;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  background: var(--input-surface);
+  color: var(--foreground);
+  font: inherit;
+  font-weight: 400;
+}
+
+.peer-ws-field select:focus-visible,
+.peer-ws-field textarea:focus-visible {
+  border-color: var(--ring);
+  outline: none;
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ring) 16%, transparent);
+}
+
+.peer-ws-result {
+  display: grid;
+  gap: 10px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--background);
+  padding: 12px;
+  min-width: 0;
+}
+
+.peer-ws-result p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.peer-ws-approvals.workbench-shell {
+  display: block;
+  height: auto;
+  padding: 0;
+  overflow: visible;
+}
+
+.peer-ws-dialog.dev-dialog[data-slot="dialog-content"] {
+  width: min(600px, calc(100vw - 24px));
+  max-width: calc(100vw - 24px);
+  max-height: calc(100dvh - 28px);
+  overflow: auto;
+  border-radius: 14px;
+  padding: 20px 22px;
+  gap: 14px;
+  border: 1px solid var(--border);
+  background: var(--background);
+  box-shadow: var(--collab-shadow-dialog);
+}
+
+.peer-ws-diff.dev-dialog[data-slot="dialog-content"] {
+  width: min(780px, calc(100vw - 24px));
+}
+
+.peer-ws-dialog-body {
+  display: grid;
+  gap: 14px;
+  min-width: 0;
+  min-height: 0;
+}
+
+.peer-ws-dialog h4 {
+  margin: 0 0 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.peer-ws-dialog pre {
+  margin: 6px 0;
+  max-width: 100%;
+  max-height: 280px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 11px 12px;
+  background: var(--muted);
+  font: 11.5px/1.65 var(--krim-font-mono);
+}
+
+.peer-ws-file-sides {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin-top: 10px;
+  min-width: 0;
+}
+
+.peer-ws-file-sides > div {
+  min-width: 0;
+}
+
+.peer-ws-child-backdrop[data-slot="dialog-overlay"] {
+  z-index: 60;
+}
+
+.peer-ws-child-popup[data-slot="dialog-content"] {
+  z-index: 61;
+}
+
+@media (max-width: 640px) {
+  .peer-ws-facts {
+    grid-template-columns: 78px minmax(0, 1fr);
+    gap: 6px 10px;
+  }
+  .peer-ws-file-sides {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .peer-ws-dialog.dev-dialog[data-slot="dialog-content"] {
+    padding: 16px 14px;
+  }
+  .peer-ws-actions {
+    justify-content: flex-start;
+  }
+}

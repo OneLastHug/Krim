@@ -32,7 +32,9 @@ app = PreviewApp(service, credentials, origins, WebsocketsConnector(routes))
 
 `register(preview_id, ProcessHandle, port, PrincipalContext)` 绑定已经 running 的 project_service。service_id 等于持久 process_id。B.observe按共享合同先调用I source.registration校验当前权限，再观察实际execution_id与精确State.StartedAt；E核对canonical ProcessRecord后持久保存返回的ServiceInstance；若观察后发生重启，之后 acquire 必须拒绝，不刷新旧记录。启动仍走 I/C 的 CommandRequest，E不另建服务调度器。
 
-PreviewHandle 不扩展，access_path 为主 API 认证入口 `/api/development/previews/{id}/open`。I 在已有身份认证、CSRF 和项目授权之后调用 issue_bootstrap。30 秒单次票据仅从控制站以表单 POST body 传到 Bootstrap.action，不进入 URL、日志、模型或工具结果。响应禁止缓存。兑换后重定向预览根路径，设置专用 `__Host-Krim-Preview` HttpOnly/Secure/SameSite=Lax cookie，最长一小时；票据和会话只存 SHA256 摘要。
+PreviewHandle 不扩展，access_path 为主 API 认证入口 `/api/development/previews/{id}/open`。I 在已有身份认证、CSRF 和项目授权之后调用 issue_bootstrap。30 秒单次票据仅从控制站以表单 POST body 传到 Bootstrap.action，不进入 URL、日志、模型或工具结果。响应禁止缓存。兑换后设置专用 `__Host-Krim-Preview` HttpOnly/Secure/SameSite=Lax cookie，最长一小时；票据和会话只存 SHA256 摘要。
+
+兑换响应先返回预览自身来源的固定 HTML 引导页，再以带随机 CSP nonce 的固定脚本导航至 `/`；禁用脚本时可点击同源根路径链接。不将票据回显到 HTML，也不接收自定义跳转目标。这次新导航清除控制站表单跳转链的来源分类，使应用从根路径重定向到 `/login` 等页面时正常通过同源检查。不能直接用连续的 303/302 跳转代替，否则浏览器仍可能把登录页请求分类为跨来源导航。状态变更、WebSocket 和同级预览的来源限制继续保留，未扩大允许的跨站 GET 路径。
 
 支持新顶层标签页，CSP 拒绝 iframe；不依赖第三方 cookie。Service Worker 注册被禁止，避免该 origin 的 worker 截获后续票据。预览 ID/host 永不复用，已有 worker 的旧域不得直接迁入。UI入口另由I安排审批/接入。
 

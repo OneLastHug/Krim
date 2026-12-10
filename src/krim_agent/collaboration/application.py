@@ -171,6 +171,16 @@ class CollaborationApplication:
         self.execution = ExecutionService(self)
         self.execution.workspace_host = self.workspace_host
         execution = self.execution
+        self.application.service.workspace_consumer_reconciler = (
+            execution.reconcile_workspace_consumer_wait_in_transaction
+        )
+        from krim_agent.collaboration.execution.child_workspaces import ChildWorkspaceHost
+
+        child_workspaces = ChildWorkspaceHost(execution, contract_ready=False)
+        execution.child_workspaces = child_workspaces
+        if self.application.subagents is not None:
+            self.application.subagents.child_workspace_host = child_workspaces
+            child_workspaces.contract_ready = True
 
         async def agent_admission(
             connection: AsyncConnection, request: MessageRequest, *, sender: ParticipantRef,

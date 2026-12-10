@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any, cast
@@ -84,6 +84,7 @@ class SubagentService:
         self.configuration = configuration
         self.session_tools = session_tools
         self.runtime: Any = None
+        self.application: Any = None
         self.providers = ProviderRegistry()
         self.requests = RequestLimiter(configuration.max_model_requests)
         self.processes = RequestLimiter(configuration.max_tool_processes)
@@ -102,6 +103,7 @@ class SubagentService:
         self._faulted = False
         self.event_sink: Any = None
         self.workspace: Any = None
+        self.child_workspace_host: Any = None
         self.sandbox_service: Any = None
         self.authorize_session: Any = None
 
@@ -545,6 +547,8 @@ class SubagentService:
             "profile_snapshot": profile.model_dump(mode="json"),
             "depth_limit": min(depth_limit, depth + profile.max_depth),
             "request_fingerprint": intent,
+            "parent_call_id": invocation.call_id,
+            "parent_span_id": invocation.span_id,
         }
         async with self._lock(caller.tree["tree_id"]), self._residency_gate:
             caller.scope.check()
@@ -572,10 +576,21 @@ class SubagentService:
         accepted = False
         budget_key = "spawn:" + fingerprint({"run": invocation.run_id, "call": invocation.call_id})
         budget_reserved = False
+        child_facts = None
         try:
             # Provider and workspace preparation never hold a tree/database lock.
             self.providers.assert_current(registration)
-            if profile.provider == "process" or profile.workspace == "isolated_write":
+            if self.child_workspace_host is not None:
+                child_facts = await self.child_workspace_host.for_spawn(
+                    caller, child_agent_id=member["agent_id"],
+                    activation_id=activation["activation_id"],
+                    profile_workspace=profile.workspace, provider_kind=profile.provider,
+                )
+            if child_facts is not None:
+                payload["workspace"] = child_facts.assignment.model_dump(mode="json")
+                payload["baseline"] = child_facts.baseline.model_dump(mode="json")
+                payload["child_workspace"] = child_facts.model_dump(mode="json")
+            elif profile.provider == "process" or profile.workspace == "isolated_write":
                 from .workspace import SandboxWorkspaceReader, WorkspaceIsolation
 
                 if self.sandbox_service is None or caller.tree["project_id"] is None:
@@ -618,13 +633,21 @@ class SubagentService:
             payload["budget_key"] = budget_key
             async with self._lock(caller.tree["tree_id"]):
                 caller.scope.check()
+                async def before_accept(conn: Any) -> None:
+                    caller.scope.check()
+                    if child_facts is not None:
+                        await self.child_workspace_host.check_spawn_in_transaction(
+                            conn, caller, child_facts,
+                        )
+                    caller.scope.check()
+
                 receipt = await self.repository.accept_spawn(
                     AcceptSpawn(
                         agent_id=member["agent_id"],
                         activation_id=activation["activation_id"],
                         input=cast(dict[str, JsonValue], payload),
                         parent_run_id=invocation.run_id,
-                    )
+                    ), **({"before_accept": before_accept} if child_facts is not None else {}),
                 )
                 accepted = True
                 self._activations[activation["activation_id"]] = registration
@@ -992,6 +1015,8 @@ class SubagentService:
                 send_key=request.send_key or (invocation.run_id + ":" + invocation.call_id),
             ),
             parent_run_id=invocation.run_id,
+            parent_call_id=invocation.call_id,
+            parent_span_id=invocation.span_id,
             host_intent=fingerprint(request.model_dump(mode="json")),
         )
 
@@ -1063,6 +1088,24 @@ class SubagentService:
         if current is not None and current.get("input_closed"):
             followup = True
         caller = Caller(member, tree, None)
+        collaboration = getattr(self.application, "collaboration", None)
+        peer_guard = None
+        if collaboration is not None and followup:
+            from krim_agent.collaboration.execution.host_followup import (
+                check_host_followup_admission,
+            )
+
+            async def check_peer(conn: Any, *, replay: bool = False) -> None:
+                current_tree = dict((await conn.execute(select(subagent_trees).where(
+                    subagent_trees.c.id == member["tree_id"],
+                ))).mappings().one())
+                current_tree["tree_id"] = current_tree["id"]
+                await check_host_followup_admission(
+                    collaboration.execution, conn, actor, current_tree, member,
+                )
+
+            peer_guard = check_peer
+            await self.store.work_read(check_peer)
         receipt = await self._deliver(
             caller,
             SendAgentMessage(
@@ -1075,12 +1118,41 @@ class SubagentService:
             ),
             parent_run_id=tree.get("root_run_id"),
             actor=actor,
+            host_guard=peer_guard,
+            host_may_reopen=True,
             host_intent=fingerprint({"text": text, "wake": wake,
                                      "new_task": new_task, "task_id": task_id}),
         )
         return {"agent_id": agent_id, "message_id": receipt["message_id"],
                 "seq": receipt["seq"], "accepted": True,
                 "started": bool(receipt.get("started")),
+                "delivery": receipt.get("delivery", "queued")}
+
+    async def host_send_message_scoped(
+        self, actor: Any, workspace_id: str, session_id: str, agent_id: str, *,
+        text: str, wake: str, task_id: str, activation_id: str, request_key: str,
+        guard: Callable[..., Awaitable[None]],
+    ) -> dict[str, Any]:
+        """Guide only the supplied active instance; never restore or start another."""
+        self._enabled()
+        await self._authorize_host_input(actor, workspace_id, session_id)
+        member = await self.repository.get_agent(agent_id)
+        tree = await self.repository.tree(member["tree_id"])
+        if (tree["session_id"] != session_id or tree["workspace_id"] != workspace_id
+                or tree["owner_id"] != actor.principal_id or member["role"] == "root"):
+            raise ServiceError("not_found", 404)
+        receipt = await self._deliver(
+            Caller(member, tree, None),
+            SendAgentMessage(
+                target=agent_id, text=text, wake=cast(Any, wake), new_task=False,
+                task_id=task_id, send_key="host:" + str(actor.generation) + ":" + request_key,
+            ), parent_run_id=tree.get("root_run_id"), actor=actor,
+            host_intent=fingerprint({"text": text, "wake": wake, "new_task": False,
+                                     "task_id": task_id, "activation_id": activation_id}),
+            host_guard=guard, expected_activation_id=activation_id,
+        )
+        return {"agent_id": agent_id, "message_id": receipt["message_id"],
+                "seq": receipt["seq"], "accepted": True, "started": False,
                 "delivery": receipt.get("delivery", "queued")}
 
     async def _inherited_workspace(
@@ -1142,8 +1214,13 @@ class SubagentService:
         request: SendAgentMessage,
         *,
         parent_run_id: str | None,
+        parent_call_id: str | None = None,
+        parent_span_id: str | None = None,
         actor: Any | None = None,
         host_intent: str | None = None,
+        host_guard: Callable[..., Awaitable[None]] | None = None,
+        host_may_reopen: bool = False,
+        expected_activation_id: str | None = None,
     ) -> dict[str, Any]:
         """模型入口与host入口共享的派发逻辑；scope为None表示host入口。
 
@@ -1175,13 +1252,38 @@ class SubagentService:
              "key": request.send_key}
         )
         intent = host_intent or fingerprint(request.model_dump(mode="json"))
-        replay = await self.repository.message_by_key(target["agent_id"], send_key)
+        replay = await self.repository.message_by_key(
+            target["agent_id"], send_key, **({"guard": host_guard} if host_guard else {}),
+        )
         if replay is not None:
             if (
                 replay["body"].get("request_fingerprint") != intent
                 or replay["sender_id"] != sender_id
             ):
                 raise ServiceError("key_conflict")
+            if request.new_task and replay["body"].get("child_workspace") is not None:
+                from krim_agent.collaboration.execution.source_views import ChildWorkspaceFacts
+
+                if self.child_workspace_host is None:
+                    raise ServiceError("workspace_contract_required")
+                frozen = ChildWorkspaceFacts.model_validate_json(
+                    encoded(replay["body"]["child_workspace"]),
+                )
+
+                async def replay_guard(conn: Any, *, replay: bool = False) -> None:
+                    if host_guard is not None:
+                        await host_guard(conn, replay=replay)
+                    await self.child_workspace_host.check_followup_in_transaction(
+                        conn, caller=caller, target=target, facts=frozen,
+                        actor=actor, replay=True, task_id=original_task_id,
+                    )
+
+                original_task_id = replay["task_id"]
+                checked = await self.repository.message_by_key(
+                    target["agent_id"], send_key, guard=replay_guard,
+                )
+                if checked is None or checked["body"] != replay["body"]:
+                    raise ServiceError("facts_corrupt")
             return {
                 "accepted": True,
                 "message_id": replay["message_id"],
@@ -1199,6 +1301,10 @@ class SubagentService:
             "request_fingerprint": intent,
             "parent_run_id": parent_run_id,
         }
+        if parent_call_id is not None:
+            body["parent_call_id"] = parent_call_id
+        if parent_span_id is not None:
+            body["parent_span_id"] = parent_span_id
         if actor is not None:
             body.update(sender_kind="user", principal_id=actor.principal_id,
                         generation=actor.generation)
@@ -1269,7 +1375,12 @@ class SubagentService:
                 else:
                     caller.scope.check()
                 current_tree = await self.repository.tree(caller.tree["tree_id"])
-                if host and current_tree["status"] != "open":
+                if host_guard is not None:
+                    await self.store.work_read(lambda conn: host_guard(conn, replay=False))
+                if (host_guard is not None and not host_may_reopen
+                        and current_tree["status"] != "open"):
+                    raise SubagentError("subagent_tree_closed", accepted=False)
+                if actor is not None and current_tree["status"] != "open":
                     current_tree = await self.repository.reopen_for_host(
                         current_tree["tree_id"], session_id=current_tree["session_id"],
                         workspace_id=current_tree["workspace_id"],
@@ -1279,6 +1390,12 @@ class SubagentService:
                     caller = Caller(caller.member, current_tree, caller.scope)
                 await self._root_live_or_closed(current_tree, allow_closed_root=host)
                 target = await self.repository.get_agent(target["agent_id"])
+                if expected_activation_id is not None and (
+                    target.get("activation") is None
+                    or target["activation"]["activation_id"] != expected_activation_id
+                    or target["activation"]["status"] not in {"starting", "resident"}
+                ):
+                    raise SubagentError("subagent_activation_closed", accepted=False)
                 if (
                     await self._message_count(target["agent_id"])
                     >= self.configuration.max_queued_messages
@@ -1300,6 +1417,27 @@ class SubagentService:
                     task_id = current["task_id"]
                 if request.wake == "auto" and not target["resident"] and target["role"] != "root":
                     target = await self._restore(target, registration)
+                followup_facts = None
+                workspace_host = self.child_workspace_host
+                if request.new_task and workspace_host is not None:
+                    async def prepare_followup(conn: Any) -> Any:
+                        return await workspace_host.prepare_followup_in_transaction(
+                            conn, caller=caller, target=target,
+                            profile=self._profiles[target["profile"]], body=body, actor=actor,
+                        )
+                    followup_facts = await self.store.work_read(prepare_followup)
+
+                async def accept_guard(
+                    conn: Any, *, replay: bool = False, task_id: str | None = None,
+                ) -> None:
+                    if followup_facts is not None:
+                        await workspace_host.check_followup_in_transaction(
+                            conn, caller=caller, target=target, facts=followup_facts,
+                            actor=actor, replay=replay, task_id=task_id,
+                        )
+                    if caller.scope is not None:
+                        caller.scope.check()
+
                 receipt = await self.repository.accept_message(
                     SendMessage(
                         tree_id=caller.tree["tree_id"],
@@ -1310,7 +1448,8 @@ class SubagentService:
                         body=cast(dict[str, JsonValue], body),
                         send_key=send_key,
                         task_id=task_id,
-                    )
+                    ), **({"guard": host_guard} if host_guard is not None else {}),
+                    **({"task_guard": accept_guard} if followup_facts is not None else {}),
                 )
                 accepted = True
                 if request.wake == "auto" and target["role"] != "root":
@@ -1604,6 +1743,16 @@ class SubagentService:
         task = await self.repository.task(task_id)
         if task["tree_id"] != caller.tree["tree_id"] or task["run_id"] is None:
             raise ServiceError("not_found", 404)
+        if task["input"].get("child_workspace") is not None:
+            if self.child_workspace_host is None:
+                raise ServiceError("workspace_contract_required")
+            artifact = await self.child_workspace_host.collect_for_parent(
+                caller, task_id=task_id, request_key="child-diff-" + task_id,
+            )
+            caller.scope.check()
+            return {"task_id": task_id, "run_id": task["run_id"],
+                    "artifact_id": artifact.id, "patch": artifact.patch.model_dump(mode="json"),
+                    "baseline": artifact.child_workspace.baseline.model_dump(mode="json")}
         snapshot = await self.store.snapshot(task["run_id"])
         event = next(
             (item for item in reversed(snapshot.events) if item.kind == "workspace_patch"), None
@@ -1618,6 +1767,18 @@ class SubagentService:
             "patch": event.data,
             "baseline": task["input"].get("baseline"),
         }
+
+    async def workspace_facts_for_run(
+        self, run_id: str, *, prepared: bool = False, for_approval: bool = False,
+    ) -> Any:
+        host = self.child_workspace_host
+        if host is None or self.session_tools is None:
+            return None
+        scope = (await self.session_tools.policy_scope(run_id) if for_approval
+                 else await self.session_tools.by_run(run_id))
+        facts = await (host.prepared_for_run(scope) if prepared else host.for_run(scope))
+        scope.check()
+        return facts
 
     async def workspace_baseline(self, run_id: str) -> Any:
         from .workspace import WorkspaceBaseline
@@ -1820,7 +1981,16 @@ class SubagentService:
             )
 
         task_id = await self.store.work_read(read)
-        if task_id is None or await self.repository.result(task_id) is not None:
+        if task_id is None:
+            return
+        previous = await self.repository.result(task_id)
+        if previous is not None:
+            settled = await self.repository.settle_result(SettleResult(
+                task_id=task_id, run_id=run_id,
+                stop_reason=previous["stop_reason"], code=previous["code"],
+                output=previous["output"], diagnostics=previous["diagnostics"],
+            ))
+            await self._publish_settled_result(member, task_id, settled)
             return
         saved = await self.store.read_checkpoint(run_id)
         text = ""
@@ -1883,6 +2053,11 @@ class SubagentService:
                 await self.wakeups.close()
                 await self.requests.close()
             raise
+        await self._publish_settled_result(member, task_id, settled)
+
+    async def _publish_settled_result(
+        self, member: dict[str, Any], task_id: str, settled: dict[str, Any],
+    ) -> None:
         settled_task = await self.repository.task(task_id)
         lease_key = settled_task["input"].get("budget_key")
         if isinstance(lease_key, str):
@@ -1954,7 +2129,47 @@ class SubagentService:
         caller = await self._caller(invocation)
         target = await self._controllable(caller, request)
         task = target.get("task")
-        if task is not None and task["run_id"] is not None and task["status"] in ACTIVE_TASK_STATUS:
+        activation = target.get("activation")
+        if (self.application is not None and task is not None and activation is not None
+                and task["status"] in ACTIVE_TASK_STATUS):
+            from .scoped import ScopedSubagents
+            from .scoped_control import control_domain
+
+            reader = ScopedSubagents(
+                self.application, caller.scope.actor, caller.scope.workspace_id,
+                caller.scope.session_id, target["agent_id"],
+            )
+            frozen_activation, frozen_task = activation["activation_id"], task["task_id"]
+
+            async def guard(conn: Any) -> None:
+                caller.scope.check()
+                checked = await reader.check(conn, operation="write", current=True)
+                if (checked["activation_id"] != frozen_activation
+                        or checked["task_id"] != frozen_task):
+                    raise ServiceError("subagent_activation_closed", 409)
+                ancestor = await conn.scalar(select(subagent_members.c.parent_id).where(
+                    subagent_members.c.id == target["agent_id"],
+                    subagent_members.c.tree_id == caller.tree["tree_id"],
+                ))
+                seen: set[str] = set()
+                while ancestor is not None and ancestor not in seen:
+                    if ancestor == caller.member["agent_id"]:
+                        caller.scope.check()
+                        return
+                    seen.add(ancestor)
+                    ancestor = await conn.scalar(select(subagent_members.c.parent_id).where(
+                        subagent_members.c.id == ancestor,
+                        subagent_members.c.tree_id == caller.tree["tree_id"],
+                    ))
+                raise ServiceError("permission_denied", 403)
+
+            await control_domain(
+                self, caller.scope.actor, caller.scope.workspace_id, caller.scope.session_id,
+                target["agent_id"], action="interrupt", activation_id=frozen_activation,
+                task_id=frozen_task, guard=guard,
+            )
+        elif (task is not None and task["run_id"] is not None
+              and task["status"] in ACTIVE_TASK_STATUS):
             await self._registration(target).provider.interrupt(task["run_id"])
         return {
             "agent_id": target["agent_id"],
@@ -1999,9 +2214,70 @@ class SubagentService:
         if action == "close":
             return await self._close_target(target, lambda: None)
         task = target.get("task")
-        if task is not None and task["status"] in ACTIVE_TASK_STATUS and task["run_id"] is not None:
-            await self.runtime.cancel_delegate(task["run_id"])
+        if task is not None and task["status"] in ACTIVE_TASK_STATUS and current is not None:
+            from .scoped import ScopedSubagents
+            from .scoped_control import control_domain
+
+            application = getattr(self, "application", None)
+            if application is not None:
+                reader = ScopedSubagents(application, actor, workspace_id, session_id, agent_id)
+                frozen_activation = current["activation_id"]
+                frozen_task = task["task_id"]
+
+                async def guard(conn: Any) -> None:
+                    checked = await reader.check(conn, operation="write", current=True)
+                    if (checked["activation_id"] != frozen_activation
+                            or checked["task_id"] != frozen_task):
+                        raise ServiceError("subagent_activation_closed", 409)
+
+                return await control_domain(
+                    self, actor, workspace_id, session_id, agent_id, action="interrupt",
+                    activation_id=frozen_activation, task_id=frozen_task, guard=guard,
+                )
+            if task["run_id"] is not None:
+                await self.runtime.cancel_delegate(task["run_id"])
         return {"agent_id": agent_id, "interrupted": True}
+
+    async def control_scoped(
+        self, actor: Any, workspace_id: str, session_id: str, agent_id: str, *,
+        action: Any, activation_id: str, task_id: str,
+        guard: Callable[..., Awaitable[None]],
+    ) -> dict[str, Any]:
+        from .scoped_control import control_domain
+
+        return await control_domain(
+            self, actor, workspace_id, session_id, agent_id, action=action,
+            activation_id=activation_id, task_id=task_id, guard=guard,
+        )
+
+    async def approval_reply_scoped(
+        self, actor: Any, workspace_id: str, session_id: str, agent_id: str,
+        run_id: str, request_id: str, reply: Any, *,
+        guard: Callable[..., Awaitable[None]],
+    ) -> dict[str, JsonValue]:
+        from krim_agent.contracts import ApprovalReply
+
+        self._enabled()
+        actor.member(workspace_id, approve=True)
+        if self.authorize_session is None:
+            raise ServiceError("permission_denied", 403)
+        await self.authorize_session(actor, workspace_id, session_id, write=False)
+        parsed = reply if isinstance(reply, ApprovalReply) else ApprovalReply.model_validate(reply)
+
+        async def checked(conn: Any, *, replay: bool = False) -> None:
+            actor.member(workspace_id, approve=True)
+            await guard(conn, replay=replay)
+            found = await conn.scalar(select(subagent_child_runs.c.run_id).where(
+                subagent_child_runs.c.run_id == run_id,
+                subagent_child_runs.c.agent_id == agent_id,
+                subagent_child_runs.c.owner_session_id == session_id,
+            ))
+            if found is None:
+                raise ServiceError("not_found", 404)
+
+        return cast(dict[str, JsonValue], await self.runtime.reply_approval(
+            run_id, request_id, parsed, guard=checked,
+        ))
 
     async def approval_reply(
         self,

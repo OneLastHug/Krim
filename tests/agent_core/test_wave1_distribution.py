@@ -7,8 +7,10 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def test_wave1_modules_are_explicitly_shipped():
+    from scripts.verify_distribution import distribution_contract
+
     project = tomllib.loads((ROOT / "pyproject.toml").read_text())
-    shipped = set(project["tool"]["hatch"]["build"]["targets"]["wheel"]["only-include"])
+    shipped = set(distribution_contract(ROOT)["wheel_files"])
     required = {
         "sandbox/ports.py", "sandbox/port_adapters.py", "sandbox/transfer_store.py",
         "sandbox/archive_io.py", "sandbox/edit_models.py", "sandbox/file_editing.py",

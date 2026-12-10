@@ -95,6 +95,96 @@ class DockerCLI:
         return Reply(process.returncode or 0, stdout.decode("utf-8", "strict"),
                      stderr.decode("utf-8", "replace"))
 
+    async def run_with_input(
+        self,
+        args: tuple[str, ...],
+        stdin_bytes: bytes,
+        *,
+        timeout_seconds: float = 20.0,
+    ) -> Reply:
+        task = asyncio.create_task(self._run_with_input(args, stdin_bytes, timeout_seconds))
+        cancelled = False
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                cancelled = True
+            except BaseException:
+                break
+        if cancelled:
+            if not task.cancelled():
+                task.exception()
+            raise asyncio.CancelledError
+        return task.result()
+
+    async def _run_with_input(
+        self,
+        args: tuple[str, ...],
+        stdin_bytes: bytes,
+        timeout_seconds: float,
+    ) -> Reply:
+        process = await asyncio.create_subprocess_exec(
+            *self.prefix, *args,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env={"PATH": "/usr/bin:/bin", "HOME": "/nonexistent", "LC_ALL": "C"},
+        )
+
+        async def finish() -> tuple[bytes, bytes]:
+            size = 0
+
+            async def write_stdin() -> None:
+                assert process.stdin is not None
+                try:
+                    process.stdin.write(stdin_bytes)
+                    await process.stdin.drain()
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                finally:
+                    try:
+                        process.stdin.close()
+                        await process.stdin.wait_closed()
+                    except OSError:
+                        pass
+
+            async def read(stream: asyncio.StreamReader | None) -> bytes:
+                nonlocal size
+                assert stream is not None
+                chunks = []
+                while chunk := await stream.read(65536):
+                    size += len(chunk)
+                    if size > 4 * 1024 * 1024:
+                        raise EnvironmentError("daemon_reply_too_large")
+                    chunks.append(chunk)
+                return b"".join(chunks)
+
+            writer_task = asyncio.create_task(write_stdin())
+            readers = [
+                asyncio.create_task(read(process.stdout)),
+                asyncio.create_task(read(process.stderr)),
+            ]
+            try:
+                async with asyncio.timeout(timeout_seconds):
+                    stdout, stderr = await asyncio.gather(*readers)
+                    await writer_task
+                    await process.wait()
+                    return stdout, stderr
+            except BaseException:
+                if process.returncode is None:
+                    process.kill()
+                await process.wait()
+                raise
+            finally:
+                for task in (writer_task, *readers):
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(writer_task, *readers, return_exceptions=True)
+
+        stdout, stderr = await finish()
+        return Reply(process.returncode or 0, stdout.decode("utf-8", "strict"),
+                     stderr.decode("utf-8", "replace"))
+
 
 def tmpfs(record: RuntimeSpec) -> dict[str, str]:
     if not record.legacy_profile:

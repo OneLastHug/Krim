@@ -35,6 +35,8 @@ uv run --frozen python -m krim_agent serve --config krim.yaml
 
 主配置的模型、访问令牌和 MCP 凭据通过显式 `env:` 引用接入，程序不会自动读取 `.env`。账号可在设置中的「接入与模型」保存网关、模型目录和默认选择，聊天底栏支持模型及推理档位切换，对应接口为 `/v2/me/model-gateways`。供应商编辑器可从当前填写的端点获取模型列表，搜索并批量添加，保存前只保留草稿；未开放 `/models` 的端点仍可手动填写模型 ID。推理参数提供完整 effort、thinking 开关与组合预设，可逐档修改并查看实际请求参数；最大输出提供快捷值与手动输入。供应商密钥使用已有保险库加密保存（需配置 `tools.personal_mcp_key_file`），也可通过 API 的 `api_key_env` 引用宿主环境变量。`environment.sandbox` 和 `environment.development` 分别配置对应宿主环境；未配置工具时不添加演示工具。
 
+保险库主密钥文件应由服务账号持有、权限设为 `0600`，放在发布目录之外，并在后续部署中保留和安全备份。模型列表探测可临时使用草稿密钥；保存密钥需要已配置的保险库。保险库未配置时返回 `secret_vault_unconfigured`，加解密失败时返回 `secret_vault_unavailable`，两者均为服务端 `503` 错误，页面会提示联系管理员处理。
+
 HTTP 模型接入使用 Vercel Labs Python AI SDK `ai[openai]`，固定为 `0.9.0`，支持 Chat Completions 与 Responses 协议，直连主配置中的兼容端点。模型协议与流式事件由 SDK 处理；Krim 校验完整响应、工具参数和调用批次，再派发工具。默认调度宽度为 8；累计步骤、工具调用、输出、事件和运行时长未配置时不设应用层限额。
 
 ## 工作流

@@ -40,8 +40,15 @@ class ToolSearchInput(StrictModel):
     names: tuple[str, ...] = ()
     handles: tuple[str, ...] = ()
     cursor: str | None = None
-    limit: int = Field(default=20, ge=1, le=100)
-    activate: bool = True
+    limit: int = Field(default=10, ge=1, le=25)
+    activate: bool | None = Field(
+        default=None,
+        description=(
+            "是否激活命中的工具并返回完整 input_schema。"
+            "未指定时：仅按 query 浏览默认为 false（只返回精简名称/句柄/摘要），"
+            "显式指定 names 或 handles 时默认为 true。"
+        ),
+    )
 
     @field_validator("names", "handles", mode="before")
     @classmethod
@@ -179,19 +186,23 @@ class ToolCatalogService:
             if offset > len(matches):
                 raise ServiceError("invalid_cursor", 422)
         page = matches[offset : offset + body.limit]
-        if body.activate:
+        effective_activate = body.activate if body.activate is not None else bool(requested)
+        if effective_activate:
             self.activate(scope, (self._handle(spec.name) for spec in page))
         results: list[JsonValue] = []
         for spec in page:
+            description = spec.description
+            if not effective_activate and len(description) > 240:
+                description = description[:239] + "…"
             entry: dict[str, JsonValue] = {
                 "name": spec.name,
-                "description": spec.description,
+                "description": description,
                 "handle": self._handle(spec.name),
                 "schema_fingerprint": self._hashes[spec.name],
                 "risk": spec.risk,
                 "source": spec.source.descriptor() if spec.source is not None else None,
             }
-            if body.activate:
+            if effective_activate:
                 entry["input_schema"] = spec.parameters.model_json_schema()
             results.append(entry)
         next_offset = offset + len(page)
@@ -200,7 +211,7 @@ class ToolCatalogService:
             "tools": results,
             "next_cursor": f"{search_hash}:{next_offset}" if next_offset < len(matches) else None,
             "total": len(matches),
-            "activated": body.activate,
+            "activated": effective_activate,
         }
 
     def bundle(self, resolve: SessionScopeResolver) -> ToolBundle:
@@ -230,9 +241,11 @@ class ToolCatalogService:
                     capability="session_read",
                     scoped_executor=execute,
                     description=(
-                        "搜索当前会话已授权的工具目录；按名称或关键词分页查找。"
-                        "activate=true 返回输入schema并为后续请求启用这些工具。"
-                        "句柄绑定当前schema，发现工具不会绕过其审批。"
+                        "搜索当前会话已授权的工具目录；按名称或关键词分页查找"
+                        "（默认每页10条，上限25条）。仅按 query 浏览时默认 activate=false，"
+                        "只返回精简名称/句柄/摘要；传 names/handles 或显式 activate=true "
+                        "才返回输入 schema 并为后续请求启用对应工具。"
+                        "句柄绑定当前 schema，发现工具不会绕过其审批。"
                     ),
                 ),
             ),

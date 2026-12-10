@@ -27,10 +27,11 @@ from krim_agent.contracts import ServiceError, encoded, fingerprint
 from krim_agent.storage.models import run_events
 from krim_agent.storage.subagent_models import subagent_members, subagent_tasks
 from krim_agent.tools.core import Invocation
+from krim_agent.workspace_isolation.evidence import patch_from_event as _patch_from_event
 
 from .errors import SubagentError
 from .types import TERMINAL_TASK_STATUS
-from .workspace import WorkspaceAssignment, WorkspaceBaseline, WorkspaceIsolation, WorkspacePatch
+from .workspace import WorkspaceAssignment, WorkspaceBaseline, WorkspaceIsolation
 
 if TYPE_CHECKING:
     from .service import Caller
@@ -44,30 +45,6 @@ def _event_ids(invocation: Invocation, task_id: str) -> tuple[str, str]:
         {"run": invocation.run_id, "call": invocation.call_id, "task": task_id}
     )
     return INTENT_PREFIX + digest, RESULT_PREFIX + digest
-
-
-def _patch_from_event(payload: dict[str, Any]) -> WorkspacePatch:
-    nested = payload.get("patch")
-    data = nested if isinstance(nested, dict) else payload
-    # process 事件键 patch_fingerprint；WorkspacePatch.model_dump 键 fingerprint。
-    fingerprint_value = data.get("patch_fingerprint") or data.get("fingerprint")
-    for field in ("baseline_fingerprint", "source_project_id", "directory"):
-        if not isinstance(data.get(field), str) or not data[field]:
-            raise ServiceError("facts_corrupt")
-    if not isinstance(fingerprint_value, str) or not fingerprint_value:
-        raise ServiceError("facts_corrupt")
-    return WorkspacePatch(
-        mode=data.get("mode") or "isolated_write",
-        source_project_id=str(data["source_project_id"]),
-        workspace_project_id=str(data.get("workspace_project_id") or data["source_project_id"]),
-        directory=str(data["directory"]),
-        input_version=int(data.get("input_version") or 1),
-        baseline_fingerprint=str(data["baseline_fingerprint"]),
-        changes=(),
-        truncated=bool(data.get("truncated")),
-        created_at=float(data.get("created_at") or 0.0),
-        fingerprint=fingerprint_value,
-    )
 
 
 async def root_merge(
@@ -213,6 +190,9 @@ async def root_merge(
         "task_id": target_task_id,
         "child_run_id": str(task["run_id"]),
     }
+    conflicts = getattr(outcome, "conflicts", ())
+    if conflicts:
+        result_data["conflicts"] = list(conflicts)
     await store.append(run_id, "workspace_integrated", result_data, event_id=result_id)
     return receipt(result_data, replayed=False)
 

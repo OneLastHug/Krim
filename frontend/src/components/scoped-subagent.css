@@ -1,0 +1,146 @@
+/* Scoped Subagent Nested Dialog — Aligned with Collaboration Modal Chrome */
+.scoped-child-backdrop[data-slot="dialog-overlay"] {
+  z-index: 60;
+  background: var(--overlay, rgb(0 0 0 / 38%));
+}
+
+.scoped-child-dialog.dev-dialog[data-slot="dialog-content"] {
+  z-index: 61;
+  width: min(720px, calc(100vw - 24px));
+  max-width: calc(100vw - 24px);
+  height: min(820px, calc(100dvh - 28px));
+  max-height: calc(100dvh - 28px);
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+  gap: 0;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--background);
+  color: var(--foreground);
+  box-shadow: var(--collab-shadow-dialog, 0 20px 54px rgb(0 0 0 / 24%));
+  overflow: hidden;
+}
+
+.scoped-child-compact.scoped-child-dialog.dev-dialog[data-slot="dialog-content"] {
+  height: auto;
+  width: min(520px, calc(100vw - 24px));
+}
+
+.scoped-child-dialog > [data-slot="dialog-header"] {
+  flex: 0 0 auto;
+  padding: 16px 48px 14px 20px;
+  border-bottom: 1px solid var(--border);
+}
+
+.scoped-child-dialog > [data-slot="dialog-close"] {
+  top: 10px;
+  right: 10px;
+  width: 30px;
+  min-width: 30px !important;
+  height: 30px;
+  min-height: 30px !important;
+  border-radius: 7px;
+}
+
+.scoped-child-body {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 16px 20px;
+}
+
+.scoped-child-body.workbench-shell {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 0;
+  padding: 16px 20px;
+  overflow: hidden;
+  height: auto;
+  width: 100%;
+  background: transparent;
+}
+
+.scoped-child-body > .sa-metadata {
+  flex-shrink: 0;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--input-surface);
+}
+
+.scoped-child-body > .sa-agent-transcript {
+  min-height: 64px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--input-surface);
+}
+
+.scoped-run-select {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--muted-foreground);
+}
+
+.scoped-run-select select {
+  min-width: 0;
+  flex: 1;
+  max-width: 100%;
+  height: 34px;
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--input-surface);
+  color: var(--foreground);
+  font: inherit;
+}
+
+.scoped-run-select > span {
+  white-space: nowrap;
+}
+
+.scoped-child-footer {
+  flex: 0 0 auto;
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 12px 20px;
+  border-top: 1px solid var(--border);
+  background: color-mix(in srgb, var(--muted) 42%, var(--background));
+}
+
+.scoped-trace-spans {
+  min-width: 0;
+  overflow: auto;
+  margin-top: 10px;
+}
+
+.scoped-trace-spans pre {
+  max-width: 100%;
+  overflow: auto;
+}
+
+.scoped-child-body.scoped-trace-dialog,
+.scoped-child-body.sa-confirm {
+  min-height: 0;
+  overflow: auto;
+}
+
+.scoped-child-dialog .message-copy-feedback {
+  pointer-events: none;
+}
+
+@media (max-width: 560px) {
+  .scoped-child-dialog > [data-slot="dialog-header"],
+  .scoped-child-body,
+  .scoped-child-body.workbench-shell,
+  .scoped-child-footer {
+    padding-inline: 14px;
+  }
+}

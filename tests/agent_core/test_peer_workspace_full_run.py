@@ -43,7 +43,13 @@ class WriteOnce:
 
     async def stream(self, messages, tools):
         self.calls += 1
-        if any(message.role == "tool" for message in messages):
+        if {tool["name"] for tool in tools} <= {
+            "collab_work_mode_status", "collab_workspace_status", "collab_workspace_collect",
+            "collab_workspace_integrate", "collab_workspace_discard", "collab_workspace_action",
+            "ask_user",
+        }:
+            yield ModelText(text="Review complete; preserve the independent artifact")
+        elif any(message.role == "tool" for message in messages):
             yield ModelText(text="workspace write finished")
         else:
             yield ModelToolCall(id="peer-write", name="write", arguments={
@@ -109,12 +115,23 @@ async def _launch(world, delivery_id):
             await asyncio.sleep(0.02)
 
 
+async def _all_events(world, run_id):
+    events = []
+    cursor = 0
+    while True:
+        page = await world.app.service.events(run_id, from_seq=cursor)
+        events.extend(page)
+        if len(page) < 64:
+            return events
+        cursor = page[-1].seq + 1
+
+
 async def _approval_or_terminal(world, run_id):
     async with asyncio.timeout(60):
         while True:
             view = await world.app.service.get(run_id)
             if view.status == "awaiting":
-                events = await world.app.service.events(run_id)
+                events = await _all_events(world, run_id)
                 replies = {event.data.get("request_id") for event in events
                            if event.kind == "approval_reply"}
                 pending = [event.data for event in events if event.kind == "approval_request"
@@ -147,7 +164,7 @@ async def _finish_approvals(world, turn, *, prefix):
         while True:
             value = await _approval_or_terminal(world, turn.run_id)
             if not isinstance(value, dict):
-                events = await world.app.service.events(turn.run_id)
+                events = await _all_events(world, turn.run_id)
                 assert value.status == "completed", {
                     "run": value.model_dump(mode="json"),
                     "events": [(event.kind, event.data) for event in events][-15:],

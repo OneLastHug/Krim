@@ -28,6 +28,9 @@ from krim_agent.contracts import ServiceError, StrictModel
 from krim_agent.development.configuration import DevelopmentConfiguration
 from krim_agent.goals.continuation import ContinuationPolicy
 from krim_agent.mcp.types import MCPServerConfig
+from krim_agent.observation_diagnostics import ModelPricing, PricingTable
+from krim_agent.otel_exporter import LangfuseOtlpConfig
+from krim_agent.otel_mapper import RedactionLevel
 from krim_agent.providers.openai_compatible import OpenAICompatibleConfig
 from krim_agent.sandbox.configuration import SandboxConfiguration
 from krim_agent.security import AccessPolicy, Credential, Membership
@@ -95,6 +98,10 @@ class ExecutionConfiguration(StrictModel):
     context_max_bytes: int | None = Field(default=None, ge=256)
     context_max_messages: int | None = Field(default=None, ge=2)
     context_reserved_output_tokens: int | None = Field(default=None, ge=1)
+    context_compaction_trigger_tokens: int | None = Field(default=120_000, ge=1)
+    context_pruning_enabled: bool = True
+    context_pruning_keep_steps: int = Field(default=4, ge=0, le=32)
+    context_pruning_min_bytes: int = Field(default=2048, ge=256)
     context_counter: str = "approx-utf8/1"
     history_compaction: bool = True
     goal_continuation: GoalContinuationConfiguration = Field(
@@ -135,7 +142,51 @@ class ServerConfiguration(StrictModel):
 class EvaluationConfiguration(StrictModel):
     enabled: bool = False
     database: Path | None = None
+    workbench_enabled: bool = False
     automation_enabled: bool = False
+
+
+class _PricingEntrySection(StrictModel):
+    input_per_1m: float = Field(ge=0.0)
+    output_per_1m: float = Field(ge=0.0)
+    cached_input_per_1m: float | None = Field(default=None, ge=0.0)
+    cache_write_per_1m: float | None = Field(default=None, ge=0.0)
+    reasoning_per_1m: float | None = Field(default=None, ge=0.0)
+
+
+class _PricingSection(StrictModel):
+    version: str = Field(default="local-pricing/1", min_length=1, max_length=64)
+    models: dict[str, _PricingEntrySection] = Field(default_factory=dict)
+
+
+class _LangfuseSection(StrictModel):
+    enabled: bool = False
+    endpoint: str = Field(
+        default="http://127.0.0.1:3000/api/public/otel/v1/traces",
+        min_length=1,
+        max_length=2048,
+    )
+    public_key: SecretReference | None = None
+    secret_key: SecretReference | None = None
+    project_id: str | None = Field(default=None, min_length=1, max_length=128)
+    web_base_url: str | None = Field(default=None, min_length=1, max_length=2048)
+    redaction_level: RedactionLevel = "metadata_only"
+    service_name: str = Field(default="krim-agent", min_length=1, max_length=64)
+    timeout_seconds: float = Field(default=5.0, gt=0.0, le=60.0)
+    max_retries: int = Field(default=2, ge=0, le=5)
+    flush_interval_seconds: float = Field(default=2.0, gt=0.0, le=60.0)
+    max_queue_size: int = Field(default=256, ge=1, le=4096)
+
+
+class _ObservabilitySection(StrictModel):
+    pricing: _PricingSection | None = None
+    langfuse: _LangfuseSection | None = None
+
+
+@dataclass(frozen=True)
+class ObservabilityConfiguration:
+    pricing: PricingTable | None = None
+    langfuse: LangfuseOtlpConfig | None = None
 
 
 class _AccessSection(StrictModel):
@@ -193,6 +244,7 @@ class ServiceConfiguration:
     models: Mapping[str, OpenAICompatibleConfig] = field(default_factory=dict)
     subagents: SubagentsConfiguration = field(default_factory=SubagentsConfiguration)
     collaboration: CollaborationConfiguration = field(default_factory=CollaborationConfiguration)
+    observability: ObservabilityConfiguration = field(default_factory=ObservabilityConfiguration)
 
     @property
     def ready_for_execution(self) -> bool:
@@ -218,6 +270,7 @@ class _RootConfiguration(StrictModel):
     storage: StorageConfiguration = Field(default_factory=StorageConfiguration)
     server: ServerConfiguration = Field(default_factory=ServerConfiguration)
     evaluation: EvaluationConfiguration = Field(default_factory=EvaluationConfiguration)
+    observability: _ObservabilitySection = Field(default_factory=_ObservabilitySection)
     models: dict[str, ModelConfiguration] = Field(default_factory=dict)
     subagents: SubagentsConfiguration = Field(default_factory=SubagentsConfiguration)
     collaboration: CollaborationConfiguration = Field(default_factory=CollaborationConfiguration)
@@ -598,6 +651,7 @@ def load_configuration(
             gateway_display_name=root.access.gateway_display_name,
             product_eval_enabled=root.evaluation.enabled,
             product_eval_database=root.evaluation.database,
+            workbench_eval_enabled=root.evaluation.workbench_enabled,
             evaluation_automation_enabled=root.evaluation.automation_enabled,
             session_max_queued=execution.session_max_queued,
             session_max_open=execution.session_max_open,
@@ -607,9 +661,41 @@ def load_configuration(
             context_max_bytes=execution.context_max_bytes,
             context_max_messages=execution.context_max_messages,
             context_reserved_output_tokens=execution.context_reserved_output_tokens,
+            context_compaction_trigger_tokens=execution.context_compaction_trigger_tokens,
+            context_pruning_enabled=execution.context_pruning_enabled,
+            context_pruning_keep_steps=execution.context_pruning_keep_steps,
+            context_pruning_min_bytes=execution.context_pruning_min_bytes,
             context_counter=execution.context_counter,
             history_compaction=execution.history_compaction,
             development_history_compaction=execution.history_compaction,
+        )
+
+        observability_pricing: PricingTable | None = None
+        if root.observability.pricing is not None:
+            observability_pricing = PricingTable(
+                version=root.observability.pricing.version,
+                models=tuple(
+                    ModelPricing(
+                        model_pattern=pattern,
+                        input_per_1m=entry.input_per_1m,
+                        output_per_1m=entry.output_per_1m,
+                        cached_input_per_1m=entry.cached_input_per_1m,
+                        cache_write_per_1m=entry.cache_write_per_1m,
+                        reasoning_per_1m=entry.reasoning_per_1m,
+                    )
+                    for pattern, entry in root.observability.pricing.models.items()
+                ),
+            )
+        observability_langfuse: LangfuseOtlpConfig | None = None
+        if root.observability.langfuse is not None:
+            lf = root.observability.langfuse
+            lf_values = lf.model_dump(exclude={"public_key", "secret_key"})
+            lf_values["public_key"] = _resolve_secret(lf.public_key, environment) or SecretStr("")
+            lf_values["secret_key"] = _resolve_secret(lf.secret_key, environment) or SecretStr("")
+            observability_langfuse = LangfuseOtlpConfig.model_validate(lf_values)
+        observability_config = ObservabilityConfiguration(
+            pricing=observability_pricing,
+            langfuse=observability_langfuse,
         )
 
         # These refs are identifiers, not secret values. Re-parsing the raw YAML
@@ -638,6 +724,7 @@ def load_configuration(
             "storage": root.storage.model_dump(mode="json"),
             "server": root.server.model_dump(mode="json"),
             "evaluation": root.evaluation.model_dump(mode="json"),
+            "observability": root.observability.model_dump(mode="json"),
         }
         referenced = _secret_reference_names(snapshot)
         legacy = tuple(sorted((set(environment) & _LEGACY_SETTING_NAMES) - referenced))
@@ -659,6 +746,7 @@ def load_configuration(
             models=models,
             subagents=root.subagents,
             collaboration=root.collaboration,
+            observability=observability_config,
         )
     except ConfigurationError:
         raise

@@ -6,6 +6,7 @@ from sqlalchemy import (
     Column,
     Float,
     ForeignKey,
+    Index,
     Integer,
     String,
     Table,
@@ -43,6 +44,7 @@ access_keys = Table(
     Column("request_key", String(128), nullable=False),
     UniqueConstraint("token_digest"),
     UniqueConstraint("principal_id", "credential_version"),
+    Index("ix_access_keys_principal_status", "principal_id", "status"),
 )
 account_workspaces = Table(
     "account_workspaces",
@@ -71,6 +73,7 @@ account_events = Table(
     Column("result", JSON, nullable=False),
     Column("at", Float, nullable=False),
     UniqueConstraint("actor", "request_key"),
+    Index("ix_account_events_target_at", "target", "at"),
 )
 account_meta = Table(
     "account_meta",
@@ -89,3 +92,4 @@ ACCOUNT_TABLES = (
 )
 ACCOUNT_TABLE_NAMES = frozenset(table.name for table in ACCOUNT_TABLES)
 IDENTITY_META_ID = "identity"
+AVATARS_META_ID = "avatars"

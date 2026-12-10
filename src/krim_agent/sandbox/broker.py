@@ -488,6 +488,7 @@ async def serve(
     broker = StorageBroker(storage, state, image=image, catalog=catalog, allow_dev=allow_dev)
     gate = asyncio.Semaphore(8)
     dispatch_lock = asyncio.Lock()
+    read_gate = asyncio.Semaphore(8)
     checkpoint_gate = asyncio.Semaphore(2)
     handlers: set[asyncio.Task[Any]] = set()
     sockets = 0
@@ -523,6 +524,15 @@ async def serve(
                     if value["action"].startswith("checkpoint_"):
                         # Git维护只锁所属账号对象库，不能让一次repack堵住所有账号RPC。
                         async with checkpoint_gate:
+                            result = await settled(
+                                asyncio.to_thread(
+                                    broker.dispatch, value["action"], value["arguments"]
+                                )
+                            )
+                    elif value["action"] in {"list", "find", "search", "read"}:
+                        # Pure read-only filesystem operations run concurrently without
+                        # waiting behind unrelated project mutations.
+                        async with read_gate:
                             result = await settled(
                                 asyncio.to_thread(
                                     broker.dispatch, value["action"], value["arguments"]

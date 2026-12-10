@@ -35,14 +35,37 @@ from krim_agent.agent_sdk.host import CURRENT_OPERATION
 from krim_agent.contracts import ServiceError, ToolObservation, encoded, fingerprint, parse_json
 from krim_agent.development.contracts import OperationIdentity, OperationReceipt
 from krim_agent.runtime.sdk_execution import Parked
-from krim_agent.subagents.providers.process import PREPARE_WORKSPACE_SCRIPT
-from krim_agent.subagents.workspace import WorkspaceAssignment, WorkspaceLimits
+from krim_agent.subagents.providers.process import (
+    workspace_prepare_options,
+    workspace_prepare_script,
+)
 from krim_agent.tools.core import Invocation
+from krim_agent.workspace_isolation.evidence import (
+    BOOTSTRAP_RESULT_FORMAT as _RESULT_FORMAT,
+)
+from krim_agent.workspace_isolation.evidence import (
+    BOOTSTRAP_RESULT_KIND as _RESULT_KIND,
+)
+from krim_agent.workspace_isolation.evidence import (
+    bootstrap_result_value as _result_value,
+)
+from krim_agent.workspace_isolation.evidence import (
+    persisted_bootstrap_result as _persisted_result,
+)
+from krim_agent.workspace_isolation.evidence import (
+    verified_bootstrap_result as _verified_result,
+)
+from krim_agent.workspace_isolation.evidence import (
+    verify_bootstrap_evidence as _verify_result_evidence,
+)
+from krim_agent.workspace_isolation.models import (
+    WorkspaceAssignment,
+    WorkspaceBaseline,
+    WorkspaceLimits,
+)
 
 POLL_CAP_SECONDS = 120.0
 POLL_INTERVAL_SECONDS = 0.1
-_RESULT_KIND = "bootstrap_result"
-_RESULT_FORMAT = "isolated-bootstrap-result/1"
 
 
 async def _prior_prepared(
@@ -101,43 +124,10 @@ def bootstrap_command(directory: str, limits: dict[str, Any]) -> str:
         raise ServiceError("invalid_input", 422)
     return " ".join((
         "exec /usr/bin/python3 -I -c",
-        shlex.quote(PREPARE_WORKSPACE_SCRIPT),
+        shlex.quote(workspace_prepare_script(limits)),
         shlex.quote(directory),
         shlex.quote(encoded(limits)),
     ))
-
-
-def _manifest_from(output: Any) -> dict[str, Any] | None:
-    """The bootstrap's last JSON manifest line, mirroring the process reader."""
-    if not isinstance(output, dict) or not isinstance(output.get("text"), str):
-        return None
-    for line in reversed(output["text"].splitlines()):
-        candidate = line.strip()
-        if not candidate.startswith("{"):
-            continue
-        try:
-            parsed = parse_json(candidate)
-        except ValueError:
-            continue
-        if isinstance(parsed, dict) and parsed.get("mode") in {"worktree", "copy"}:
-            return cast(dict[str, Any], parsed)
-    return None
-
-
-def _verified_result(value: Any) -> dict[str, Any]:
-    """Exit-0, untruncated, manifest-bearing result of one bootstrap shell."""
-    if not isinstance(value, dict):
-        raise ServiceError("subagent_capability")
-    manifest = _manifest_from(value.get("output"))
-    if (
-        value.get("state") != "exited"
-        or value.get("exit_code") != 0
-        or manifest is None
-        or manifest.get("truncated") is True
-    ):
-        # 副本不完整就不能宣称隔离成功（与 process provider 同一门槛）。
-        raise ServiceError("subagent_capability")
-    return manifest
 
 
 async def _invoke_read(
@@ -263,6 +253,8 @@ async def prepare_isolated_workspace(
     task_id: str,
     check: Any = lambda: None,
     limits: WorkspaceLimits | None = None,
+    baseline: WorkspaceBaseline | None = None,
+    child_workspace: Any = None,
 ) -> None:
     """Materialize ``assignment.directory`` once, before any model sampling.
 
@@ -287,9 +279,14 @@ async def prepare_isolated_workspace(
             raise ServiceError("workspace_unavailable", 503) from None
         if probe.scoped_executor is None or probe.capability != "read":
             raise ServiceError("workspace_unavailable", 503)
-    bounds: dict[str, Any] = (limits or WorkspaceLimits()).copy_bounds()
+    bounds = workspace_prepare_options(
+        assignment, baseline, limits, child_workspace=child_workspace,
+    )
     prior = await _prior_prepared(store, run_id, assignment, ownership, environment)
-    if prior is not None:
+    if prior is not None and getattr(assignment, "baseline_source", None) is None:
+        # Legacy directory migration needs prior evidence in its command.
+        # Versioned markers already bind the exact frozen snapshot; including
+        # an optional prior receipt would change the approved command digest.
         bounds["prior_prepared"] = prior
     invocation = Invocation(
         run_id=run_id,
@@ -508,10 +505,6 @@ async def _verify_completed_receipt(
     return _verified_result(observed.value)
 
 
-def _result_value(output: dict[str, Any]) -> dict[str, Any]:
-    return {"state": "exited", "exit_code": 0, "output": output}
-
-
 def _bootstrap_result_evidence(
     identity: OperationIdentity, process_id: str, value: dict[str, Any],
 ) -> dict[str, Any]:
@@ -533,101 +526,6 @@ def _bootstrap_result_evidence(
         "complete": True,
         "result_fingerprint": fingerprint(_result_value(output)),
     }
-
-
-def _persisted_result(
-    events: Any, receipt: OperationReceipt,
-) -> dict[str, Any] | None:
-    """Return the single full-result event for this bootstrap, if any."""
-    found: list[dict[str, Any]] = []
-    for event in events:
-        if event.kind != _RESULT_KIND:
-            continue
-        data = event.data
-        if not isinstance(data, dict):
-            raise ServiceError("facts_corrupt")
-        if (
-            data.get("operation_id") != receipt.identity.operation_id
-            or data.get("call_id") != receipt.identity.call_id
-        ):
-            raise ServiceError("facts_corrupt")
-        found.append(data)
-    if not found:
-        return None
-    first = found[0]
-    if any(item != first for item in found[1:]):
-        raise ServiceError("facts_corrupt")
-    return first
-
-
-def _initial_bootstrap_end(events: Any, call_id: str) -> Any:
-    ends = [
-        item for item in events
-        if item.kind == "tool_end" and item.data.get("call_id") == call_id
-    ]
-    return ends[-1] if ends else None
-
-
-def _verify_result_evidence(
-    evidence: dict[str, Any], receipt: OperationReceipt, events: Any,
-) -> dict[str, Any]:
-    """Verify full-result evidence against the operation, handle and output."""
-    identity = receipt.identity
-    if (
-        evidence.get("format") != _RESULT_FORMAT
-        or evidence.get("operation_id") != identity.operation_id
-        or evidence.get("call_id") != identity.call_id
-        or evidence.get("request_digest") != identity.request_digest
-        or evidence.get("environment") != identity.environment.model_dump(mode="json")
-        or evidence.get("ownership") != identity.ownership.model_dump(mode="json")
-        or evidence.get("complete") is not True
-        or evidence.get("state") != "exited"
-        or type(evidence.get("exit_code")) is not int
-        or evidence.get("exit_code") != 0
-    ):
-        raise ServiceError("facts_corrupt")
-    process_id = evidence.get("process_id")
-    output = evidence.get("output")
-    if (
-        not isinstance(process_id, str) or not process_id
-        or not isinstance(output, dict)
-        or output.get("eof") is not True
-        or output.get("truncated") is not False
-        or not isinstance(output.get("text"), str)
-    ):
-        raise ServiceError("facts_corrupt")
-    value = _result_value(output)
-    manifest = _verified_result(value)
-    if evidence.get("result_fingerprint") != fingerprint(value):
-        raise ServiceError("facts_corrupt")
-    end = _initial_bootstrap_end(events, identity.call_id)
-    if end is None:
-        raise ServiceError("facts_corrupt")
-    observed = ToolObservation.model_validate(end.data)
-    if (
-        observed.call_id != identity.call_id
-        or observed.name != "shell"
-        or observed.status != "ok"
-        or observed.result_available is not True
-        or not isinstance(observed.value, dict)
-    ):
-        raise ServiceError("facts_corrupt")
-    handle = observed.value
-    if handle.get("state") == "exited":
-        # A synchronous shell must match this full result exactly.
-        if handle != value:
-            raise ServiceError("facts_corrupt")
-    elif (
-        handle.get("state") not in {"accepted", "running"}
-        or handle.get("process_id") != process_id
-    ):
-        raise ServiceError("facts_corrupt")
-    # Bind optional handle identity fields when the real handle carries them;
-    # never invent a stronger requirement for a response that omits a field.
-    for key in ("environment", "ownership"):
-        if key in handle and handle[key] != evidence.get(key):
-            raise ServiceError("facts_corrupt")
-    return manifest
 
 
 async def _recover_completed_from_evidence(

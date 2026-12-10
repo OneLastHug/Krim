@@ -13,6 +13,20 @@ const labels: Record<ToolState, string> = {
   denied: "已拒绝", failed: "失败", cancelled: "已取消", unknown: "结果未确认",
 };
 
+function AutomaticReview({ value }: { value: ToolPresentation["automaticReview"] }) {
+  if (!value) return null;
+  const reasons: Record<string, string> = { routine: "常规项目操作", scope: "操作范围需要确认", destructive: "涉及破坏性修改", network: "涉及网络操作", credentials: "涉及凭据", uncertain: "影响尚不明确", review_unavailable: "评估模型暂不可用", review_timeout: "评估超时", review_interrupted: "之前的评估结果未确认", review_limit: "已达到本轮评估次数上限", invalid_review: "评估结果无效" };
+  return <p className="detail-empty" role="status">{value.state === "pending" ? "正在进行模型操作评估" : value.state === "allow" ? "模型评估允许自动执行" : "模型评估转人工确认"}{value.reason && ` · ${reasons[value.reason] ?? "需要确认"}`}{value.model && ` · ${value.model}`}{value.tokens !== undefined && ` · 评估用量 ${value.tokens} tokens`}</p>;
+}
+
+function PolicyDecision({ tool }: { tool: ToolPresentation }) {
+  const value = tool.executionPolicy;
+  if (!value || value.source === "model") return null;
+  if (value.decision === "ask" && !["approval", "preparing", "running"].includes(tool.state)) return null;
+  const sources: Record<string, string> = { scope_rule: "按只读或会话规则执行", bypass: "按当前会话权限免确认执行", human_session_rule: "按已批准的会话规则执行", workspace_preparation: "平台准备步骤已核验", project_rule: "按项目修改规则执行", version_rule: "按版本查询规则执行", manual_confirmation: "需要人工确认", state_changed: "状态已变化，需要重新确认" };
+  return <p className="detail-empty">{value.decision === "deny" ? "执行策略拒绝此操作" : sources[value.source] ?? "已按执行策略检查"}</p>;
+}
+
 function valueText(value: unknown) {
   try { return JSON.stringify(value, null, 2) ?? "未提供"; }
   catch { return "内容暂时无法显示"; }
@@ -64,6 +78,8 @@ export function ToolCallCard({ tool, canApprove, canAllowSession = false, busy, 
   if (tool.approval) return <section className="approval chat-approval" data-request-id={tool.approval.request_id} data-risk={tool.risk === "write" ? "write" : tool.risk === "read" ? "read" : "unknown"} aria-label="等待审批">
     <div className="approval-title"><Shield aria-hidden="true" /><strong data-ui-data>{toolName}</strong><span>等待审批</span></div>
     <ToolProvenance value={{ source: tool.source, risk: tool.risk ?? "unknown" }} />
+    <AutomaticReview value={tool.automaticReview}/>
+    <PolicyDecision tool={tool}/>
     {tool.approval.expires_at !== null && <ApprovalTime expiresAt={tool.approval.expires_at} />}
     <pre data-ui-data className="approval-arguments" tabIndex={0} aria-label={`${toolName} 的调用参数`}>{valueText(tool.approval.arguments)}</pre>
     {canAllowSession && <div className="approval-scope"><label htmlFor={scopeId}>允许范围</label>
@@ -82,6 +98,8 @@ export function ToolCallCard({ tool, canApprove, canAllowSession = false, busy, 
   return <details className="chat-tool" data-state={tool.state} data-call-id={tool.callId ?? tool.providerCallId}>
     <summary onClick={event => { if (!(event.currentTarget.parentElement as HTMLDetailsElement).open) onInspect(); }}><ChevronRight className="chat-tool-chevron" aria-hidden="true" />{tool.state === "running" ? <LoaderCircle className="chat-tool-spinner" aria-hidden="true" /> : <Icon aria-hidden="true" />}<span className="chat-tool-name" data-ui-data>{toolName}</span>{summary && <span className="chat-tool-target" title={summary}>{summary}</span>}<span className="chat-tool-meta">{tool.code === "approval_expired" ? "审批已过期" : labels[tool.state]}</span></summary>
     <div className="chat-tool-body">
+      <AutomaticReview value={tool.automaticReview}/>
+      <PolicyDecision tool={tool}/>
       <div className="chat-tool-bar"><span>{tool.source || tool.risk ? <ToolProvenance value={{ source: tool.source, risk: tool.risk }} /> : "来源未提供"}</span><Button variant="ghost" size="sm" className="g-info-link" aria-pressed={raw} onClick={() => setRaw(value => !value)}>{raw ? "查看格式化摘要" : "查看原始 JSON"}</Button></div>
       {raw ? <pre className="chat-tool-output" data-ui-data tabIndex={0}>{valueText({ name: tool.name, arguments: tool.arguments, output: tool.resultAvailable ? tool.result : undefined })}</pre> : tool.resultAvailable ? <pre className="chat-tool-output" data-ui-data tabIndex={0}>{formatToolValue(tool.result)}</pre> : <p className="detail-empty">{missingResult(tool)}</p>}
       {agentId && onOpenSubagent && <Button variant="ghost" size="sm" className="sa-open-agent" onClick={() => onOpenSubagent(agentId)}>查看子代理<ArrowUpRight aria-hidden="true"/></Button>}

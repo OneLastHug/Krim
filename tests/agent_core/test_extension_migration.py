@@ -139,6 +139,20 @@ HISTORICAL_TABLES[27] = HISTORICAL_TABLES[26] | {
     "collab_peer_workspace_selections", "collab_peer_workspace_preparations",
     "collab_peer_workspace_artifacts", "collab_peer_workspace_actions",
 }
+HISTORICAL_TABLES[28] = HISTORICAL_TABLES[27] | {
+    "child_interaction_modes", "collab_execution_continuations",
+}
+HISTORICAL_TABLES[29] = HISTORICAL_TABLES[28] | {
+    "session_origins", "collab_project_changes",
+}
+HISTORICAL_TABLES[30] = HISTORICAL_TABLES[29]
+HISTORICAL_TABLES[31] = HISTORICAL_TABLES[30] | {
+    "dependency_settings",
+    "dependency_setting_requests",
+    "dependency_preparations",
+    "dependency_entrypoints",
+}
+HISTORICAL_TABLES[32] = HISTORICAL_TABLES[31]
 
 
 def downgrade_to_version(path, version):

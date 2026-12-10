@@ -31,6 +31,18 @@ uv run --frozen python -m krim_agent serve-development --config /etc/krim/krim.y
 
 `serve-development` 还要求 `environment.development` 已配置。只读本地命令也通过 `--config` 获取数据库位置；远程 `--url` 命令不读取本地服务配置。旧环境变量如 `KRIM_AGENT_PROVIDER` 不会覆盖 YAML，CLI 只报告被忽略变量的名称。
 
+## Agent 会话
+
+本地 Agent 协作默认启用，可以创建角色与群聊/私聊会话。`model: null` 时仍可管理角色和会话；执行消息需要配置模型。外部消息渠道默认关闭，需单独配置和授权。
+
+```yaml
+collaboration:
+  enabled: true
+  channels_enabled: false
+```
+
+已有配置如果显式写了 `collaboration.enabled: false`，服务会继续保持关闭；需要使用 Agent 时将其改为 `true`，然后重启服务。省略该段使用默认值。
+
 ## 一次性迁移
 
 迁移器把旧 `.env` 和显式给出的旧 JSON 配置合并成单个 YAML。它只解析简单 `KEY=VALUE` 行，不执行 shell，也不复制或输出密钥值；旧访问策略内的令牌会替换为待配置的环境变量引用。发现开发执行预算冲突时不会自动选边，先处理报告的冲突再重新运行：

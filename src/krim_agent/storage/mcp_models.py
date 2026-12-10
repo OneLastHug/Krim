@@ -1,11 +1,11 @@
 """Per-account MCP endpoints and immutable session/turn selections."""
 
 from sqlalchemy import (
+    JSON,
     Column,
     Float,
     ForeignKey,
     Integer,
-    JSON,
     String,
     Table,
     UniqueConstraint,

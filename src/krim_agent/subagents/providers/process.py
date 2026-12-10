@@ -51,6 +51,7 @@ from krim_agent.runtime.engine import AgentLoop
 from krim_agent.runtime.sdk_execution import Parked, SDKExecutionPolicy
 from krim_agent.sandbox.command import SandboxCommand
 from krim_agent.subagents.errors import SubagentError
+from krim_agent.subagents.parent_snapshot import PARENT_SNAPSHOT_COMMAND, parent_snapshot_identity
 from krim_agent.subagents.providers.base import ProviderCapabilities
 from krim_agent.subagents.types import StartTask
 from krim_agent.subagents.workspace import (
@@ -62,6 +63,7 @@ from krim_agent.subagents.workspace import (
     WorkspaceMode,
     validate_assignment,
 )
+from krim_agent.subagents.workspace_bootstrap import PREPARE_WORKSPACE_V2_COMMAND
 from krim_agent.tools.core import Invocation
 from krim_agent.tools.executor import Admission, ToolContext, ToolExecutor
 
@@ -197,6 +199,51 @@ if not truncated and skipped == 0:
     os.replace(marker + ".tmp", marker)
 print(json.dumps(manifest))
 """
+
+def workspace_prepare_options(
+    assignment: WorkspaceAssignment, baseline: WorkspaceBaseline | None,
+    limits: WorkspaceLimits | None = None, *, child_workspace: Any = None,
+) -> dict[str, Any]:
+    """Render only already-frozen preparation facts; no model-provided roots."""
+    result: dict[str, Any] = (limits or WorkspaceLimits()).copy_bounds()
+    source = getattr(assignment, "baseline_source", None)
+    if source is None:
+        return result
+    if (baseline is None or getattr(baseline, "baseline_source", None) != source
+            or baseline.fingerprint != assignment.baseline_fingerprint
+            or getattr(assignment, "source_view_id", None)
+            != getattr(baseline, "source_view_id", None)):
+        raise ServiceError("input_revision_conflict")
+    result.update({
+        "baseline_source": source, "expected_head": baseline.head,
+        "project_id": baseline.project_id, "input_version": baseline.input_version,
+        "baseline_fingerprint": baseline.fingerprint,
+        "source_view_id": getattr(baseline, "source_view_id", None),
+    })
+    if source == "parent_snapshot":
+        if (child_workspace is None or child_workspace.assignment != assignment
+                or child_workspace.baseline != baseline
+                or child_workspace.assignment.mode != "isolated_write"
+                or child_workspace.source_view.id != baseline.source_view_id
+                or child_workspace.target_view.directory != assignment.directory):
+            raise ServiceError("workspace_contract_required")
+        result.update({
+            "source_directory": child_workspace.source_view.directory,
+            "child_workspace_identity": parent_snapshot_identity(child_workspace),
+            "max_snapshot_files": min(100000, max(2000, len(baseline.manifest) + 2000)),
+            "max_snapshot_file_bytes": (limits or WorkspaceLimits()).max_copy_file_bytes,
+        })
+    return result
+
+
+def workspace_prepare_script(options: dict[str, Any]) -> str:
+    """Keep legacy frozen requests on their original preparation semantics."""
+    if options.get("baseline_source") == "parent_snapshot":
+        return PARENT_SNAPSHOT_COMMAND
+    if options.get("baseline_source") is not None:
+        return PREPARE_WORKSPACE_V2_COMMAND
+    return PREPARE_WORKSPACE_SCRIPT
+
 
 # 工作目录约束：worker 进程以隔离目录为 cwd 启动（plan §9.2）。包装脚本
 # 与目标目录一起作为 argv 元素传入沙箱，绝不经过 shell。cwd 约束不是安全
@@ -388,7 +435,7 @@ class SandboxExecutionPort(Protocol):
     async def project_generation(self) -> int: ...
 
     async def prepare_workspace(
-        self, project_id: str, directory: str, *, limits: dict[str, int]
+        self, project_id: str, directory: str, *, limits: dict[str, Any]
     ) -> dict[str, Any]: ...
 
 
@@ -640,7 +687,7 @@ class ExecutorSandboxPort:
         return None
 
     async def prepare_workspace(
-        self, project_id: str, directory: str, *, limits: dict[str, int]
+        self, project_id: str, directory: str, *, limits: dict[str, Any]
     ) -> dict[str, Any]:
         """Materialize the isolated copy with one approved in-sandbox command.
 
@@ -658,7 +705,7 @@ class ExecutorSandboxPort:
                 project_id=project_id,
                 expected_generation=generation,
                 program="python",
-                argv=["-c", PREPARE_WORKSPACE_SCRIPT, directory, encoded(limits)],
+                argv=["-c", workspace_prepare_script(limits), directory, encoded(limits)],
                 wall_seconds=50,
             )
         except ValueError:
@@ -1065,15 +1112,15 @@ class ProcessAgentLoop(AgentLoop):
         replies: Mapping[str, bool] = {}
         if resume is not None:
             checkpoint = resume.checkpoint
-            state = checkpoint.get("process") if isinstance(checkpoint, dict) else None
+            saved_process = checkpoint.get("process") if isinstance(checkpoint, dict) else None
             if (
                 fingerprint(checkpoint) != resume.fingerprint
                 or checkpoint.get("format") != "sdk-host-v2"
                 or checkpoint.get("run_id") != run_id
-                or not isinstance(state, dict)
+                or not isinstance(saved_process, dict)
             ):
                 raise ServiceError("facts_corrupt")
-            completed = frozenset(str(item) for item in state.get("completed", ()))
+            completed = frozenset(str(item) for item in saved_process.get("completed", ()))
             replies = resume.replies
         if execution_budget is None:
             timeout = self.settings.run_timeout
@@ -1126,8 +1173,21 @@ class ProcessAgentLoop(AgentLoop):
             # git worktree 优先、有界拷贝兜底、含未提交改动），不在 spawn
             # 工具里绕过 registry 直接改沙箱（plan §9.2）。
             if directory is not None and "workspace-prepare" not in labels:
+                frozen_baseline = None
+                if (assignment is not None
+                        and getattr(assignment, "baseline_source", None) is not None):
+                    baseline_source = self._baseline_source or getattr(
+                        self.sandbox, "workspace_baseline", None,
+                    )
+                    if baseline_source is None:
+                        raise ServiceError("workspace_contract_required")
+                    frozen_baseline = await baseline_source(run_id)
+                    check()
+                assert assignment is not None
                 prepared = await port.prepare_workspace(
-                    project_id, directory, limits=self._workspace_limits.copy_bounds(),
+                    project_id, directory, limits=workspace_prepare_options(
+                        assignment, frozen_baseline, self._workspace_limits,
+                    ),
                 )
                 labels.add("workspace-prepare")
                 if prepared.get("truncated") is True:

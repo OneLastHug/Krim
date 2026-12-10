@@ -225,8 +225,7 @@ class ExtensionService:
         self, actor: PrincipalContext, operation: Callable[[AsyncConnection], Awaitable[T]]
     ) -> T:
         self.actor(actor)
-        async with self.store.lock, self.store.engine.begin() as conn:
-            result = await operation(conn)
+        result = await self.store.read(operation)
         self.actor(actor)
         return result
 

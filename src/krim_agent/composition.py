@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-import shutil
-from collections.abc import Mapping
-from copy import deepcopy
-from dataclasses import dataclass, field, replace
+from collections.abc import Awaitable, Callable, Mapping
+from contextlib import AsyncExitStack
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, cast
@@ -17,26 +16,38 @@ from krim_agent.account_mcp.secrets import AuthenticatedSecretVault, MasterKeyri
 from krim_agent.account_mcp.service import AccountMCPService
 from krim_agent.accounts.service import IdentityService
 from krim_agent.collaboration.configuration import CollaborationConfiguration
-from krim_agent.config import SESSION_FIELDS, Settings, minimum_limit
+from krim_agent.composition_builders import (
+    attach_collaboration_resources,
+    attach_observability,
+    attach_product_evaluation,
+    build_development_runtime,
+    build_session_feature_services,
+    evaluation_database_path,
+    resolve_startup_config,
+    settled_close,
+)
+from krim_agent.composition_policy import (
+    build_execution_policy_recheck,
+    build_identity_change_handler,
+    build_run_tool_factory,
+    build_turn_environment_check,
+)
+from krim_agent.config import SESSION_FIELDS, Settings
 from krim_agent.configuration import ServiceConfiguration
 from krim_agent.context.service import ContextService
-from krim_agent.context.tools import compact_context_bundle
-from krim_agent.contracts import ServiceError, fingerprint
+from krim_agent.contracts import ServiceError
 from krim_agent.development.configuration import DevelopmentConfiguration
 from krim_agent.development.service import DevelopmentService
-from krim_agent.evaluation.adapters.krim import NeutralKrimAdapter
-from krim_agent.evaluation.app import EvalApplication, open_eval
+from krim_agent.evaluation.app import EvalApplication
 from krim_agent.evaluation.automation import EvaluationAutomation
-from krim_agent.evaluation.ports import AdapterLease
 from krim_agent.evaluation.product import EvaluationProduct
 from krim_agent.evaluation.service import EvaluationService
-from krim_agent.execution_environments.resolver import ExecutionEnvironmentResolver, project_tool
+from krim_agent.execution_environments.resolver import ExecutionEnvironmentResolver
 from krim_agent.extensions import ExtensionService
 from krim_agent.goals import GoalService
 from krim_agent.interaction import InteractionService
-from krim_agent.media.artifacts import SQLiteMediaArtifacts
-from krim_agent.media.ffmpeg import FFmpegImageTransform
-from krim_agent.media.service import ImageCapabilities
+from krim_agent.observation_diagnostics import PricingTable
+from krim_agent.otel_exporter import LangfuseOtlpExporter
 from krim_agent.planning.service import PlanningService
 from krim_agent.providers.openai_compatible import OpenAICompatibleConfig, OpenAICompatibleProvider
 from krim_agent.providers.types import ModelProvider
@@ -44,29 +55,22 @@ from krim_agent.providers.unconfigured import UnconfiguredProvider
 from krim_agent.runtime.collaboration_resource_host import CollaborationResourceHost
 from krim_agent.runtime.contracts import settled
 from krim_agent.runtime.engine import AgentLoop
-from krim_agent.runtime.lifecycle import attach_lifecycle
-from krim_agent.runtime.run_tools import RunTools, open_run_tools
-from krim_agent.runtime.sdk_loop import DevelopmentSDKLoop
 from krim_agent.runtime.service import RunBinding, RunService
 from krim_agent.runtime.session_media import SessionMediaHost
-from krim_agent.runtime.session_snapshots import SessionSnapshotProvider
-from krim_agent.runtime.session_tools import SessionToolHost
 from krim_agent.sandbox.configuration import SandboxConfiguration
 from krim_agent.sandbox.operations import SandboxOperations
 from krim_agent.sandbox.service import SandboxService
-from krim_agent.security import LOCAL, AccessPolicy, PrincipalContext
+from krim_agent.security import AccessPolicy
 from krim_agent.sessions.service import SessionService
-from krim_agent.source_fingerprints import reset_source_fingerprints
 from krim_agent.storage.sqlite import SQLiteStore
 from krim_agent.subagents.configuration import SubagentsConfiguration
 from krim_agent.subagents.service import SubagentService
-from krim_agent.tools.bundles import compose_executor, policy_spec
-from krim_agent.tools.core import Decision, Invocation, Policy, PostHook, PreHook, ToolSpec
+from krim_agent.tools.bundles import policy_spec
+from krim_agent.tools.core import Invocation, Policy, PostHook, PreHook, ToolSpec
 from krim_agent.tools.executor import ToolExecutor
 from krim_agent.tools.memory import MemoryToolService
 from krim_agent.tools.registry import ToolRegistry
 from krim_agent.tools.runtime import ToolRuntime, ToolRuntimeConfig
-from krim_agent.tools.session import SessionToolScope, ToolBundle
 from krim_agent.workspace.artifacts import ArtifactStore
 
 if TYPE_CHECKING:
@@ -109,6 +113,8 @@ class Application:
     channels: ChannelService | None = None
     collaboration_resources: CollaborationResourceHost | None = None
     environments: ExecutionEnvironmentResolver | None = None
+    pricing_table: PricingTable | None = None
+    otlp_exporter: LangfuseOtlpExporter | None = None
 
     async def __aenter__(self) -> Application:
         return self
@@ -132,82 +138,86 @@ class Application:
         await settled(self._close_task)
 
     async def _close(self) -> None:
-        try:
-            if self.collaboration is not None:
-                await self.collaboration.close()
-        finally:
-            try:
-                if self.evaluation_automation is not None:
-                    await self.evaluation_automation.close()
-            finally:
-                await self._close_runtime()
-
-    async def _close_runtime(self) -> None:
-        try:
-            # 关闭运行准入；即使评测写失败，也等待所有Run实际收束。
+        async def _close_admission() -> None:
             async with self.service._admission:
                 self.service.closed = True
+
+        async def _close_owned_providers() -> None:
+            outcomes = await asyncio.gather(
+                *(p.close() for p in self.owned_providers), return_exceptions=True
+            )
+            for outcome in outcomes:
+                if isinstance(outcome, BaseException):
+                    raise outcome
+
+        # Execute shutdown steps in strict reverse-dependency order. Every step
+        # runs even if an earlier step raises, matching nested try/finally
+        # semantics without deep indentation.
+        steps: list[Callable[[], Awaitable[Any]]] = []
+        if self.collaboration is not None:
+            steps.append(self.collaboration.close)
+        if self.evaluation_automation is not None:
+            steps.append(self.evaluation_automation.close)
+        steps.append(_close_admission)
+        if self.subagents is not None:
+            steps.append(self.subagents.drain)
+        if self.product_evaluations is not None:
+            steps.append(self.product_evaluations.close)
+        if self.sessions is not None:
+            steps.append(self.sessions.close)
+        if self.evaluations is not None:
+            steps.append(self.evaluations.close)
+        steps.append(self.service.close)
+        if self.service.model_gateway is not None:
+            steps.append(self.service.model_gateway.close)
+        if self.artifacts is not None:
+            steps.append(self.artifacts.close)
+        if self.account_mcp is not None:
+            steps.append(self.account_mcp.close)
+        if self.tool_runtime is not None:
+            steps.append(self.tool_runtime.close)
+        steps.append(_close_owned_providers)
+        if self.development is not None:
+            steps.append(self.development.close)
+        if self.collaboration_resources is not None:
+            steps.append(self.collaboration_resources.close)
+        if self.sandbox is not None:
+            steps.append(self.sandbox.close)
+        if self.otlp_exporter is not None:
+            steps.append(self.otlp_exporter.close)
+        if self.identities is not None:
+            steps.append(self.identities.close)
+        steps.append(self.store.close)
+
+        last_error: BaseException | None = None
+        for step in steps:
             try:
-                if self.subagents is not None:
-                    await self.subagents.drain()
-                try:
-                    if self.product_evaluations is not None:
-                        await self.product_evaluations.close()
-                finally:
-                    try:
-                        if self.sessions is not None:
-                            await self.sessions.close()
-                    finally:
-                        if self.evaluations is not None:
-                            await self.evaluations.close()
-            finally:
-                try:
-                    await self.service.close()
-                finally:
-                    if self.service.model_gateway is not None:
-                        await self.service.model_gateway.close()
-        finally:
-            try:
-                if self.artifacts is not None:
-                    await self.artifacts.close()
-            finally:
-                try:
-                    try:
-                        if self.tool_runtime is not None:
-                            await self.tool_runtime.close()
-                    finally:
-                        outcomes = await asyncio.gather(
-                            *(p.close() for p in self.owned_providers), return_exceptions=True
-                        )
-                        for outcome in outcomes:
-                            if isinstance(outcome, BaseException):
-                                raise outcome
-                finally:
-                    try:
-                        try:
-                            try:
-                                if self.development is not None:
-                                    await self.development.close()
-                            finally:
-                                try:
-                                    if self.collaboration_resources is not None:
-                                        await self.collaboration_resources.close()
-                                finally:
-                                    if self.sandbox is not None:
-                                        await self.sandbox.close()
-                        finally:
-                            if self.identities is not None:
-                                await self.identities.close()
-                    finally:
-                        await self.store.close()
+                await step()
+            except BaseException as exc:
+                last_error = exc
+        if last_error is not None:
+            raise last_error
 
 
-def _evaluation_database_path(database: Path, configured: Path | None) -> Path:
-    # 在写端准入前固定可信启动路径，不把相对路径解析留到运行中。
-    selected = (configured or database.with_name(database.stem + ".eval.sqlite")).absolute()
-    if selected == database.absolute():
-        raise ServiceError("invalid_input", 422)
-    return selected
+_evaluation_database_path = evaluation_database_path
+
+
+async def _close_owned_providers(owned: list[ModelProvider]) -> None:
+    unique = tuple({id(p): p for p in owned}.values())
+    if not unique:
+        return
+    outcomes = await settled(
+        asyncio.gather(*(p.close() for p in unique), return_exceptions=True)
+    )
+    for outcome in outcomes:
+        if isinstance(outcome, BaseException):
+            raise outcome from None
+
+
+def _resolve_policy_spec(registry: ToolRegistry, invocation: Invocation) -> ToolSpec:
+    # Indirect through the module global so tests monkeypatching
+    # ``composition.policy_spec`` after ``open_application`` still take effect.
+    return policy_spec(registry, invocation)
 
 
 async def open_application(
@@ -231,99 +241,43 @@ async def open_application(
     model_routes: Mapping[str, ModelProvider] | None = None,
     collaboration_configuration: CollaborationConfiguration | None = None,
 ) -> Application:
-    from sqlalchemy import select
-
-    from krim_agent.providers.openai_compatible import ProviderError
-
-    if configuration is not None:
-        if any(item is not None for item in (
-            settings, provider, registry, http_config, access_policy, tool_config,
-            development_configuration, sandbox_configuration, legacy_artifact_root,
-            personal_mcp_key_file, subagent_configuration, model_routes,
-            collaboration_configuration,
-        )) or path != configuration.settings.database:
-            raise ServiceError("invalid_input", 422)
-        settings = configuration.settings
-        http_config = configuration.model
-        sandbox_configuration = configuration.sandbox
-        development_configuration = configuration.development
-        tool_config = configuration.tools
-        access_policy = configuration.access
-        legacy_artifact_root = configuration.legacy_artifact_root
-        personal_mcp_key_file = configuration.personal_mcp_key_file
-        subagent_configuration = configuration.subagents
-        collaboration_configuration = configuration.collaboration
-    try:
-        config = Settings.model_validate(
-            settings.model_dump() if settings is not None else {"database": path}
-        )
-    except ValueError:
-        raise ServiceError("invalid_input", 422) from None
-    if config.evaluation_automation_enabled and not config.product_eval_enabled:
-        raise ServiceError("invalid_input", 422)
-    if development_configuration is not None:
-        if ("history_compaction" in development_configuration.model_fields_set
-                or any(name in development_configuration.model_fields_set
-                       and getattr(development_configuration, name) is not None
-                       for name in ("max_steps", "max_tool_calls"))):
-            # Do not silently discard an explicitly supplied legacy safeguard.
-            # The same limits must be declared in the shared execution policy.
-            raise ServiceError("invalid_input", 422)
-        if sandbox_configuration is None:
-            raise ServiceError("sandbox_config_invalid", 422)
-    reset_source_fingerprints()
-    if isinstance(provider, OpenAICompatibleProvider):
-        if http_config is not None or provider.binding_token() != provider._sealed:
-            raise ProviderError("provider_config", 422)
-        http_config = provider.config
-    if http_config is not None:
-        try:
-            http_config = OpenAICompatibleConfig.model_validate(http_config.model_dump())
-            http_config = http_config.model_copy(update={
-                "max_tool_calls": minimum_limit(config.max_tools_per_step,
-                                                http_config.max_tool_calls),
-            })
-        except ValueError:
-            raise ProviderError("provider_config", 422) from None
-    primary_settings = config.model_copy(update={
-        "max_tools_per_step": minimum_limit(
-            config.max_tools_per_step,
-            http_config.max_tool_calls if http_config is not None else None,
-        ),
-        "max_request_bytes": minimum_limit(
-            config.max_request_bytes,
-            http_config.max_request_bytes if http_config is not None else None,
-        ),
-    })
-    try:
-        active_access = (AccessPolicy.model_validate(deepcopy(access_policy.model_dump()))
-                         if access_policy is not None else None)
-    except ValueError:
-        raise ServiceError("access_policy_invalid", 422) from None
-    if active_access is not None and config.api_key.get_secret_value():
-        raise ServiceError("access_policy_invalid", 422)
-    tools = registry if registry is not None else ToolRegistry(())
-    external_config = tool_config
-    if external_config is not None and external_config.web_result_root is None:
-        database_path = await asyncio.to_thread(path.absolute)
-        external_config = replace(
-            external_config,
-            web_result_root=database_path.with_name(database_path.name + ".web-results"),
-        )
-    evaluation_path = (
-        _evaluation_database_path(path, config.product_eval_database)
-        if config.product_eval_enabled
-        else None
+    startup = await resolve_startup_config(
+        path,
+        settings=settings,
+        provider=provider,
+        registry=registry,
+        http_config=http_config,
+        access_policy=access_policy,
+        tool_config=tool_config,
+        development_configuration=development_configuration,
+        sandbox_configuration=sandbox_configuration,
+        configuration=configuration,
+        legacy_artifact_root=legacy_artifact_root,
+        personal_mcp_key_file=personal_mcp_key_file,
+        subagent_configuration=subagent_configuration,
+        model_routes=model_routes,
+        collaboration_configuration=collaboration_configuration,
     )
-    store = await SQLiteStore.open(path, max_events=config.max_events)
-    owned: list[ModelProvider] = []
-    artifacts = None
-    application: Application | None = None
-    tool_runtime: ToolRuntime | None = None
-    development: DevelopmentService | None = None
-    resources: CollaborationResourceHost | None = None
-    try:
+    config = startup.config
+    primary_settings = startup.primary_settings
+    http_config = startup.http_config
+    active_access = startup.active_access
+    tools = startup.tools
+    external_config = startup.external_config
+    development_configuration = startup.development_configuration
+    sandbox_configuration = startup.sandbox_configuration
+    legacy_artifact_root = startup.legacy_artifact_root
+    personal_mcp_key_file = startup.personal_mcp_key_file
+    subagent_configuration = startup.subagent_configuration
+    collaboration_configuration = startup.collaboration_configuration
+    evaluation_path = startup.evaluation_path
+
+    async with AsyncExitStack() as stack:
+        store = await SQLiteStore.open(path, max_events=config.max_events)
+        stack.push_async_callback(settled_close, store.close)
+
         identities = await IdentityService.open(store)
+        stack.push_async_callback(settled_close, identities.close)
         if personal_mcp_key_file is not None and not identities.managed:
             raise ServiceError("accounts_not_initialized", 422)
         personal_mcp_vault = (
@@ -341,24 +295,39 @@ async def open_application(
             raise ServiceError("accounts_not_initialized", 422)
         if sandbox_configuration is not None and not identities.managed:
             raise ServiceError("accounts_not_initialized", 422)
+
+        tool_runtime: ToolRuntime | None = None
         if external_config is not None and (provider is not None or http_config is not None):
             # Management-only startup must not open remote tools for an Agent
             # that has no model and no executable binding.
             tool_runtime = await ToolRuntime.open(tools, external_config, policy)
+            stack.push_async_callback(settled_close, tool_runtime.close)
             tools, policy = tool_runtime.registry, tool_runtime.policy
+
         # Retired workspace runs are recovered as interrupted, never replayed
         # against a different environment or newly configured model.
         await store.recover()
         from krim_agent.storage.sessions import retire_queued_targets
 
         await retire_queued_targets(store)
+
+        artifacts: ArtifactStore | None = None
         if legacy_artifact_root is not None:
             artifacts = ArtifactStore(store, legacy_artifact_root, read_only=True)
-        selected = (provider if provider is not None else
-                    OpenAICompatibleProvider(http_config, max_connections=config.max_active_runs)
-                    if http_config is not None else UnconfiguredProvider())
+            stack.push_async_callback(settled_close, artifacts.close)
+
+        owned: list[ModelProvider] = []
+        stack.push_async_callback(_close_owned_providers, owned)
+        selected: ModelProvider = (
+            provider
+            if provider is not None
+            else OpenAICompatibleProvider(http_config, max_connections=config.max_active_runs)
+            if http_config is not None
+            else UnconfiguredProvider()
+        )
         if provider is None:
             owned.append(selected)
+
         executor = ToolExecutor(tools, policy, pre, post)
         loop = AgentLoop(store, selected, executor, primary_settings)
         target: dict[str, JsonValue] = {
@@ -384,14 +353,19 @@ async def open_application(
                 AgentLoop(store, selected, executor, primary_settings),
                 primary_settings,
             )
+
         sandbox_service = (
             SandboxService(store, identities, sandbox_configuration)
             if sandbox_configuration is not None
             else None
         )
-        if (sandbox_service is not None
-                and sandbox_service.configuration.command_image is not None
-                and ("target-http" in bindings or "target-http" in gateway_templates)):
+        if sandbox_service is not None:
+            stack.push_async_callback(settled_close, sandbox_service.close)
+        if (
+            sandbox_service is not None
+            and sandbox_service.configuration.command_image is not None
+            and ("target-http" in bindings or "target-http" in gateway_templates)
+        ):
             destinations = bindings if "target-http" in bindings else gateway_templates
             base_binding = destinations.get("target-http")
             if base_binding is None:
@@ -410,192 +384,59 @@ async def open_application(
             destinations["target-http"] = RunBinding.freeze(
                 "target-http", sandbox_loop, sandbox_settings
             )
-        development = None
+
+        application: Application | None = None
+        service_ref: RunService | None = None
+
+        development: DevelopmentService | None = None
         if development_configuration is not None:
-            if sandbox_service is None or sandbox_service.broker is None:
-                raise ServiceError("sandbox_config_invalid", 422)
-            await asyncio.to_thread(DevelopmentService.prepare_private, development_configuration)
-            development = DevelopmentService(store, identities, sandbox_service,
-                                             development_configuration, vault=personal_mcp_vault)
-            if (development_configuration.model_images
-                    and not isinstance(selected, UnconfiguredProvider)) and not (
-                isinstance(selected, OpenAICompatibleProvider) and selected.config.allow_images
-            ):
-                raise ServiceError("provider_config", 422)
-            await development.start_supervisor()
-            await development.recover_secret_executions()
-            development_settings = config.model_copy(update={
-                "target_version": "development/1",
-                "run_timeout": config.run_timeout, "tool_timeout": config.tool_timeout,
-                "system_prompt": (
-                    "你是Krim开发Agent。在已授权项目中使用Shell和文件工具完成任务。"
-                    "自行计划、开发、运行测试并根据失败修复。"
-                    "检查实际退出码、日志与测试；只有用户明确要求的服务使用project_service。"
-                    "需要安装依赖时使用项目已授予的download_policy；不得猜测授权。"
-                    "项目服务启动后注册预览，使用浏览器工具验证实际交互；"
-                    "截图工具返回的是产物引用，只有宿主附加图片后才能声称看到了图片。"
-                    "用户要求Git提交或推送时，只操作明确授权的仓库和ref。"
-                ),
-            })
-            async def peer_workspace_intent(run_id: str) -> Any:
-                collaboration = application.collaboration if application is not None else None
-                execution = getattr(collaboration, "execution", None)
-                return await execution.workspace_intent(run_id) if execution is not None else None
-
-            async def peer_workspace_prepared(run_id: str) -> Any:
-                collaboration = application.collaboration if application is not None else None
-                execution = getattr(collaboration, "execution", None)
-                return await execution.workspace_prepared(run_id) if execution is not None else None
-
-            async def complete_peer_workspace(run_id: str) -> Any:
-                collaboration = application.collaboration if application is not None else None
-                execution = getattr(collaboration, "execution", None)
-                if execution is None:
-                    raise ServiceError("workspace_contract_required")
-                return await execution.complete_workspace_preparation(run_id)
-
-            async def peer_recovery(run_id: str, *, code: str | None = None) -> Any:
-                collaboration = application.collaboration if application is not None else None
-                if collaboration is None:
-                    return None
-                return await collaboration.workspace_recovery.start(run_id, code=code)
-
-            async def peer_facts(run_id: str) -> Any:
-                collaboration = application.collaboration if application is not None else None
-                if collaboration is None:
-                    raise ServiceError("workspace_contract_required")
-                recovery = await collaboration.workspace_recovery.start(run_id)
-                if recovery is not None:
-                    return await collaboration.workspace_recovery.facts(run_id)
-                execution = collaboration.execution
-                return (await execution.workspace_action_facts(run_id)
-                        if execution is not None else {})
-
-            async def peer_action(**kwargs: Any) -> bool:
-                collaboration = application.collaboration if application is not None else None
-                if collaboration is None:
-                    return False
-                return await collaboration.workspace_actions.execute(**kwargs)
-
-            async def peer_action_projection(
-                invocation: Invocation, data: dict[str, JsonValue],
-            ) -> dict[str, JsonValue]:
-                collaboration = application.collaboration if application is not None else None
-                if collaboration is None:
-                    raise ServiceError("workspace_contract_required")
-                return await collaboration.workspace_actions.approval_projection(invocation, data)
-
-            development_loop = DevelopmentSDKLoop(
-                store, selected,
-                ToolExecutor(development.registry(), development.policy, pre, post),
-                development_settings, resolve_scope=development.scope,
-                repositories=development.repositories, cleanup_run=development.cleanup_run,
-                descriptor={"version": "development/1",
-                            "image_id": development_configuration.image_id,
-                            "runtime": "docker-runsc", "contract": "c0-v1.1",
-                            "configuration": fingerprint(
-                                development_configuration.model_dump(mode="json"),
-                            )},
-                approval_projection=development.approval_projection,
-                media_for_run=(development.media_for_run
-                               if development_configuration.model_images else None),
-                workspace_intent=peer_workspace_intent,
-                workspace_prepared=peer_workspace_prepared,
-                complete_workspace_preparation=complete_peer_workspace,
-                bootstrap_approval_projection=development.bootstrap_approval_projection,
-                workspace_action=peer_action,
-                action_approval_projection=peer_action_projection,
-                workspace_recovery=peer_recovery,
-                workspace_facts=peer_facts,
+            development = await build_development_runtime(
+                stack=stack,
+                store=store,
+                identities=identities,
+                sandbox_service=sandbox_service,
+                development_configuration=development_configuration,
+                personal_mcp_vault=personal_mcp_vault,
+                selected=selected,
+                config=config,
+                pre=pre,
+                post=post,
+                bindings=bindings,
+                gateway_templates=gateway_templates,
+                get_application=lambda: application,
             )
-            development_destinations = (gateway_templates
-                                        if isinstance(selected, UnconfiguredProvider) else bindings)
-            development_destinations["target-development"] = RunBinding.freeze(
-                "target-development", development_loop, development_settings,
-            )
-        feature_identities = identities if identities.managed else None
-        session_tools = SessionToolHost(store, feature_identities, active_access)
-        planning = PlanningService(store, feature_identities)
-        interactions = InteractionService(store, feature_identities)
-        extensions = ExtensionService(store, feature_identities)
-        memory_tools = MemoryToolService(store, feature_identities, extensions=extensions)
-        goals = GoalService(
-            store, feature_identities, snapshots=planning.snapshot,
-            continuation_policy=(configuration.continuation_policy
-                                 if configuration is not None else None),
-        )
-        context_service = ContextService(
-            store,
-            feature_identities,
-            snapshots=SessionSnapshotProvider(
-                store, planning=planning, memory_tools=memory_tools, goals=goals,
-            ),
-        )
 
-        async def image_capabilities(scope: SessionToolScope) -> ImageCapabilities:
-            scope.check()
-            snapshot = await store.snapshot(scope.run_id)
-            active_binding = await service._binding_for_run(snapshot)
-            active_provider = active_binding.loop.provider if active_binding is not None else None
-            return ImageCapabilities(vision=(
-                isinstance(active_provider, OpenAICompatibleProvider)
-                and active_provider.config.allow_images
-            ))
-
-        image_converter = shutil.which("ffmpeg")
-        media = SessionMediaHost(
-            store, session_tools, capabilities=image_capabilities, sandbox=sandbox_service,
-            screenshots=(development if development_configuration is not None
-                         and development_configuration.model_images else None),
-            artifacts=SQLiteMediaArtifacts(store),
-            include_screenshots=(development_configuration is not None
-                                 and development_configuration.model_images),
-            transform=(FFmpegImageTransform(image_converter)
-                       if image_converter is not None else None),
+        features = build_session_feature_services(
+            store=store,
+            identities=identities,
+            active_access=active_access,
+            sandbox_service=sandbox_service,
+            development=development,
+            development_configuration=development_configuration,
+            configuration=configuration,
+            collaboration_configuration=collaboration_configuration,
+            bindings=bindings,
+            gateway_templates=gateway_templates,
+            get_service=lambda: service_ref,
+            get_application=lambda: application,
         )
-        shared_bundles: tuple[ToolBundle, ...] = (
-            planning.bundle(session_tools.resolve),
-            interactions.bundle(session_tools.resolve),
-            memory_tools.bundle(session_tools.resolve),
-            compact_context_bundle(context_service, session_tools.resolve),
-            goals.bundle(session_tools.resolve),
-            media.bundle(),
-        )
-        if collaboration_configuration is not None and collaboration_configuration.enabled:
-            from krim_agent.collaboration.tools import bundle as collaboration_bundle
+        session_tools = features.session_tools
+        planning = features.planning
+        interactions = features.interactions
 
-            shared_bundles += (collaboration_bundle(
-                lambda: application.collaboration.execution
-                if application is not None and application.collaboration is not None else None,
-                session_tools.resolve,
-            ),)
-        assembled_loops: set[int] = set()
-        if gateway_templates:
-            # model:null模板随装配走线：会话工具组合与子代理准备按根family
-            # 处理；RunService冻结前移出，公共bindings维持管理-only契约。
-            bindings.update(gateway_templates)
-        for key in ("target-http", "target-development"):
-            binding = bindings.get(key)
-            if binding is None:
-                continue
-            if id(binding.loop) in assembled_loops:
-                bindings[key] = RunBinding.freeze(key, binding.loop, binding.settings)
-                continue
-            assembled_loops.add(id(binding.loop))
-            binding.loop.context_service = context_service
-            binding.loop.session_tool_host = session_tools
-            binding.loop.session_media = media
-            # Plan mode is checked once on the complete per-run registry, after
-            # account/host tools and trusted read-only configuration are known.
-            binding.loop.executor = compose_executor(binding.loop.executor, shared_bundles)
-            bindings[key] = RunBinding.freeze(key, binding.loop, binding.settings)
         from krim_agent.subagents.composition import prepare as prepare_subagents
 
         prepared_subagents = prepare_subagents(
-            store, subagent_configuration or SubagentsConfiguration(), bindings, session_tools,
-            main_provider=selected, main_model=http_config,
+            store,
+            subagent_configuration or SubagentsConfiguration(),
+            bindings,
+            session_tools,
+            main_provider=selected,
+            main_model=http_config,
             models=configuration.models if configuration is not None else {},
-            owned_providers=owned, model_routes=model_routes, sandbox_service=sandbox_service,
+            owned_providers=owned,
+            model_routes=model_routes,
+            sandbox_service=sandbox_service,
         )
         subagents = prepared_subagents.service if prepared_subagents is not None else None
         if subagents is not None:
@@ -609,11 +450,19 @@ async def open_application(
             # prepare重新冻结后的模板才是带组合executor/settings的装配形态。
             if moved is not None:
                 gateway_templates[key] = moved
+
         target["tools"] = cast(JsonValue, loop.executor.registry.schemas())
         service = RunService(
-            store, loop, config, target, bindings, delegates=delegates,
+            store,
+            loop,
+            config,
+            target,
+            bindings,
+            delegates=delegates,
             subagents_store=subagents.repository if subagents is not None else None,
         )
+        service_ref = service
+        stack.push_async_callback(settled_close, service.close)
         if prepared_subagents is not None:
             prepared_subagents.attach(service, session_tools)
         session_tools.runtime = service
@@ -621,278 +470,54 @@ async def open_application(
         interactions.on_answer = service.input_answered
         service.session_tool_host = session_tools
         service.tool_runtime = tool_runtime
+
         account_mcp = AccountMCPService(
             store,
             identities if identities.managed else None,
             personal_mcp_vault,
+            pool_idle_ttl=90.0 if identities.managed else 0.0,
         )
+        stack.push_async_callback(settled_close, account_mcp.close)
         service.account_mcp = account_mcp if identities.managed else None
+
+        resources: CollaborationResourceHost | None = None
         if collaboration_configuration is not None and collaboration_configuration.enabled:
-            from krim_agent.dev_terminal.backend import TerminalBackend
-            from krim_agent.development.ports import ProcessRecord, RuntimeStatus
-
-            def resource_principal(principal_id: str) -> PrincipalContext:
-                if identities.managed:
-                    return identities.resolve(principal_id)
-                if active_access is not None:
-                    credential = next((item for item in active_access.credentials
-                                       if item.principal_id == principal_id), None)
-                    if credential is not None:
-                        return PrincipalContext(
-                            credential.principal_id, credential.generation,
-                            credential.memberships, credential.legacy,
-                        )
-                    raise ServiceError("unauthorized", 401)
-                if principal_id == LOCAL.principal_id:
-                    return LOCAL
-                raise ServiceError("unauthorized", 401)
-
-            async def resource_authority(connection: Any, scope: SessionToolScope,
-                                         spec: ToolSpec) -> None:
-                collaboration = application.collaboration if application is not None else None
-                execution = getattr(collaboration, "execution", None)
-                if collaboration is not None and execution is not None:
-                    from krim_agent.tools.pipeline import _CALL
-
-                    call = _CALL.get()
-                    if call is None or call.invocation.run_id != scope.run_id:
-                        raise ServiceError("permission_denied", 403)
-                    action_authorize = collaboration.workspace_actions.authorize_tool_in_transaction
-                    action_call = await action_authorize(connection, scope, call.invocation, spec)
-                    recovery_call = False
-                    if not action_call:
-                        recovery_call = await collaboration.workspace_recovery \
-                            .authorize_tool_in_transaction(connection, scope, call.invocation, spec)
-                    if not action_call and not recovery_call:
-                        preparing = await execution.authorize_preparation_tool_in_transaction(
-                            connection, scope, call.invocation, spec,
-                        )
-                        if not preparing:
-                            await execution.authorize_tool_in_transaction(connection, scope, spec)
-
-            async def before_peer_effect(
-                connection: Any, scope: SessionToolScope, invocation: Invocation, spec: ToolSpec,
-            ) -> None:
-                collaboration = application.collaboration if application is not None else None
-                execution = getattr(collaboration, "execution", None)
-                if collaboration is not None and execution is not None:
-                    action_authorize = collaboration.workspace_actions.authorize_tool_in_transaction
-                    action_call = await action_authorize(connection, scope, invocation, spec)
-                    if not action_call:
-                        await execution.before_workspace_effect_in_transaction(
-                            connection, scope, invocation, spec,
-                        )
-
-            async def observe_development(record: ProcessRecord) -> RuntimeStatus | None:
-                if development is None or record.execution_id is None:
-                    return None
-                return await development.executions.inspect(TerminalBackend._execution(record))
-
-            resources = CollaborationResourceHost(
-                store, service, resolve_principal=resource_principal,
-                authority=resource_authority, before_effect=before_peer_effect,
-                development_stop=observe_development,
+            resources = await attach_collaboration_resources(
+                stack=stack,
+                store=store,
+                service=service,
+                identities=identities,
+                active_access=active_access,
+                sandbox_service=sandbox_service,
+                development=development,
+                get_application=lambda: application,
             )
-            resource_host = resources
 
-            async def sandbox_launch(operation_id: str) -> None:
-                await resource_host.bind_job(kind="sandbox", operation_id=operation_id)
+        from krim_agent.project_access.auto_review import AutoReviewer
 
-            async def sandbox_settled(operation_id: str) -> None:
-                await resource_host.reconcile_sandbox(operation_id)
+        automatic_review = AutoReviewer(store, service)
+        service.run_tool_factory = build_run_tool_factory(
+            store=store,
+            service=service,
+            session_tools=session_tools,
+            interactions=interactions,
+            automatic_review=automatic_review,
+            media=features.media,
+            tool_runtime=tool_runtime,
+            resources=resources,
+            subagents=subagents,
+            delegates=delegates,
+            get_application=lambda: application,
+            policy_spec_lookup=_resolve_policy_spec,
+        )
+        service.execution_policy_recheck = build_execution_policy_recheck(
+            store=store,
+            session_tools=session_tools,
+            interactions=interactions,
+            automatic_review=automatic_review,
+            get_application=lambda: application,
+        )
 
-            async def development_launch(record: ProcessRecord) -> None:
-                await resource_host.bind_job(
-                    kind="development", operation_id=record.request.operation_id,
-                )
-
-            async def development_input(record: ProcessRecord) -> None:
-                await resource_host.check_job(
-                    kind="development", operation_id=record.request.operation_id, write=True,
-                )
-
-            async def development_saved(record: ProcessRecord) -> None:
-                await resource_host.reconcile_development(record, probe=False)
-
-            async def development_stopped(record: ProcessRecord, status: RuntimeStatus) -> None:
-                await resource_host.reconcile_development(record, stopped=status, probe=False)
-
-            if sandbox_service is not None:
-                sandbox_service.resource_effect_scope = resource_host.effect_scope
-                sandbox_service.resource_before_launch = sandbox_launch
-                sandbox_service.resource_after_settle = sandbox_settled
-            if development is not None:
-                development.terminal.before_launch = development_launch
-                development.terminal.before_stdin = development_input
-                development.terminal.on_stopped = development_stopped
-                development.environments.on_stopped = development_stopped
-                development.repositories.processes.on_saved = development_saved
-            attach_lifecycle(service, resource_host)
-            # SessionService starts its dispatcher in __init__. Recover all
-            # durable resource holders before constructing that dispatcher.
-            await resource_host.recover()
-
-        async def open_tools(scope: SessionToolScope, base: ToolExecutor) -> RunTools:
-            state: dict[str, RunTools] = {}
-            child_profile = None
-            process_child = False
-            excluded: frozenset[str] = frozenset()
-            if subagents is not None:
-                owner = await session_tools.child_run_owner(scope.run_id)
-                if owner is not None:
-                    from krim_agent.subagents.configuration import SubagentProfileConfiguration
-
-                    task = await subagents.repository.task(owner["task_id"])
-                    child_profile = SubagentProfileConfiguration.model_validate(
-                        task["input"].get("profile_snapshot", {}),
-                    )
-                    if child_profile.provider == "process":
-                        from krim_agent.subagents.providers.process import ProcessAgentLoop
-
-                        child_snapshot = await store.snapshot(scope.run_id)
-                        child_key = child_snapshot.target.get("key")
-                        child_binding = (
-                            delegates.get(child_key) if isinstance(child_key, str) else None
-                        )
-                        process_child = (child_binding is not None
-                                         and isinstance(child_binding.loop, ProcessAgentLoop))
-                    excluded = frozenset({
-                        "ask_user", "enter_plan_mode", "exit_plan_mode", "plan_update",
-                        "goal_update", "compact_context",
-                    })
-
-            def child_allows(spec: ToolSpec, readonly: frozenset[str]) -> bool:
-                if child_profile is None:
-                    return True
-                if spec.name in excluded or (
-                    child_profile.tools is not None and spec.name not in child_profile.tools
-                ):
-                    return False
-                if child_profile.workspace != "shared_read_only":
-                    return True
-                return spec.name in readonly or (spec.risk == "read" and (
-                    spec.source is None or spec.source.kind == "http"
-                ))
-
-            async def guard(invocation: Invocation) -> Decision:
-                current_scope = await session_tools.resolve(invocation)
-                spec = policy_spec(policy_registry, invocation)
-                if current_scope.project_id is None and project_tool(spec):
-                    raise ServiceError("permission_denied", 403)
-                from krim_agent.subagents.providers.process import is_internal_process_invocation
-
-                internal_process = process_child and is_internal_process_invocation(invocation)
-                if not internal_process and not child_allows(
-                    spec, state["runtime"].trusted_readonly_names,
-                ):
-                    return "deny"
-                from krim_agent.project_access.execution import session_decision
-
-                collaboration = application.collaboration if application is not None else None
-                action_call = False
-                recovery_call = False
-                if collaboration is not None and collaboration.execution is not None:
-                    execution = collaboration.execution
-                    action_call = await store.work_read(
-                        lambda conn: collaboration.workspace_actions.authorize_tool_in_transaction(
-                            conn, current_scope, invocation, spec,
-                        ),
-                    )
-                    if not action_call:
-                        recovery_call = await store.work_read(
-                            lambda conn: collaboration.workspace_recovery
-                            .authorize_tool_in_transaction(conn, current_scope, invocation, spec),
-                        )
-                    if not action_call and not recovery_call:
-                        preparing = await store.work_read(
-                            lambda conn: execution.authorize_preparation_tool_in_transaction(
-                                conn, current_scope, invocation, spec,
-                            ),
-                        )
-                        if not preparing:
-                            await execution.authorize_tool(
-                                current_scope, spec,
-                                trusted_readonly_names=state["runtime"].trusted_readonly_names,
-                            )
-                if spec.name == "remove" and not action_call:
-                    return "deny"
-                if not await interactions.permits(
-                    current_scope, spec,
-                    trusted_readonly_names=state["runtime"].trusted_readonly_names,
-                ):
-                    return "deny"
-                return await session_decision(
-                    store, current_scope, spec, invocation,
-                    trusted_readonly_names=state["runtime"].trusted_readonly_names,
-                )
-
-            runtime = await open_run_tools(
-                base, scope=scope, resolve=session_tools.resolve,
-                host=tool_runtime, account_mcp=service.account_mcp, guard=guard,
-                media_sink=media.media_sink, deny=excluded,
-                effect_scope=resources.effect_scope if resources is not None else None,
-            )
-            state["runtime"] = runtime
-            runtime.visible = frozenset(
-                spec.name for spec, _ in runtime.executor.registry._frozen if spec.name != "remove"
-            )
-            if scope.project_id is None:
-                runtime.visible = frozenset(
-                    spec.name for spec, _ in runtime.executor.registry._frozen
-                    if not project_tool(spec)
-                )
-            collaboration = application.collaboration if application is not None else None
-            if collaboration is not None and collaboration.execution is not None:
-                ceiling = await collaboration.execution.visible_tool_names(
-                    scope, tuple(spec for spec, _ in runtime.executor.registry._frozen),
-                )
-                if ceiling is not None:
-                    runtime.visible = (ceiling if runtime.visible is None
-                                       else ceiling & runtime.visible)
-            # Isolated executors project calls back to their original policy identity.
-            # Keep that registry even when the SDK derives the execution surface.
-            policy_registry = runtime.executor.registry
-            if child_profile is not None:
-                readonly = runtime.trusted_readonly_names
-                children_visible = frozenset(
-                    spec.name for spec, _ in runtime.executor.registry._frozen
-                    if child_allows(spec, readonly)
-                )
-                runtime.visible = (children_visible if runtime.visible is None
-                                   else children_visible & runtime.visible)
-            return runtime
-
-        service.run_tool_factory = open_tools
-
-        async def recheck_execution_policy(
-            session_id: str, invocation: Invocation, spec: ToolSpec,
-        ) -> Decision:
-            from krim_agent.project_access.execution import session_decision
-
-            scope = await session_tools.policy_scope(invocation.run_id)
-            if scope.session_id != session_id:
-                return "deny"
-            collaboration = application.collaboration if application is not None else None
-            if collaboration is not None and collaboration.execution is not None:
-                execution = collaboration.execution
-                preparing = await store.work_read(
-                    lambda conn: execution.authorize_preparation_tool_in_transaction(
-                        conn, scope, invocation, spec,
-                    ),
-                )
-                if not preparing:
-                    await execution.authorize_tool(scope, spec)
-            if scope.project_id is None:
-                if project_tool(spec):
-                    return "deny"
-                return "ask"  # Legacy confirmations are not silently policy-approved.
-            # Pending requests are not active producers. Reconstruct only their
-            # persisted identity, never a callable tool scope or user approval.
-            if not await interactions.permits(scope, spec):
-                return "deny"
-            return await session_decision(store, scope, spec, invocation)
-
-        service.execution_policy_recheck = recheck_execution_policy
         # 统一执行环境解析：Code 与协作成员都经它按项目与授权决定环境，
         # 不再由产品入口各自挑目标。绑定按需读取，装配后新增的目标同样可见。
         def environment_targets() -> dict[str, RunBinding]:
@@ -901,27 +526,12 @@ async def open_application(
 
         environments = ExecutionEnvironmentResolver(store, environment_targets)
         session_tools.environment_check_in_transaction = environments.check_scope_in_transaction
+        store.turn_environment_check = build_turn_environment_check(
+            identities=identities,
+            active_access=active_access,
+            environments=environments,
+        )
 
-        async def check_turn_environment(conn: Any, session_id: str) -> None:
-            from krim_agent.storage.models import sessions
-
-            owner = await conn.scalar(select(sessions.c.owner_id).where(
-                sessions.c.id == session_id,
-            ))
-            if identities.managed:
-                actor = identities.resolve(str(owner))
-            elif active_access is not None:
-                credential = next((item for item in active_access.credentials
-                                   if item.principal_id == owner), None)
-                if credential is None:
-                    raise ServiceError("unauthorized", 401)
-                actor = PrincipalContext(credential.principal_id, credential.generation,
-                                         credential.memberships, credential.legacy)
-            else:
-                actor = LOCAL
-            await environments.check_session(conn, actor, session_id)
-
-        store.turn_environment_check = check_turn_environment
         dispatch_ready = asyncio.Event()
         application = Application(
             store,
@@ -937,7 +547,8 @@ async def open_application(
                 config,
                 identities=identities if identities.managed else None,
                 account_mcp=account_mcp if identities.managed else None,
-                goals=goals, dispatch_ready=dispatch_ready,
+                goals=features.goals,
+                dispatch_ready=dispatch_ready,
                 environments=environments,
             ),
             active_access,
@@ -945,26 +556,33 @@ async def open_application(
             tool_runtime=tool_runtime,
             identities=identities,
             sandbox=sandbox_service,
-            extensions=extensions,
+            extensions=features.extensions,
             planning=planning,
             interactions=interactions,
-            memory_tools=memory_tools,
-            context_service=context_service,
-            goals=goals,
-            media=media,
+            memory_tools=features.memory_tools,
+            context_service=features.context_service,
+            goals=features.goals,
+            media=features.media,
             subagents=subagents,
             collaboration_resources=resources,
             account_mcp=account_mcp if identities.managed else None,
             development=development,
-            configuration_snapshot=(configuration.snapshot if configuration is not None else {}),
+            configuration_snapshot=configuration.snapshot if configuration is not None else {},
             environments=environments,
         )
+        # Ownership of all resources now belongs to ``application.close()``.
+        stack.pop_all()
+        stack.push_async_callback(settled_close, application.close)
+
+        if subagents is not None:
+            subagents.application = application
         from krim_agent.model_gateway.runtime import GatewayRuntime
         from krim_agent.model_gateway.service import ModelGatewayService
 
         application.model_gateways = ModelGatewayService(store, personal_mcp_vault)
         service.model_gateway = GatewayRuntime(
-            application.model_gateways, service,
+            application.model_gateways,
+            service,
             templates=gateway_templates or None,
         )
         if collaboration_configuration is not None and collaboration_configuration.enabled:
@@ -975,101 +593,31 @@ async def open_application(
             )
             application.collaboration.attach_channels()
             application.collaboration.attach_execution()
-        goals.queue = application.sessions
-        if evaluation_path is not None:
-            assert application.sessions is not None
-            adapters = ({
-                "krim-session": AdapterLease(
-                    NeutralKrimAdapter(store, service, application.sessions,
-                                       key="target-http", neutral_key="krim-session"),
-                    owned=True,
-                )
-            } if "target-http" in bindings else {})
-            neutral = await open_eval(evaluation_path, adapters=adapters)
-            application.product_evaluations = neutral
-            assert application.sessions is not None
-            application.evaluation_product = EvaluationProduct(
-                neutral, service, application.sessions
-            )
-            if config.evaluation_automation_enabled:
-                principals = (
-                    tuple(
-                        PrincipalContext(
-                            item.principal_id, item.generation, item.memberships, item.legacy
-                        )
-                        for item in active_access.credentials
-                    )
-                    if active_access is not None
-                    else (LOCAL,)
-                )
-                application.evaluation_automation = EvaluationAutomation(
-                    application.evaluation_product,
-                    principals,
-                    identities=identities if identities.managed else None,
-                )
-                await application.evaluation_automation.start()
-
-        async def identity_changed(principal_id: str, invalidate: bool, action: str) -> None:
-            if not invalidate or action == "enable":
-                return
-            assert application is not None and application.sessions is not None
-            # 身份快照已提交，先阻断后续派发，再等待已有执行按原取消协议收束。
-            await application.sessions.revoke_principal(principal_id)
-            if application.development is not None:
-                await application.development.revoke_owner(principal_id)
-            if application.evaluation_automation is not None:
-                await application.evaluation_automation.cancel_principal(principal_id)
-            # 兼容数据只有一个显式legacy主体。无Session关联的v1运行与旧评测
-            # 全部属于该兼容域，不把它们误归平台管理员或普通账号。
-            from krim_agent.storage.account_models import accounts
-
-            async with store.lock, store.engine.begin() as conn:
-                legacy = await conn.scalar(
-                    select(accounts.c.legacy).where(accounts.c.principal_id == principal_id)
-                )
-            if legacy:
-                if application.evaluations is not None:
-                    for eval_id, task in list(application.evaluations.tasks.items()):
-                        if not task.done():
-                            await application.evaluations.cancel(eval_id)
-                for run_id, task in list(service.tasks.items()):
-                    if not task.done() and (await store.snapshot(run_id)).session_context is None:
-                        await service.cancel(run_id)
-
-        identities.on_change = identity_changed
+        attach_observability(
+            application=application,
+            store=store,
+            service=service,
+            configuration=configuration,
+        )
+        features.goals.queue = application.sessions
+        await attach_product_evaluation(
+            application=application,
+            store=store,
+            service=service,
+            config=config,
+            evaluation_path=evaluation_path,
+            bindings=bindings,
+            gateway_templates=gateway_templates,
+            active_access=active_access,
+            identities=identities,
+        )
+        identities.on_change = build_identity_change_handler(
+            store=store, service=service, get_application=lambda: application,
+        )
         if store.schema_version >= 19 and not store.readonly:
             await service.reconcile_execution_policies()
         if application.collaboration is not None:
             await application.collaboration.start()
         dispatch_ready.set()
+        stack.pop_all()
         return application
-    except BaseException:
-        if application is not None:
-            await settled(application.close())
-            raise
-        try:
-            if artifacts is not None:
-                await settled(artifacts.close())
-        finally:
-            try:
-                try:
-                    if tool_runtime is not None:
-                        await settled(tool_runtime.close())
-                finally:
-                    outcomes = await settled(
-                        asyncio.gather(*(p.close() for p in owned), return_exceptions=True)
-                    )
-            finally:
-                try:
-                    if development is not None:
-                        await settled(development.close())
-                finally:
-                    try:
-                        if resources is not None:
-                            await settled(resources.close())
-                    finally:
-                        await settled(store.close())
-        for outcome in outcomes:
-            if isinstance(outcome, BaseException):
-                raise outcome from None
-        raise

@@ -337,6 +337,8 @@ async def test_resume_without_affirmative_reply_is_explicitly_denied() -> None:
         await _run(recorder, context, resume=_resume(identity, approved=False))
     assert denied.value.code == "approval_denied"
     assert port.writes == []
+    assert recorder.finishes == [{"action_id": context.action_id, "state": "failed",
+                                  "outcome": None, "removed_files": None}]
 
 
 async def test_resume_identity_drift_is_rejected() -> None:

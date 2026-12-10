@@ -353,6 +353,7 @@ class SessionService:
         self, principal: PrincipalContext, workspace: str, request: SessionCreate,
         *, use_default_project: bool = True,
         resolved_environment: EnvironmentDecision | None = None,
+        origin: Literal["code", "collaboration", "dependency_preparation"] = "code",
     ) -> SessionView:
         self._admitting()
         principal = self._live_principal(principal)
@@ -373,6 +374,7 @@ class SessionService:
             return await sql.create_session(
                 self.store, workspace, principal.principal_id, body, {}, ContextPolicy(),
                 self.settings, principal=principal, use_default_project=use_default_project,
+                origin=origin,
             )
         decision = resolved_environment
         if body.target_key in {"target-http", "target-development"}:
@@ -416,23 +418,38 @@ class SessionService:
         capacity = binding.settings.request_capacity(binding.loop.provider)
         configured_bytes = self.settings.context_max_bytes
         default_policy = ContextPolicy()
-        output_headroom = default_policy.max_tokens - default_policy.compaction_trigger_tokens
+        configured_trigger = getattr(self.settings, "context_compaction_trigger_tokens", None)
+        trigger_tokens = (
+            configured_trigger
+            if isinstance(configured_trigger, int) and not isinstance(configured_trigger, bool)
+            else default_policy.compaction_trigger_tokens
+        )
+        output_headroom = max(1, default_policy.max_tokens - trigger_tokens)
         inherited = ContextPolicy(
             max_bytes=minimum_limit(capacity, configured_bytes),
             max_messages=self.settings.context_max_messages,
+            compaction_trigger_tokens=trigger_tokens,
             reserved_output_tokens=max(
                 self.settings.context_reserved_output_tokens or 0,
                 min(output or default_policy.reserved_output_tokens, output_headroom),
             ),
         )
         policy = upgrade_to_token_window(body.context_policy) if body.context_policy else inherited
+        if (
+            body.context_policy is not None
+            and policy.compaction_trigger_tokens == default_policy.compaction_trigger_tokens
+            and inherited.compaction_trigger_tokens < default_policy.compaction_trigger_tokens
+        ):
+            policy = policy.model_copy(
+                update={"compaction_trigger_tokens": inherited.compaction_trigger_tokens}
+            )
         if policy.max_bytes is None and inherited.max_bytes is not None:
             policy = policy.model_copy(update={"max_bytes": inherited.max_bytes})
         if (
             inherited.max_bytes is not None and policy.max_bytes is not None
             and policy.max_bytes > inherited.max_bytes
             or policy.max_tokens != inherited.max_tokens
-            or policy.compaction_trigger_tokens != inherited.compaction_trigger_tokens
+            or policy.compaction_trigger_tokens > inherited.compaction_trigger_tokens
             or (inherited.max_messages is not None and (
                 policy.max_messages is None or policy.max_messages > inherited.max_messages
             ))
@@ -451,6 +468,7 @@ class SessionService:
             use_default_project=use_default_project,
             environment=decision,
             environment_resolver=self.environments,
+            origin=origin,
         )
 
     async def submit(
@@ -590,13 +608,17 @@ class SessionService:
                 ).distinct()
             ))
 
-        for run_id in await self.store.work_read(earlier):
-            await self.runs.cancel(run_id)
+        run_ids = await self.store.work_read(earlier)
+        # The caller holds the input-admission gate: record the accepted user
+        # message's supersession before generic stop cleanup cancels pending
+        # questions. A crash here is reconciled from the durable supersession.
         await interactions.supersede(
             principal, workspace, accepted.session_id,
             "message:" + fingerprint({"turn_id": accepted.id}),
             before_turn_id=accepted.id,
         )
+        for run_id in run_ids:
+            await self.runs.cancel(run_id)
 
     def _owner_principal(self, owner_id: str) -> PrincipalContext:
         if owner_id in self._revoked:

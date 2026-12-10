@@ -146,7 +146,7 @@ class Evidence:
         return {
             "status": self.status,
             "failure": self.failure,
-            "image": IMAGE_ID,
+            "image": self.metadata.get("image", IMAGE_ID),
             "sandbox_root": str(self.run_root),
             "sandbox_removed": self.sandbox_removed,
             "containers": list(self.containers),
@@ -325,8 +325,13 @@ class Verifier:
         if not evidence_path.is_absolute():
             raise VerificationFailure("--evidence must be an absolute WSL path")
         evidence_resolved = evidence_path.resolve()
-        if not evidence_resolved.as_posix().lower().startswith("/mnt/f/"):
-            raise VerificationFailure("--evidence must be on the WSL F drive under /mnt/f")
+        if not (evidence_resolved.as_posix().lower().startswith("/mnt/f/")
+                or evidence_resolved.is_relative_to(
+                    Path("/var/lib/krimdemo/qa-autodeploy/evidence"),
+                )):
+            raise VerificationFailure(
+                "--evidence must be under the WSL F drive or QA evidence root",
+            )
         if evidence_resolved == SANDBOX_PARENT or SANDBOX_PARENT in evidence_resolved.parents:
             raise VerificationFailure("evidence must not be inside the sandbox parent")
         if evidence_path.exists() and evidence_path.is_symlink():
@@ -522,7 +527,8 @@ class Verifier:
             labels = value["Config"]["Labels"]
             if labels != docker.labels(spec):
                 raise VerificationFailure("container labels are not an exact production binding")
-            if value["Image"] != IMAGE_ID or value["Config"]["Image"] != IMAGE_ID:
+            if (value["Image"] != spec.record.image_id
+                    or value["Config"]["Image"] != spec.record.image_id):
                 raise VerificationFailure("container image identity drifted")
             if expected is not None and state != expected:
                 raise VerificationFailure(f"container state was {state}, expected {expected}")
@@ -532,14 +538,14 @@ class Verifier:
                 label,
                 ["python", "docker.verify"],
                 ok=False,
-                details={"error": token, "image": IMAGE_ID},
+                details={"error": token, "image": spec.record.image_id},
             )
             raise VerificationFailure(f"{label} failed: {token}") from None
         self.evidence.event(
             label,
             ["python", "docker.verify"],
             ok=True,
-            details={"state": state, "labels_exact": True, "image": IMAGE_ID},
+            details={"state": state, "labels_exact": True, "image": spec.record.image_id},
         )
         return state
 

@@ -46,6 +46,7 @@ class DevelopmentBrowserConfiguration(StrictModel):
     ca_path: Path
     ca_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     seccomp_path: Path
+    max_concurrent_browsers: int = Field(default=1, ge=1, le=32, strict=True)
 
     @field_validator("ca_path", "seccomp_path")
     @classmethod
@@ -159,7 +160,6 @@ class DevelopmentConfiguration(StrictModel):
         if self.browser is not None and (
             self.preview is None or self.preview.listener is None
             or self.preview.listener.preview_host != "127.0.0.1"
-            or self.preview.listener.preview_port != 443
         ):
             raise ValueError("browser requires the dedicated local preview TLS listener")
         return self

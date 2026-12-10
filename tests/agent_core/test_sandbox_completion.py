@@ -1,8 +1,5 @@
 """Declared completion checks use persisted contracts, not model final text."""
 
-import tomllib
-from pathlib import Path
-
 import pytest
 from sqlalchemy import select
 from test_sandbox_command import approval, command_app, finished
@@ -12,11 +9,9 @@ from krim_agent.storage.sandbox_models import sandbox_operations
 
 
 def test_background_task_module_is_in_wheel_manifest():
-    root = Path(__file__).resolve().parents[2]
-    manifest = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
-    assert "src/krim_agent/sandbox/tasks.py" in (
-        manifest["tool"]["hatch"]["build"]["targets"]["wheel"]["only-include"]
-    )
+    from scripts.verify_distribution import ROOT, distribution_contract
+
+    assert "src/krim_agent/sandbox/tasks.py" in distribution_contract(ROOT)["wheel_files"]
 
 
 @pytest.mark.parametrize(

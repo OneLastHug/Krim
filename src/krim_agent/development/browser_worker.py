@@ -60,8 +60,15 @@ class BrowserSession:
 
 
 class BrowserWorkers:
-    def __init__(self, app: PreviewApp, configuration: DevelopmentBrowserConfiguration):
+    def __init__(
+        self,
+        app: PreviewApp,
+        configuration: DevelopmentBrowserConfiguration,
+        *,
+        preview_port: int = 443,
+    ):
         self.app, self.configuration = app, configuration
+        self.preview_port = preview_port
         self.runner = DockerCLI()
         self.sessions: dict[str, BrowserSession] = {}
         self.closed = False
@@ -70,7 +77,7 @@ class BrowserWorkers:
         self, principal: PrincipalContext, environment: EnvironmentHandle,
         ownership: RunOwnership, preview_id: str,
     ) -> dict[str, JsonValue]:
-        if self.closed or self.sessions:
+        if self.closed or len(self.sessions) >= self.configuration.max_concurrent_browsers:
             raise ServiceError("capacity", 429)
         session = BrowserSession(
             "browser-" + uuid4().hex, principal, environment, ownership, preview_id,
@@ -360,6 +367,7 @@ class BrowserWorkers:
                 await stack.enter_async_context(PreviewConnectBridge(
                     str(directory / "bridge.sock"), self.app.origins.host(session.preview_id),
                     authorize, expected_uid=1000, expected_gid=1000,
+                    preview_port=self.preview_port,
                 ))
                 cfg = self.configuration
                 spec = WorkerSpec(

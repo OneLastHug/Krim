@@ -1,6 +1,72 @@
 import { expect, test, type Page } from "@playwright/test";
 import { attachJsonEvidence, screenshotStep } from "./step-screenshot.js";
 
+async function mockIsolatedCodeSessions(page: Page) {
+  const sessions = Array.from({ length: 20 }, (_, index) => ({
+    id: `code-${index}`, workspace_id: "qa", owner_id: "owner", create_key: `create-${index}`,
+    title: index === 0 ? "Code 用户任务" : `图床上传预览与持久化验证-${index}-` + "长标题测试".repeat(16),
+    target_key: "target-http", target_fingerprint: "a".repeat(64),
+    context_policy: { max_bytes: 32768, max_messages: 100, reserved_output_tokens: 100, counter_version: "approx-utf8/1" },
+    revision: 0, status: index === 1 ? "closed" : "open", dispatch_paused: false,
+    created_at: 1, closed_at: index === 1 ? 2 : null,
+  }));
+  await page.route("**/healthz", route => route.fulfill({ json: { http_enabled: false } }));
+  await page.route("**/v2/**", async route => {
+    const path = new URL(route.request().url()).pathname;
+    let body: unknown = [], status = 200;
+    if (path === "/v2/me") body = { principal_id: "owner", generation: 1, legacy: true, target_keys: ["target-http"], workspaces: [{ workspace_id: "qa", role: "admin", approve: true }] };
+    else if (path === "/v2/me/profile") { status = 409; body = { error: { code: "account_management_unavailable" } }; }
+    else if (path.endsWith("/session-sidebar")) body = { revision: 0, groups: [], sessions: [] };
+    else if (path === "/v2/workspaces/qa/sessions") body = sessions;
+    else if (path.endsWith("/internal/origin")) body = { origin: "collaboration" };
+    else if (sessions.some(session => path.endsWith(`/sessions/${session.id}`))) body = sessions.find(session => path.endsWith(`/sessions/${session.id}`));
+    else if (!path.endsWith("/turns")) { status = 404; body = { error: { code: "not_found" } }; }
+    await route.fulfill({ status, json: body });
+  });
+}
+
+for (const width of [1440, 768, 390]) {
+  test(`QA修复：${width}px 查找对话长标题不溢出且状态不偏移`, async ({ page }, info) => {
+    await page.setViewportSize({ width, height: 900 });
+    await mockIsolatedCodeSessions(page);
+    await page.goto("/ui/?view=chat&workspace=qa&session=code-0");
+    await expect(page.locator("#chat-prompt")).toBeEnabled();
+    await page.keyboard.press("Control+k");
+    const dialog = page.getByRole("dialog", { name: "查找对话", exact: true });
+    await expect(dialog).toBeVisible();
+    await expect(dialog.locator(".search-result-btn")).toHaveCount(20);
+    const geometry = await dialog.locator(".search-result-btn").evaluateAll(elements => elements.map(element => {
+      const row = element.getBoundingClientRect();
+      const main = element.querySelector(".search-result-main")!.getBoundingClientRect();
+      return { fits: main.height <= row.height + 1, rowHeight: row.height, mainHeight: main.height, left: main.left - row.left, width: element.scrollWidth - element.clientWidth };
+    }));
+    await page.screenshot({ path: info.outputPath("session-search.png"), fullPage: true });
+    for (const row of geometry) {
+      expect(row.fits, JSON.stringify(row)).toBe(true); expect(row.left).toBeLessThan(20); expect(row.width).toBeLessThanOrEqual(1);
+    }
+    const bounds = await dialog.boundingBox();
+    expect(bounds!.x).toBeGreaterThanOrEqual(0); expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(width);
+    expect(bounds!.y).toBeGreaterThanOrEqual(0); expect(bounds!.y + bounds!.height).toBeLessThanOrEqual(900);
+    await expect(dialog.getByText("已关闭", { exact: true })).toHaveCount(1);
+    await dialog.getByRole("textbox").fill("Code 用户任务");
+    await page.keyboard.press("Enter");
+    await expect(dialog).not.toBeVisible();
+  });
+}
+
+test("QA修复：内部执行深链不展示为 Code 普通会话", async ({ page }) => {
+  await mockIsolatedCodeSessions(page);
+  const reads: string[] = [];
+  page.on("request", request => {
+    if (new URL(request.url()).pathname === "/v2/workspaces/qa/sessions/internal/turns") reads.push(request.url());
+  });
+  await page.goto("/ui/?view=chat&workspace=qa&session=internal");
+  await expect(page.getByRole("heading", { name: "无法打开这条对话" })).toBeVisible();
+  await expect(page.getByText("这是 Agent 内部执行记录，请从 Agent 的执行详情查看。", { exact: true })).toBeVisible();
+  await expect(page.locator(".session-select")).toHaveCount(20);
+  expect(reads).toEqual([]);
+});
+
 type Theme = "warm" | "bright" | "dark";
 const themeLabels: Record<Theme, string> = { warm: "暖纸", bright: "浅色", dark: "深色" };
 async function selectTheme(page: Page, theme: Theme) {

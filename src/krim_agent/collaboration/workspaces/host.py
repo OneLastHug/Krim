@@ -16,9 +16,10 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from krim_agent.collaboration.contracts import DeliveryClaim, GrantContext, WorkspaceBinding
+from krim_agent.collaboration.execution import phases
+from krim_agent.collaboration.execution.phases import current_executions, phase_history
 from krim_agent.contracts import TERMINAL, ServiceError, encoded, fingerprint, parse_json
 from krim_agent.storage.collaboration_execution_models import (
-    execution_deliveries,
     execution_segments,
     execution_threads,
 )
@@ -80,11 +81,15 @@ def _preparations_table() -> Any:
     return _peer_tables()[0]
 
 
-def _bootstrap_command(directory: str) -> str:
+def _bootstrap_command(directory: str, intent: Any = None) -> str:
     from krim_agent.subagents.isolated_bootstrap import bootstrap_command
-    from krim_agent.subagents.workspace import WorkspaceLimits
+    from krim_agent.subagents.providers.process import workspace_prepare_options
+    from krim_agent.workspace_isolation import WorkspaceLimits
 
-    return bootstrap_command(directory, WorkspaceLimits().copy_bounds())
+    options = (WorkspaceLimits().copy_bounds() if intent is None else workspace_prepare_options(
+        intent.assignment, intent.baseline,
+    ))
+    return bootstrap_command(directory, options)
 
 
 def _shell_fingerprint(target: Any) -> str:
@@ -97,10 +102,10 @@ def _shell_fingerprint(target: Any) -> str:
     raise ServiceError("facts_corrupt")
 
 
-def _request_digest(shell_fingerprint: str, directory: str) -> str:
+def _request_digest(shell_fingerprint: str, directory: str, intent: Any = None) -> str:
     return fingerprint({
         "name": "shell",
-        "args": {"command": _bootstrap_command(directory), "wait_seconds": 20},
+        "args": {"command": _bootstrap_command(directory, intent), "wait_seconds": 20},
         "tool_hash": shell_fingerprint,
     })
 
@@ -109,21 +114,21 @@ def _verified_manifest(events: Any, raw_receipt: Any) -> dict[str, Any]:
     """Use the bootstrap's exact result/identity validation on transaction rows."""
     from krim_agent.contracts import ToolObservation
     from krim_agent.development.contracts import OperationReceipt
-    from krim_agent.subagents.isolated_bootstrap import (
-        _persisted_result,
-        _verified_result,
-        _verify_result_evidence,
+    from krim_agent.workspace_isolation import (
+        WorkspaceLimits,
+        persisted_bootstrap_result,
+        verified_bootstrap_result,
+        verify_bootstrap_evidence,
     )
-    from krim_agent.subagents.workspace import WorkspaceLimits
 
     receipt = OperationReceipt.model_validate(raw_receipt)
     if (receipt.state != "completed"
             or receipt.result_ref != receipt.identity.call_id):
         raise ServiceError("facts_corrupt")
     records = [SimpleNamespace(kind=row["kind"], data=row["data"]) for row in events]
-    evidence = _persisted_result(records, receipt)
+    evidence = persisted_bootstrap_result(records, receipt)
     if evidence is not None:
-        manifest = _verify_result_evidence(evidence, receipt, records)
+        manifest = verify_bootstrap_evidence(evidence, receipt, records)
     else:
         end = next((row for row in reversed(records) if row.kind == "tool_end"
                     and row.data.get("call_id") == receipt.identity.call_id), None)
@@ -133,17 +138,20 @@ def _verified_manifest(events: Any, raw_receipt: Any) -> dict[str, Any]:
         if (observed.name != "shell" or observed.status != "ok"
                 or observed.result_available is not True):
             raise ServiceError("facts_corrupt")
-        manifest = _verified_result(observed.value)
+        manifest = verified_bootstrap_result(observed.value)
+    count_bound = WorkspaceLimits().max_copy_files
+    if manifest.get("version") == 2 and manifest.get("baseline_source") == "parent_snapshot":
+        count_bound = 100000
     if (manifest.get("truncated") is not False or manifest.get("skipped") != 0
             or type(manifest.get("copied")) is not int
-            or not 0 <= manifest["copied"] <= WorkspaceLimits().max_copy_files):
+            or not 0 <= manifest["copied"] <= count_bound):
         raise ServiceError("workspace_contract_required")
     return manifest
 
 
 def _intent_view(raw: Any, *, phase: str, run_id: Any) -> SimpleNamespace:
     """Rebuild the persisted intent without importing the R3 contract module."""
-    from krim_agent.subagents.workspace import WorkspaceAssignment, WorkspaceBaseline
+    from krim_agent.workspace_isolation import WorkspaceAssignment, WorkspaceBaseline
 
     if not isinstance(raw, dict):
         raise ServiceError("facts_corrupt")
@@ -168,6 +176,29 @@ class PeerWorkspaceHost:
         self.application = collaboration.application
         self.store = collaboration.store
         self.authorizer = collaboration.authorizer
+
+    async def source_reader(self, scope: Any) -> Any:
+        """The same authorized file surface used by native development reads.
+
+        No local path is exposed. Each read/list rechecks the persisted peer
+        scope, grant, ready preparation and frozen development environment.
+        The caller separately binds a parent prefix with WorkspaceViewPort.
+        """
+        from krim_agent.collaboration.execution.workspace import PeerBaselineReader
+
+        execution = getattr(self.collaboration, "execution", None)
+        sandbox = getattr(self.application, "sandbox", None)
+        if execution is None or sandbox is None or scope.project_id is None:
+            raise ServiceError("workspace_contract_required")
+
+        async def check() -> None:
+            await execution.authorize_scope(scope)
+            scope.check()
+
+        await check()
+        return PeerBaselineReader(
+            sandbox, scope.actor, project_id=scope.project_id, check=check,
+        )
 
     async def _conversation_agent(
         self,
@@ -219,14 +250,14 @@ class PeerWorkspaceHost:
         if operation == "select":
             # Selection is owner-managed across grant revisions. An older
             # authorized sender's active delivery cannot be bypassed by a new grant.
-            active = await conn.scalar(select(execution_deliveries.c.delivery_id).join(
+            active = await conn.scalar(select(current_executions.c.delivery_id).join(
                 execution_segments,
-                execution_deliveries.c.segment_id == execution_segments.c.id,
+                current_executions.c.segment_id == execution_segments.c.id,
             ).join(execution_threads,
                    execution_segments.c.thread_id == execution_threads.c.id).where(
                 execution_threads.c.conversation_id == conversation_id,
                 execution_threads.c.agent_id == agent_id,
-                execution_deliveries.c.status == "active",
+                current_executions.c.status == "active",
             ).limit(1))
             preparing = await conn.scalar(select(execution_threads.c.id).where(
                 execution_threads.c.conversation_id == conversation_id,
@@ -294,8 +325,8 @@ class PeerWorkspaceHost:
         ))).mappings().all()
         segment_ids = [item["id"] for item in segments] or ["__none__"]
         run_ids = set((await conn.execute(select(turns.c.run_id).join(
-            execution_deliveries, execution_deliveries.c.turn_id == turns.c.id,
-        ).where(execution_deliveries.c.segment_id.in_(segment_ids)))).scalars().all())
+            phase_history, phase_history.c.turn_id == turns.c.id,
+        ).where(phase_history.c.segment_id.in_(segment_ids)))).scalars().all())
         run_ids.discard(None)
         session_ids = {item["session_id"] for item in segments if item["session_id"]}
         session_ids.update((await conn.execute(select(turns.c.session_id).where(
@@ -317,9 +348,8 @@ class PeerWorkspaceHost:
                 subagent_child_runs.c.owner_session_id.in_(parent_sessions),
             ))).scalars())
         ids = ids or {"__none__"}
-        if await conn.scalar(select(execution_deliveries.c.delivery_id).where(
-            execution_deliveries.c.run_id.in_(ids),
-            execution_deliveries.c.status == "active",
+        if await conn.scalar(select(turns.c.id).where(
+            turns.c.run_id.in_(ids), turns.c.status.in_(("queued", "running")),
         )) is not None:
             raise ServiceError("workspace_busy")
         if await conn.scalar(select(runs.c.id).where(
@@ -359,15 +389,9 @@ class PeerWorkspaceHost:
             raise ServiceError("facts_corrupt")
         operation_id = _BOOTSTRAP_OPERATION + run_id
         call_id = _BOOTSTRAP + run_id
-        delivery = (await conn.execute(select(
-            execution_deliveries.c.claim,
-            execution_deliveries.c.status,
-        ).select_from(execution_deliveries.join(
-            turns, execution_deliveries.c.turn_id == turns.c.id,
-        )).where(
-            turns.c.run_id == run_id,
-            execution_deliveries.c.segment_id == intent.segment_id,
-        ))).mappings().first()
+        delivery = await phases.by_run(conn, run_id)
+        if delivery is not None and delivery["segment_id"] != intent.segment_id:
+            raise ServiceError("permission_denied", 403)
         repair = _TERMINAL_REPAIR.get()
         terminal_repair = repair is not None
         if delivery is None:
@@ -414,7 +438,7 @@ class PeerWorkspaceHost:
         if turn is None:
             raise ServiceError("facts_corrupt")
         expected_digest = _request_digest(
-            _shell_fingerprint(run["target"]), intent.assignment.directory,
+            _shell_fingerprint(run["target"]), intent.assignment.directory, intent,
         )
         operation = (await conn.execute(select(development_operations).where(
             development_operations.c.operation_id == operation_id,
@@ -471,6 +495,15 @@ class PeerWorkspaceHost:
             raise ServiceError("facts_corrupt")
         manifest = _verified_manifest(events, receipt)
         if manifest.get("truncated") is True:
+            raise ServiceError("facts_corrupt")
+        baseline_source = getattr(intent.baseline, "baseline_source", None)
+        if baseline_source is not None and (
+            manifest.get("version") != 2
+            or manifest.get("baseline_source") != baseline_source
+            or manifest.get("baseline_fingerprint") != intent.baseline.fingerprint
+            or manifest.get("head") != intent.baseline.head
+            or manifest.get("source_view_id") != getattr(intent.baseline, "source_view_id", None)
+        ):
             raise ServiceError("facts_corrupt")
         actual_fingerprint = fingerprint(manifest)
         if manifest_fingerprint is not None and actual_fingerprint != manifest_fingerprint:
@@ -541,12 +574,18 @@ class PeerWorkspaceHost:
         )
 
         port = SandboxWorkspaceReader(sandbox, actor)
-        current = await capture_baseline(
-            port, project_id, mode="isolated_write",
-            input_version=intent.assignment.input_version,
-        )
-        if current.fingerprint != intent.baseline.fingerprint:
-            raise ServiceError("input_revision_conflict")
+        if getattr(intent.baseline, "baseline_source", None) is None:
+            current = await capture_baseline(
+                port, project_id, mode="isolated_write",
+                input_version=intent.assignment.input_version,
+            )
+            if current.fingerprint != intent.baseline.fingerprint:
+                raise ServiceError("input_revision_conflict")
+        else:
+            # V2 preparation independently hashed the actual copy before
+            # writing its identity-bound marker. Source drift is not a reason
+            # to reinterpret the frozen input snapshot.
+            current = intent.baseline
         patch = await WorkspaceIsolation(port).collect(intent.assignment, current)
         if patch.truncated or patch.changes:
             # A fresh copy must still equal its source baseline; any drift is
@@ -559,7 +598,7 @@ class PeerWorkspaceHost:
             run_id=run_id,
             operation_id=operation_id,
             call_id=_BOOTSTRAP + run_id,
-            request_digest=_request_digest(_shell_fingerprint(snapshot.target), directory),
+            request_digest=_request_digest(_shell_fingerprint(snapshot.target), directory, intent),
             result_ref=_BOOTSTRAP + run_id,
             workspace_prepared_seq=prepared_seq,
             manifest_fingerprint=manifest_fingerprint,
@@ -752,6 +791,7 @@ class PeerWorkspaceHost:
                 environment="development", model_selection=None,
             ),
             use_default_project=False, resolved_environment=environment,
+            origin="collaboration",
         )
         await self.authorizer.recheck(grant)
 
@@ -832,16 +872,11 @@ class PeerWorkspaceHost:
         entry = specs.get(invocation.name)
         if entry is None or fingerprint(entry) != invocation.tool_hash:
             return False
-        claim_json = (await conn.execute(select(execution_deliveries.c.claim).join(
-            turns, execution_deliveries.c.turn_id == turns.c.id,
-        ).where(
-            turns.c.run_id == intent.run_id,
-            execution_deliveries.c.segment_id == intent.segment_id,
-            execution_deliveries.c.status == "active",
-        ))).scalar_one_or_none()
-        if claim_json is None:
+        phase = await phases.by_run(conn, intent.run_id, current=True)
+        if (phase is None or phase["segment_id"] != intent.segment_id
+                or phase["status"] != "active"):
             return False
-        claim = DeliveryClaim.model_validate(claim_json)
+        claim = DeliveryClaim.model_validate(phase["claim"])
         if claim.delivery.grant.context_key() != intent.grant_context_key:
             return False
         arguments = parse_json(invocation.arguments_json)
@@ -851,8 +886,10 @@ class PeerWorkspaceHost:
             if (invocation.call_id != _BOOTSTRAP + intent.run_id
                     or set(arguments) != {"command", "wait_seconds"}):
                 return False
-            return (arguments.get("command") == _bootstrap_command(intent.assignment.directory)
-                    and arguments.get("wait_seconds") == 20)
+            return (
+                arguments.get("command") == _bootstrap_command(intent.assignment.directory, intent)
+                and arguments.get("wait_seconds") == 20
+            )
         if invocation.name in {"process_status", "read_output"}:
             process_id = arguments.get("process_id")
             if not isinstance(process_id, str) or not process_id:
@@ -893,7 +930,30 @@ class PeerWorkspaceHost:
                 execution_threads.c.preparing_until > time.time(),
             ))).mappings().first()
             if thread is not None:
-                raise ServiceError("workspace_busy")
+                from krim_agent.collaboration.execution import phases
+
+                selected = await phases.current(connection, thread["preparing_delivery_id"])
+                continuation_allowed = False
+                execution = self.collaboration.execution
+                if (selected is not None and selected["phase"] == 0
+                        and selected["segment_id"] in {
+                            row["id"] for row in (await connection.execute(select(
+                                execution_segments.c.id,
+                            ).where(execution_segments.c.workspace["binding_id"].as_string()
+                                    == previous.binding_id))).mappings()
+                        } and execution is not None):
+                    claim = DeliveryClaim.model_validate(selected["claim"])
+                    if (claim.epoch == thread["preparing_epoch"]
+                            and claim.delivery.grant.context_key() == grant.context_key()):
+                        old_turn = (await connection.execute(select(turns).where(
+                            turns.c.id == selected["turn_id"],
+                        ))).mappings().one()
+                        await execution.verify_work_mode_continuation_in_transaction(
+                            connection, claim, dict(old_turn),
+                        )
+                        continuation_allowed = True
+                if not continuation_allowed:
+                    raise ServiceError("workspace_busy")
         if previous.mode != "isolated":
             return
         preparations = _preparations_table()

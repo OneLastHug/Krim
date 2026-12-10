@@ -293,7 +293,7 @@ class SandboxRunner:
             p.write_bytes(data)
             p.chmod(0o444)
         broker = material / "broker.py"
-        broker.write_bytes(Path(_broker.__file__).read_bytes())
+        broker.write_bytes(await asyncio.to_thread(Path(_broker.__file__).read_bytes))
         broker.chmod(0o444)
         filt = material / "filter.bin"
         filt.write_bytes(seccomp.program())
@@ -414,7 +414,13 @@ class SandboxRunner:
                 "-B",
                 "/broker.py",
             ]
-            launcher = "import os,sys;os.write(1,b'{\\\"type\\\":\\\"launcher_ready\\\"}\\n');assert os.read(0,1)==b'!';os.execve(sys.argv[1],sys.argv[1:],{'PATH':'/usr/local/bin:/usr/bin:/bin','LANG':'C.UTF-8'})"
+            launcher = (
+                "import os,sys;"
+                'os.write(1,b\'{\\"type\\":\\"launcher_ready\\"}\\n\');'
+                "assert os.read(0,1)==b'!';"
+                "os.execve(sys.argv[1],sys.argv[1:],"
+                "{'PATH':'/usr/local/bin:/usr/bin:/bin','LANG':'C.UTF-8'})"
+            )
             argv = [sys.executable, "-I", "-B", "-c", launcher, *bwrap]
             env = {
                 "PATH": "/usr/local/bin:/usr/bin:/bin",

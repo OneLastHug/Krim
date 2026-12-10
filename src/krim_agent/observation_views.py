@@ -15,6 +15,7 @@ from pydantic import Field, JsonValue
 
 from krim_agent.contracts import RunEvent, RunStatus, ServiceError, StrictModel
 from krim_agent.observability import TraceView, project_trace
+from krim_agent.observation_diagnostics import PricingTable, RunDiagnostics, project_diagnostics
 from krim_agent.runtime.contracts import RunSnapshot
 from krim_agent.validation.files import path_parts
 from krim_agent.workspace.types import ArtifactChunk
@@ -100,12 +101,16 @@ class ToolRecord(StrictModel):
     status: Literal["ok", "denied", "failed", "cancelled", "unknown"] = "unknown"
     code: str | None = None
     decision: str | None = None
+    failure_origin: str | None = None
+    failure_disposition: str | None = None
     executor_started: bool | None = None
     result_available: bool | None = None
     started_at: float
     ended_at: float | None = None
     duration_ms: float | None = None
     duration_source: Literal["mono", "wall_clock"] | None = None
+    approval_wait_ms: float | None = None
+    exec_ms: float | None = None
     source: ArtifactSource | None = None
 
 
@@ -154,6 +159,10 @@ class ConfigurationView(StrictModel):
     model: str | None = None
     reasoning_effort: str | None = None
     thinking: str | None = None
+    gateway_id: str | None = None
+    gateway_revision: int | None = None
+    wire_api: str | None = None
+    execution_environment: str | None = None
     endpoint_fingerprint: str | None = None
     prompt_fingerprint: str | None = None
     limits_fingerprint: str | None = None
@@ -183,6 +192,7 @@ class TurnObservation(StrictModel):
     compactions: list[CompactionRecord] = Field(default_factory=list)
     coverage: CoverageView = Field(default_factory=CoverageView)
     usage: RunUsageView = Field(default_factory=RunUsageView)
+    diagnostics: RunDiagnostics | None = None
     cost: None = None
     cost_status: Literal["unpriced"] = "unpriced"
 
@@ -435,15 +445,51 @@ def _artifact_source(data: Mapping[str, JsonValue], workspace: bool) -> Artifact
 def project_tools(events: Sequence[RunEvent], *, workspace: bool = False) -> list[ToolRecord]:
     starts: dict[str, tuple[RunEvent, dict[str, JsonValue]]] = {}
     ends: dict[str, tuple[RunEvent, dict[str, JsonValue]]] = {}
+    approval_starts: dict[str, float] = {}
+    approval_ends: dict[str, float] = {}
+    approval_req_to_call: dict[str, str] = {}
+    input_starts: dict[str, float] = {}
+    input_ends: dict[str, float] = {}
+    input_req_to_call: dict[str, str] = {}
     order: list[str] = []
     for event in events:
-        if event.kind not in {"tool_start", "tool_end"}:
-            continue
+        kind = event.kind
+        req_id = _text(event.data.get("request_id"))
         call_id = _text(event.data.get("call_id"))
-        if call_id is None:
+
+        if kind in {"approval_request", "approval_requested"}:
+            if call_id is not None:
+                approval_starts.setdefault(call_id, event.at)
+                if req_id is not None:
+                    approval_req_to_call[req_id] = call_id
             continue
-        store = starts if event.kind == "tool_start" else ends
-        if call_id not in store and event.kind == "tool_start":
+        if kind in {
+            "approval_reply",
+            "execution_policy_allow",
+            "approval_resolved",
+            "approval_replied",
+            "approval_decision",
+        }:
+            target_call = call_id or (approval_req_to_call.get(req_id) if req_id else None)
+            if target_call is not None:
+                approval_ends[target_call] = event.at
+            continue
+        if kind == "user_input_request":
+            if call_id is not None:
+                input_starts.setdefault(call_id, event.at)
+                if req_id is not None:
+                    input_req_to_call[req_id] = call_id
+            continue
+        if kind == "user_input_reply":
+            target_call = call_id or (input_req_to_call.get(req_id) if req_id else None)
+            if target_call is not None:
+                input_ends[target_call] = event.at
+            continue
+
+        if call_id is None or kind not in {"tool_start", "tool_end"}:
+            continue
+        store = starts if kind == "tool_start" else ends
+        if call_id not in store and kind == "tool_start":
             order.append(call_id)
         store[call_id] = (event, event.data)
         if call_id not in order:
@@ -471,6 +517,16 @@ def project_tools(events: Sequence[RunEvent], *, workspace: bool = False) -> lis
             duration, source = max(0.0, (ended_at - started_at) * 1000), "wall_clock"
         else:
             duration, source = None, None
+        approval_wait_ms: float | None = None
+        if call_id in approval_starts and call_id in approval_ends:
+            approval_wait_ms = max(0.0, (approval_ends[call_id] - approval_starts[call_id]) * 1000)
+        input_wait_ms: float | None = None
+        if call_id in input_starts and call_id in input_ends:
+            input_wait_ms = max(0.0, (input_ends[call_id] - input_starts[call_id]) * 1000)
+        exec_ms: float | None = None
+        if duration is not None:
+            subtracted = (approval_wait_ms or 0.0) + (input_wait_ms or 0.0)
+            exec_ms = max(0.0, duration - subtracted) if subtracted > 0.0 else duration
         records.append(
             ToolRecord(
                 id=_text(start_data.get("span_id")) or _text(end_data.get("span_id")) or call_id,
@@ -484,6 +540,10 @@ def project_tools(events: Sequence[RunEvent], *, workspace: bool = False) -> lis
                 status=cast(Literal["ok", "denied", "failed", "cancelled", "unknown"], status),
                 code=_text(end_data.get("code")) or _text(start_data.get("code")),
                 decision=_text(end_data.get("decision")) or _text(start_data.get("decision")),
+                failure_origin=_text(end_data.get("failure_origin"))
+                or _text(start_data.get("failure_origin")),
+                failure_disposition=_text(end_data.get("failure_disposition"))
+                or _text(start_data.get("failure_disposition")),
                 executor_started=_bool(end_data.get("executor_started"))
                 if end_data.get("executor_started") is not None
                 else _bool(start_data.get("executor_started")),
@@ -494,6 +554,8 @@ def project_tools(events: Sequence[RunEvent], *, workspace: bool = False) -> lis
                 ended_at=ended_at,
                 duration_ms=duration,
                 duration_source=source,
+                approval_wait_ms=approval_wait_ms,
+                exec_ms=exec_ms,
                 source=_artifact_source(end_data, workspace) if end is not None else None,
             )
         )
@@ -593,17 +655,37 @@ def project_configuration(target: Mapping[str, JsonValue] | None) -> Configurati
     provider = cast(dict[str, JsonValue], target["provider"])
     config = provider.get("config")
     config = config if isinstance(config, dict) else {}
+    gateway_marker = config.get("model_gateway")
+    gateway_id: str | None = None
+    gateway_revision: int | None = None
+    if isinstance(gateway_marker, dict):
+        gateway_revision = _int(gateway_marker.get("revision"))
+        selection = gateway_marker.get("selection")
+        if isinstance(selection, dict):
+            gateway_id = _text(selection.get("gateway_id"))
     limits = target.get("limits")
     http = limits.get("http") if isinstance(limits, dict) else None
     http = http if isinstance(http, dict) else {}
+    target_key = _text(target.get("key"))
+    execution_env = (
+        "development"
+        if target_key == "target-development"
+        else "sandbox"
+        if isinstance(target.get("sandbox"), dict)
+        else None
+    )
     return ConfigurationView(
-        key=_text(target.get("key")),
+        key=target_key,
         version=_text(target.get("version")),
         provider_behavior_version=_text(provider.get("behavior_version")),
         provider_implementation_digest=_text(provider.get("implementation_digest")),
         model=_text(config.get("model")),
         reasoning_effort=_text(config.get("reasoning_effort")),
         thinking=_text(config.get("thinking")),
+        gateway_id=gateway_id,
+        gateway_revision=gateway_revision,
+        wire_api=_text(config.get("wire_api")),
+        execution_environment=execution_env,
         endpoint_fingerprint=_text(config.get("endpoint_fingerprint")),
         prompt_fingerprint=_text(target.get("prompt_fingerprint")),
         limits_fingerprint=_text(target.get("limits_fingerprint")),
@@ -618,19 +700,35 @@ def project_detail(
     turn_id: str,
     compactions: Sequence[CompactionRecord],
     history_turns: int | None,
+    pricing: PricingTable | None = None,
 ) -> TurnObservation:
     requests, tools = project_requests(snapshot)
+    run_summary = project_run_summary(snapshot)
+    configuration = project_configuration(snapshot.target)
+    usage_view = project_usage(requests)
+    diagnostics = project_diagnostics(
+        snapshot,
+        wall_clock_ms=run_summary.duration_ms,
+        requests=requests,
+        tools=tools,
+        compactions=compactions,
+        totals=usage_view.totals,
+        usage_complete=usage_view.usage_complete,
+        model=configuration.model if configuration is not None else None,
+        pricing=pricing,
+    )
     return TurnObservation(
         session_id=session_id,
         turn_id=turn_id,
-        run=project_run_summary(snapshot),
+        run=run_summary,
         trace=project_trace(snapshot),
-        configuration=project_configuration(snapshot.target),
+        configuration=configuration,
         requests=requests,
         tools=tools,
         compactions=list(compactions),
         coverage=project_coverage(compactions, history_turns, requests),
-        usage=project_usage(requests),
+        usage=usage_view,
+        diagnostics=diagnostics,
     )
 
 

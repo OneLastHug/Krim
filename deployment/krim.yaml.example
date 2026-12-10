@@ -1,5 +1,8 @@
 schema_version: 1
 model: null
+collaboration:
+  enabled: true
+  channels_enabled: false
 execution:
   parallelism: 8
   goal_continuation:
@@ -31,4 +34,8 @@ server:
 evaluation:
   enabled: false
   database: null
+  workbench_enabled: false
   automation_enabled: false
+observability:
+  pricing: null
+  langfuse: null

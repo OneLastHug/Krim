@@ -193,6 +193,19 @@ def bundle(service: Any, resolve: SessionScopeResolver) -> ToolBundle:
             return cast(JsonValue, result)
         if invocation.name != "workspace_integrate" or not isinstance(parsed, WorkspaceIntegrate):
             raise ServiceError("invalid_input", 422)
+        task = await service.repository.task(parsed.task_id)
+        if task["input"].get("child_workspace") is not None:
+            host = getattr(service, "child_workspace_host", None)
+            if host is None:
+                raise ServiceError("workspace_contract_required")
+            action = await host.request_integration(
+                caller, task_id=parsed.task_id,
+                request_key="child-integrate-" + fingerprint({
+                    "run_id": invocation.run_id, "call_id": invocation.call_id,
+                })[:48], expected_patch_fingerprint=parsed.expected_patch_fingerprint,
+            )
+            caller.scope.check()
+            return cast(JsonValue, action.model_dump(mode="json"))
         if not isinstance(context, ToolContext) or service.sandbox_service is None:
             raise ServiceError("workspace_contract_required")
         from .integration import root_merge

@@ -3,7 +3,7 @@ import { object, request, RequestError } from "../api";
 import { chatReason } from "../lib/copy";
 import type { WireSelection } from "../lib/model-gateways";
 import { parseActor, parseSession, parseTurn, sessionPath, turnPath, type Actor, type Session, type Turn } from "../lib/session-contracts";
-import { CURRENT, performIntent, prepareIntent, readDraft, readIntents, saveDraft, saveSelection, type Intent, type Scope } from "../lib/session-requests";
+import { CURRENT, discardIntent, performIntent, prepareIntent, readDraft, readIntents, saveDraft, saveSelection, type Intent, type Scope } from "../lib/session-requests";
 import { readTurnStream, StreamProtocolError, StreamUnavailableError, type RunStreamEvent } from "../lib/session-stream";
 import { useExecutionPolicy } from "./use-execution-policy";
 import type { ApprovalScope } from "../lib/execution-policy";
@@ -42,6 +42,7 @@ export function useSession(apiKey: string, active: boolean, fence: { current: nu
   const mounted = useRef(false), epoch = useRef(0), reader = useRef<AbortController | null>(null), flights = useRef(new Set<string>());
   const detailFlights = useRef(new Map<string, { status: Turn["status"]; promise: Promise<void> }>());
   const selected = useRef({ workspace, id }); selected.current = { workspace, id };
+  const draftIdentity = useRef<string | undefined>(new URL(location.href).searchParams.get("draft") ?? undefined);
   const historyRef = useRef(history); historyRef.current = history;
   const turnEventsRef = useRef(turnEvents); turnEventsRef.current = turnEvents;
   const keyRef = useRef(apiKey), activeRef = useRef(active), actorRef = useRef(actor); keyRef.current = apiKey; activeRef.current = active; actorRef.current = actor;
@@ -50,18 +51,20 @@ export function useSession(apiKey: string, active: boolean, fence: { current: nu
   const scope = (sessionId: string | null = selected.current.id || null, ws = selected.current.workspace): Scope => {
     const value = actorRef.current;
     if (!value || value.key !== keyRef.current) throw new Error("请先连接");
-    return { principal_id: value.value.principal_id, generation: value.value.generation, workspace_id: ws, session_id: sessionId };
+    return { principal_id: value.value.principal_id, generation: value.value.generation, workspace_id: ws, session_id: sessionId, ...(sessionId === null && draftIdentity.current ? { draft_id: draftIdentity.current } : {}) };
   };
   function invalidate() { epoch.current++; reader.current?.abort(); }
   function capture() { const e = epoch.current, f = fence.current, key = apiKey, view = { ...selected.current }, identity = actorRef.current ? `${actorRef.current.value.principal_id}:${actorRef.current.value.generation}` : null; return () => mounted.current && activeRef.current && e === epoch.current && f === fence.current && key === keyRef.current && view.id === selected.current.id && view.workspace === selected.current.workspace && identity !== null && identity === (actorRef.current ? `${actorRef.current.value.principal_id}:${actorRef.current.value.generation}` : null); }
   function refreshPending() { if (mounted.current) setPending(pending()); }
   function flight(key: string, value: boolean) { if (value) flights.current.add(key); else flights.current.delete(key); if (mounted.current) setFlights(v => v + 1); }
-  function select(ws: string, sessionId: string, turnId: string | null = null) {
+  function select(ws: string, sessionId: string, turnId: string | null = null, restoredDraft?: string | null) {
     invalidate();
+    draftIdentity.current = sessionId ? undefined : restoredDraft === null ? undefined : restoredDraft ?? crypto.randomUUID();
     const target = scope(sessionId || null, ws);
     saveSelection(localStorage, target, sessionId, turnId);
     const url = new URL(location.href); url.searchParams.set("view", "chat"); url.searchParams.set("workspace", ws);
     if (sessionId) url.searchParams.set("session", sessionId); else url.searchParams.delete("session");
+    if (draftIdentity.current) url.searchParams.set("draft", draftIdentity.current); else url.searchParams.delete("draft");
     if (turnId) url.searchParams.set("turn", turnId); else url.searchParams.delete("turn");
     historyReplace(url);
     if (selected.current.workspace !== ws) setList([]);
@@ -80,7 +83,7 @@ export function useSession(apiKey: string, active: boolean, fence: { current: nu
       const ws = url.searchParams.get("workspace") ?? selected.current.workspace;
       const sid = url.searchParams.get("session") ?? "";
       if (!actorRef.current?.value.workspaces.some(item => item.workspace_id === ws)) return;
-      if (ws !== selected.current.workspace || sid !== selected.current.id) select(ws, sid, url.searchParams.get("turn"));
+      if (ws !== selected.current.workspace || sid !== selected.current.id || !sid && url.searchParams.get("draft") !== (draftIdentity.current ?? null)) select(ws, sid, url.searchParams.get("turn"), url.searchParams.get("draft"));
     };
     window.addEventListener("popstate", restore);
     return () => window.removeEventListener("popstate", restore);
@@ -106,14 +109,14 @@ export function useSession(apiKey: string, active: boolean, fence: { current: nu
       let sid = route.searchParams.get("session") ?? selected.current.id;
       if (!value.workspaces.some(w => w.workspace_id === ws)) { ws = value.workspaces[0]!.workspace_id; sid = ""; }
       if (!sid) {
-        try { const stored = JSON.parse(localStorage.getItem(CURRENT) ?? "null") as (Scope & { turn_id: string | null }) | null; if (stored && stored.principal_id === value.principal_id && stored.generation === value.generation && stored.workspace_id === ws) sid = stored.session_id ?? ""; } catch { /* 原创建intent由独立严格账本保护。 */ }
+        try { const stored = JSON.parse(localStorage.getItem(CURRENT) ?? "null") as (Scope & { turn_id: string | null }) | null; if (!route.searchParams.has("draft") && stored && stored.principal_id === value.principal_id && stored.generation === value.generation && stored.workspace_id === ws) { sid = stored.session_id ?? ""; draftIdentity.current = sid ? undefined : stored.draft_id; } } catch { /* 原创建intent由独立严格账本保护。 */ }
       }
       const previous = actorRef.current?.value;
       if (previous && (previous.principal_id !== value.principal_id || previous.generation !== value.generation || ws !== selected.current.workspace || JSON.stringify(previous.workspaces) !== JSON.stringify(value.workspaces))) {
         setList([]); setSession(null); setHistory([]); setDetails({}); setTurnEvents({}); setTurnFacts({}); setApprovals([]); setEvents([]);
       }
       actorRef.current = { key, value }; selected.current = { workspace: ws, id: sid }; setActor({ key, value }); setWorkspace(ws); setId(sid); onLegacy(value.legacy);
-      setDraft(readDraft(localStorage, { principal_id: value.principal_id, generation: value.generation, workspace_id: ws, session_id: sid || null })); refreshPending(); setNotice(null);
+      setDraft(readDraft(localStorage, scope(sid || null, ws))); refreshPending(); setNotice(null);
     }).catch(error => {
       if (!current()) return;
       if (error instanceof RequestError && (error.status === 401 || error.status === 403)) {
@@ -319,6 +322,12 @@ export function useSession(apiKey: string, active: boolean, fence: { current: nu
         if (new Set(sessions.map(s => s.id)).size !== sessions.length) throw new Error("对话列表重复，请刷新");
         setList(previous => sameValue(previous, sessions) ? previous : sessions);
         if (!id) { setSession(null); setHistory(previous => previous.length ? [] : previous); return; }
+        if (!sessions.some(item => item.id === id) && session?.id !== id) {
+          const source = object(await request(sessionPath(workspace) + "/" + encodeURIComponent(id) + "/origin", apiKey, undefined, controller.signal));
+          if (!current()) return;
+          if (source.origin === "collaboration") throw new Error("这是 Agent 内部执行记录，请从 Agent 的执行详情查看。");
+          if (source.origin !== "code") throw new Error("会话来源无效");
+        }
         while (current()) {
           if (failure !== undefined) throw failure;
           const sessionRequest = request(sessionPath(workspace) + "/" + encodeURIComponent(id), apiKey, undefined, controller.signal);
@@ -532,17 +541,27 @@ export function useSession(apiKey: string, active: boolean, fence: { current: nu
     let current = () => false;
     try {
       const who = scope(); if (intent.principal_id !== who.principal_id) throw new Error("请连接原身份");
-      select(intent.workspace_id, intent.session_id ?? ""); current = capture(); flight(marker, true);
+      select(intent.workspace_id, intent.session_id ?? "", null, intent.draft_id ?? null); current = capture(); flight(marker, true);
       await performIntent(localStorage, intent, apiKey, false, value => {
         if (!current()) return false;
         const firstDraft = intent.kind === "session" ? readDraft(localStorage, intent) : null;
         select(intent.workspace_id, intent.kind === "session" ? value.id : intent.session_id!, intent.kind === "turn" ? value.id : null);
         if (intent.kind === "turn") { saveDraft(localStorage, intent, ""); setDraft(""); }
-        else if (firstDraft !== null) { saveDraft(localStorage, { ...intent, session_id: value.id }, firstDraft); setDraft(firstDraft); }
+        else if (firstDraft !== null) { saveDraft(localStorage, scope(value.id), firstDraft); setDraft(firstDraft); }
         return true;
       });
     } catch (error) { if (current()) setNotice(chatReason(error)); }
     finally { flight(marker, false); refreshPending(); }
+  }
+  function discardPending(intent: Intent): boolean {
+    try {
+      const identity = scope();
+      if (intent.principal_id !== identity.principal_id) throw new Error("请连接原身份");
+      if (!actorRef.current?.value.workspaces.some(value => value.workspace_id === intent.workspace_id)) throw new Error("没有可用工作区");
+      if (posting(intent) || flights.current.has("find:" + intent.id)) return false;
+      discardIntent(localStorage, intent); refreshPending(); setNotice(null);
+      return true;
+    } catch (error) { setNotice(chatReason(error)); return false; }
   }
   async function control(turn: Turn | null, action: "cancel" | "close" | "resume" | "approval" | "rename", approval?: Record<string, unknown>, allow?: boolean, title?: string, target?: Session, approvalScope: ApprovalScope = "once") {
     const who = actorRef.current, member = who?.value.workspaces.find(w => w.workspace_id === workspace);
@@ -667,18 +686,20 @@ export function useSession(apiKey: string, active: boolean, fence: { current: nu
     finally { flight(marker, false); }
   }
   const visiblePending = ready ? pendingState.values.filter(i => i.principal_id === actor.value.principal_id && actor.value.workspaces.some(w => w.workspace_id === i.workspace_id)) : [];
-  const turnPending = visiblePending.find(i => i.kind === "turn" && i.workspace_id === workspace && i.session_id === id);
-  const newPending = visiblePending.find(i => i.kind === "session" && i.workspace_id === workspace);
+  const turnPending = visiblePending.find(i => i.generation === actor?.value.generation && i.kind === "turn" && i.workspace_id === workspace && i.session_id === id);
+  const newPending = visiblePending.find(i => i.generation === actor?.value.generation && i.kind === "session" && i.workspace_id === workspace && i.draft_id === draftIdentity.current);
+  const currentPending = visiblePending.filter(i => i.generation === actor?.value.generation && i.workspace_id === workspace && (id ? i.kind === "turn" && i.session_id === id : i.kind === "session" && i.draft_id === draftIdentity.current));
+  const otherPending = visiblePending.filter(i => !currentPending.includes(i));
   const currentTurn = history.find(t => t.status === "running") ?? history.find(t => t.status === "queued") ?? history.at(-1) ?? null;
   let pendingControls: ControlIntent[] = []; try { pendingControls = ready ? Object.values(controls()).filter(i => i.principal_id === actor.value.principal_id && i.workspace_id === workspace) : []; } catch { /* 控制事件会明确报告损坏，不能重新POST。 */ }
   const controlling = flights.current.has("close:" + id) || flights.current.has("resume:" + id) || flights.current.has("rename:" + id) || flights.current.has("lifecycle:" + id) || history.some(t => flights.current.has("cancel:" + t.id)) || approvals.some(a => flights.current.has("approval:" + String(a.request_id)));
-  const posting = (i: Intent) => flights.current.has("post:" + JSON.stringify({ principal_id: i.principal_id, generation: i.generation, workspace_id: i.workspace_id, session_id: i.session_id }));
+  const posting = (i: Intent) => flights.current.has("post:" + JSON.stringify({ principal_id: i.principal_id, generation: i.generation, workspace_id: i.workspace_id, session_id: i.session_id, ...(i.draft_id ? { draft_id: i.draft_id } : {}) }));
   const execution = useExecutionPolicy({ apiKey, principalId: ready ? actor.value.principal_id : "",
     generation: ready ? actor.value.generation : 0, workspaceId: workspace, sessionId: id,
     sessionRevision: session?.revision ?? 0,
     enabled: active && ready && session?.id === id && session.workspace_id === workspace && !session.deleted_at,
     running: history.some(turn => turn.status === "queued" || turn.status === "running"), fence,
   }, () => setVersion(value => value + 1));
-  return { execution, actor: ready ? actor.value : null, workspace, id, list: ready ? list : [], listView, setSessionListView, lifecycle, session: ready && session?.id === id ? session : null, history: ready ? history : [], details: ready ? details : {}, turnEvents: ready ? turnEvents : {}, turnFacts: ready ? turnFacts : {}, approvals: ready ? approvals : [], events: ready ? events : [], currentTurn: ready ? currentTurn : null, draft, notice: notice ?? (pendingState.error || null), reading, ready, canWrite: !!membership && membership.role !== "viewer", canApprove: !!membership && membership.role !== "viewer" && membership.approve, pending: visiblePending, pendingControls, turnPending, newPending, sending: ready && flights.current.has("post:" + JSON.stringify(scope(id))), creating: ready && flights.current.has("post:" + JSON.stringify(scope(null))), busy: flights.current.size > 0, controlling, posting, edit, create, createAndSubmit, submit, recover, recoverControl, control, rename, loadDetails, select, refresh: () => { invalidate(); setIdentityVersion(v => v + 1); setVersion(v => v + 1); refreshPending(); } };
+  return { execution, actor: ready ? actor.value : null, workspace, id, list: ready ? list : [], listView, setSessionListView, lifecycle, session: ready && session?.id === id ? session : null, history: ready ? history : [], details: ready ? details : {}, turnEvents: ready ? turnEvents : {}, turnFacts: ready ? turnFacts : {}, approvals: ready ? approvals : [], events: ready ? events : [], currentTurn: ready ? currentTurn : null, draft, notice: notice ?? (pendingState.error || null), reading, ready, canWrite: !!membership && membership.role !== "viewer", canApprove: !!membership && membership.role !== "viewer" && membership.approve, pending: currentPending, otherPending, pendingControls, turnPending, newPending, sending: ready && flights.current.has("post:" + JSON.stringify(scope(id))), creating: ready && flights.current.has("post:" + JSON.stringify(scope(null))), busy: flights.current.size > 0, controlling, posting, edit, create, createAndSubmit, submit, recover, discardPending, recoverControl, control, rename, loadDetails, select, refresh: () => { invalidate(); setIdentityVersion(v => v + 1); setVersion(v => v + 1); refreshPending(); } };
 }
 export type SessionState = ReturnType<typeof useSession>;

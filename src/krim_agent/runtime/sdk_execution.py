@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import traceback
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, cast
@@ -11,6 +13,8 @@ import ai
 from pydantic import JsonValue
 
 from krim_agent.agent_sdk.adapter import (
+    HostBoundaryPark,
+    HostBoundaryStop,
     ProbeResult,
     ProbeStopped,
     SDKAdapter,
@@ -22,7 +26,7 @@ from krim_agent.agent_sdk.host import HostExecution
 from krim_agent.agent_sdk.model import HostModelProvider, agent_tools, sdk_messages
 from krim_agent.config import DEFAULT_TOOL_PARALLELISM, Settings
 from krim_agent.context.types import ContextPolicy, HistorySource
-from krim_agent.contracts import Message, RunEvent, ServiceError, fingerprint
+from krim_agent.contracts import Message, RunEvent, ServiceError, encoded, fingerprint
 from krim_agent.development.contracts import (
     EnvironmentHandle,
     OperationReceipt,
@@ -134,6 +138,9 @@ class SDKExecutionPlan:
     subagents: Any | None = None
     stream_check: Callable[[], None] | None = None
     authorize_request: Callable[[], Awaitable[None]] | None = None
+    host_boundary: Callable[[StepBoundary, Callable[..., Any]],
+                            Awaitable[HostBoundaryStop | HostBoundaryPark | None]] | None = None
+    resume_host_facts: Callable[[], Awaitable[dict[str, Any] | None]] | None = None
 
 
 async def execute_sdk(plan: SDKExecutionPlan) -> ProbeResult:
@@ -178,6 +185,9 @@ async def execute_sdk(plan: SDKExecutionPlan) -> ProbeResult:
         session_sources=history.session_sources,
         run_tools=plan.run_tools,
         host_media=plan.host_media,
+        pruning_enabled=getattr(plan.settings, "context_pruning_enabled", True),
+        pruning_keep_steps=getattr(plan.settings, "context_pruning_keep_steps", 4),
+        pruning_min_bytes=getattr(plan.settings, "context_pruning_min_bytes", 2048),
     )
     host = HostExecution(
         plan.tool_context,
@@ -188,9 +198,15 @@ async def execute_sdk(plan: SDKExecutionPlan) -> ProbeResult:
         model_provider.restore,
     )
     async def input_boundary(boundary: StepBoundary) -> Any:
-        return await plan.subagents.prepare_input(
-            plan.run_id, list(boundary.messages), adapter.checkpoint, initial=False,
-        )
+        if plan.host_boundary is not None:
+            stop = await plan.host_boundary(boundary, adapter.checkpoint)
+            if stop is not None:
+                return stop
+        if plan.subagents is not None:
+            return await plan.subagents.prepare_input(
+                plan.run_id, list(boundary.messages), adapter.checkpoint, initial=False,
+            )
+        return None
 
     async def step_committed(commit: StepCommit) -> None:
         await plan.subagents.commit_step(
@@ -216,7 +232,8 @@ async def execute_sdk(plan: SDKExecutionPlan) -> ProbeResult:
         host=host,
         authorize_media=cast(Any, plan.authorize_media),
         startup_gate=plan.startup_gate,
-        step_boundary=input_boundary if plan.subagents is not None else None,
+        step_boundary=input_boundary
+        if plan.subagents is not None or plan.host_boundary is not None else None,
         on_step_commit=step_committed if plan.subagents is not None else None,
         on_event=sdk_event if plan.subagents is not None else None,
         recover_tool=plan.subagents.recover_tool if plan.subagents is not None else None,
@@ -232,13 +249,28 @@ async def execute_sdk(plan: SDKExecutionPlan) -> ProbeResult:
             initial.extend(await plan.subagents.prepare_input(
                 plan.run_id, initial, adapter.checkpoint, initial=True,
             ))
+        resume_input = None
+        if resuming and plan.resume_host_facts is not None:
+            facts = await plan.resume_host_facts()
+            if facts is not None:
+                resume_input = sdk_messages([Message(role="user", content=encoded(facts))])
         while True:
             result = await adapter.run(
                 ai.Model(id=plan.model_id, provider=model_provider),
                 initial,
                 resume=resuming,
                 replies=replies,
+                resume_input=resume_input,
             )
+            resume_input = None
+            if result.status == "completed" and plan.host_boundary is not None:
+                stop = await plan.host_boundary(StepBoundary(
+                    run_id=plan.run_id, step=adapter.step, messages=tuple(result.messages),
+                ), adapter.checkpoint)
+                if isinstance(stop, HostBoundaryPark):
+                    raise Parked()
+                if stop is not None:
+                    result = ProbeResult("host_completed", result.messages, result.events, stop)
             if result.status != "completed" or plan.subagents is None:
                 break
             # A final response is not root-task completion while accepted
@@ -261,11 +293,26 @@ async def execute_sdk(plan: SDKExecutionPlan) -> ProbeResult:
         cause = first(group)
         if isinstance(cause, (ServiceError, asyncio.CancelledError, TimeoutError)):
             raise cause from None
+        logging.getLogger(__name__).error(
+            "SDK execution failed with unhandled %s: run_id=%s frames=%s",
+            type(cause).__name__,
+            plan.run_id,
+            [
+                (frame.f_code.co_filename.rsplit("/", 1)[-1].rsplit("\\", 1)[-1],
+                 frame.f_code.co_name, line)
+                for frame, line in traceback.walk_tb(cause.__traceback__)
+            ][-12:],
+        )
         raise ServiceError("execution_error") from None
 
     if result.status == "awaiting":
         raise Parked()
-    if result.status != "completed":
+    if result.status not in {"completed", "host_completed"}:
+        logging.getLogger(__name__).error(
+            "SDK execution returned unexpected status=%s run_id=%s",
+            result.status,
+            plan.run_id,
+        )
         raise ServiceError("execution_error")
     plan.check()
     if plan.on_completed is not None:

@@ -139,6 +139,42 @@ class InstallationService:
 
         return await self.store.work_read(operation)
 
+    async def list_bindings(
+        self,
+        actor: PrincipalContext,
+        workspace_id: str,
+        *,
+        conversation_id: str | None = None,
+        installation_id: str | None = None,
+        active_only: bool = True,
+    ) -> tuple[EndpointBinding, ...]:
+        async def operation(conn: AsyncConnection) -> tuple[EndpointBinding, ...]:
+            await self.host.principal(actor, connection=conn)
+            membership = actor.member(workspace_id)
+            query = (
+                select(channel_endpoint_bindings)
+                .join(
+                    channel_installations,
+                    channel_installations.c.id == channel_endpoint_bindings.c.installation_id,
+                )
+                .where(channel_installations.c.workspace_id == workspace_id)
+                .order_by(
+                    channel_endpoint_bindings.c.created_at,
+                    channel_endpoint_bindings.c.id,
+                )
+            )
+            if membership.role != "admin":
+                query = query.where(channel_installations.c.owner_id == actor.principal_id)
+            if conversation_id is not None:
+                query = query.where(channel_endpoint_bindings.c.conversation_id == conversation_id)
+            if installation_id is not None:
+                query = query.where(channel_endpoint_bindings.c.installation_id == installation_id)
+            if active_only:
+                query = query.where(channel_endpoint_bindings.c.active == 1)
+            return tuple(endpoint_view(row) for row in (await conn.execute(query)).mappings())
+
+        return await self.store.work_read(operation)
+
     async def create(
         self,
         actor: PrincipalContext,

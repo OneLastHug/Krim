@@ -70,6 +70,12 @@ class LegacyBusy(Protocol):
         ...
 
 
+class ResourceConflict(Protocol):
+    async def __call__(
+        self, claim: ResourceClaim, holder: Any, connection: AsyncConnection,
+    ) -> str | None: ...
+
+
 def resources_overlap(first: ResourceKey, second: ResourceKey) -> bool:
     if (first.namespace, first.resource_id) != (second.namespace, second.resource_id):
         return False
@@ -125,6 +131,7 @@ class DurableResourceCoordinator:
         canonicalize: ResourceCanonicalizer,
         fingerprint_of: ResourceFingerprint | None = None,
         legacy_busy: LegacyBusy | None = None,
+        conflict_error: ResourceConflict | None = None,
         fine_grained_project_locks: bool = False,
         lease_seconds: float = 120.0,
         poll_seconds: float = 0.05,
@@ -137,6 +144,7 @@ class DurableResourceCoordinator:
         self.canonicalize = canonicalize
         self.fingerprint_of = fingerprint_of
         self.legacy_busy = legacy_busy
+        self.conflict_error = conflict_error
         self.fine_grained = fine_grained_project_locks
         self.lease_seconds = lease_seconds
         self.poll_seconds = poll_seconds
@@ -164,6 +172,9 @@ class DurableResourceCoordinator:
 
     async def _authorize(self, conn: AsyncConnection, claim: ResourceClaim) -> None:
         await self.authorize(claim, conn)
+        await self._owner_live(conn, claim)
+
+    async def _owner_live(self, conn: AsyncConnection, claim: ResourceClaim) -> None:
         row = (await conn.execute(select(runs.c.status, runs.c.stop_requested).where(
             runs.c.id == claim.owner_run_id,
         ))).mappings().first()
@@ -269,7 +280,9 @@ class DurableResourceCoordinator:
         async def confirm() -> dict[str, Any] | None:
             return await self._row(token, missing=True)
 
-        return await self.store.work_write(operation, confirm)
+        result = await self.store.work_write(operation, confirm)
+        self.changed.set()
+        return result
 
     async def _row(self, identity: str, *, missing: bool = False) -> dict[str, Any] | None:
         async def read(conn: AsyncConnection) -> dict[str, Any] | None:
@@ -296,7 +309,7 @@ class DurableResourceCoordinator:
                 raise ServiceError("cancelled" if current["status"] == "cancelled"
                                    else "execution_unknown")
             claim = _claim(current)
-            await self._authorize(conn, claim)
+            await self._owner_live(conn, claim)
             candidates = (await conn.execute(select(requests).where(
                 requests.c.id != identity,
                 requests.c.status.in_(("waiting", "held", "job", "quarantined")),
@@ -307,11 +320,17 @@ class DurableResourceCoordinator:
                 if conflicting(claim.locks, _claim(row).locks):
                     if row["owner_run_id"] == claim.owner_run_id and row["status"] != "waiting":
                         raise ServiceError("self_wait")
+                    if self.conflict_error is not None:
+                        code = await self.conflict_error(claim, row, conn)
+                        if code is not None:
+                            raise ServiceError(code)
                     return None
             if self.legacy_busy is not None:
                 for lock in claim.locks:
                     if await self.legacy_busy(lock.resource, conn):
                         return None
+            await self._authorize(conn, claim)
+            now = self.clock()
             values = dict(current)
             values.update(status="held", expires_at=now + self.lease_seconds, updated_at=now)
             await conn.execute(update(requests).where(

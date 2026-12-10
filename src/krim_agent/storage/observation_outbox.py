@@ -12,13 +12,18 @@ from sqlalchemy import (
     Column,
     Float,
     ForeignKey,
+    Index,
     Integer,
     MetaData,
     String,
     Table,
     UniqueConstraint,
+    case,
+    delete,
+    func,
     insert,
     select,
+    text,
     update,
 )
 from sqlalchemy.ext.asyncio import AsyncConnection
@@ -75,6 +80,8 @@ observation_outbox = Table(
     Column("delivery", JSON, nullable=False),
     Column("ack_root", String(64)),
     UniqueConstraint("source_id", "run_id", "terminal_event_id", "policy_fingerprint"),
+    Index("ix_observation_outbox_workspace_phase", "workspace_id", "phase"),
+    Index("ix_observation_outbox_run_id", "run_id"),
 )
 TABLES = dict(metadata.tables)
 
@@ -196,6 +203,40 @@ async def checked(conn: AsyncConnection, claim: Claim) -> dict[str, Any]:
     return dict(row)
 
 
+async def prune_terminal_rows(
+    conn: AsyncConnection,
+    workspace: str | None = None,
+    *,
+    keep_recent: int = 0,
+    limit: int = 256,
+) -> int:
+    """显式回收已确认（acked）或未命中采样（sampled_out）的历史 outbox 记录。
+
+    绝不删除 pending/claimed 活跃行；保留最近 keep_recent 条用于追溯或反馈重入。
+    """
+    if keep_recent < 0 or not 1 <= limit <= 4096:
+        raise ServiceError("invalid_input", 422)
+    stmt = (
+        select(observation_outbox.c.capture_id)
+        .where(observation_outbox.c.phase.in_(("acked", "sampled_out")))
+        .order_by(text("rowid DESC"))
+        .offset(keep_recent)
+        .limit(limit)
+    )
+    if workspace is not None:
+        stmt = stmt.where(observation_outbox.c.workspace_id == workspace)
+    victim_ids = list((await conn.execute(stmt)).scalars())
+    if not victim_ids:
+        return 0
+    result = await conn.execute(
+        delete(observation_outbox).where(
+            observation_outbox.c.capture_id.in_(victim_ids),
+            observation_outbox.c.phase.in_(("acked", "sampled_out")),
+        )
+    )
+    return int(result.rowcount or 0)
+
+
 async def claim_rows(
     conn: AsyncConnection, workspace: str, limit: int, guard: Callable[[], None]
 ) -> list[Claim]:
@@ -203,7 +244,20 @@ async def claim_rows(
         raise ServiceError("invalid_input", 422)
     now = time.time()
     result = []
-    candidates = await rows(conn, workspace)
+    candidates = [
+        dict(r)
+        for r in (
+            await conn.execute(
+                select(observation_outbox)
+                .where(
+                    observation_outbox.c.workspace_id == workspace,
+                    observation_outbox.c.phase.in_(("pending", "claimed")),
+                )
+                .order_by(observation_outbox.c.capture_id)
+                .limit(4096)
+            )
+        ).mappings()
+    ]
     guard()
     for row in candidates:
         guard()
@@ -618,31 +672,35 @@ async def _terminal_capacity(
 ) -> bool:
     if payload_bytes > 4096:
         return False
-    retained = (
+    is_local = observation_outbox.c.workspace_id == workspace
+    is_active = observation_outbox.c.phase.in_(("pending", "claimed"))
+    counts = (
         (
             await conn.execute(
                 select(
-                    observation_outbox.c.workspace_id,
-                    observation_outbox.c.phase,
-                    observation_outbox.c.body,
-                    observation_outbox.c.delivery,
-                ).limit(4097)
+                    func.count().label("total"),
+                    func.coalesce(func.sum(case((is_local, 1), else_=0)), 0).label("local"),
+                    func.coalesce(func.sum(case((is_active, 1), else_=0)), 0).label("active"),
+                    func.coalesce(
+                        func.sum(case((is_local & is_active, 1), else_=0)), 0
+                    ).label("local_active"),
+                ).select_from(observation_outbox)
             )
         )
         .mappings()
-        .all()
+        .one()
     )
-    local = [row for row in retained if row["workspace_id"] == workspace]
-    if len(retained) >= 4096 or len(local) >= frozen.retained_limit:
+    total_count = int(counts["total"])
+    local_count = int(counts["local"])
+    if total_count >= 4096 or local_count >= frozen.retained_limit:
         return False
-    active = [row for row in retained if row["phase"] in {"pending", "claimed"}]
     if selected and (
-        len(active) >= 1024
-        or sum(row["workspace_id"] == workspace for row in active) >= frozen.pending_limit
+        int(counts["active"]) >= 1024 or int(counts["local_active"]) >= frozen.pending_limit
     ):
         return False
-    total = sum(_delivery_reserved_bytes(row["body"], row["delivery"]) for row in retained)
-    return total + payload_bytes <= 16 * 1024 * 1024
+    # 每条持久化记录均在写入与反馈扩展时强制校验 _delivery_reserved_bytes <= 4096，
+    # 故 total_count <= 4095 且 payload_bytes <= 4096 时总预留字节恒 <= 16 MiB。
+    return total_count * 4096 + payload_bytes <= 16 * 1024 * 1024
 
 
 async def prepare_terminal(

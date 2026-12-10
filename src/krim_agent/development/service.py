@@ -35,6 +35,7 @@ from krim_agent.contracts import (
 from krim_agent.dev_environment.backend import DevelopmentBackend
 from krim_agent.dev_environment.execution import ContainerExecutions
 from krim_agent.dev_environment.locking import ProjectLocks
+from krim_agent.dev_environment.model import EnvironmentError as DevEnvironmentError
 from krim_agent.dev_environment.model import RuntimeSpec
 from krim_agent.dev_environment.preview import DockerPreviewRoutes
 from krim_agent.dev_network.manager import DownloadNetworks
@@ -55,6 +56,13 @@ from krim_agent.development.contracts import (
     PreviewHandle,
     RunOwnership,
 )
+from krim_agent.development.dependencies import (
+    Dependencies,
+    DependencyCapabilityInput,
+    DependencyStatusInput,
+    PrepareDependenciesInput,
+)
+from krim_agent.development.dependency_settings import DependencySettings
 from krim_agent.development.file_tools import (
     EditInput,
     FindInput,
@@ -64,6 +72,7 @@ from krim_agent.development.file_tools import (
     implementation_digest,
     mutation_chunks,
     mutation_command,
+    mutation_payload_and_digest,
     read_text_page,
     worker_source,
 )
@@ -166,12 +175,28 @@ class ShellInput(StrictModel):
                      "use '.' for the root, never '/workspace'."),
     )
     pty: bool = False
-    lifecycle: Literal["run", "project_service"] = "run"
-    timeout_seconds: float | None = Field(default=None, gt=0)
-    wait_seconds: float = Field(default=1.0, ge=0, le=20)
+    lifecycle: Literal["run", "project_service"] = Field(
+        default="run", description="Use project_service for a user-requested preview server.",
+    )
+    timeout_seconds: float | None = Field(
+        default=None, gt=0,
+        description=("Hard lifetime of the entire command/container; expiry kills the service "
+                     "and invalidates its preview. For a persistent preview omit this or use null, "
+                     "unless a bounded lifetime is explicitly needed. Secret references still "
+                     "require a finite lifetime. This is not the startup wait."),
+    )
+    wait_seconds: float = Field(
+        default=15.0, ge=0, le=60,
+        description=(
+            "How long this tool call waits for initial output/status before returning "
+            "(default 15s for run commands, 3s when omitted for project_service; max 60s). "
+            "A running process continues afterward; this does not limit its lifetime."
+        ),
+    )
     download_policy: str | None = Field(
         default=None, min_length=1, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
     )
+    network: Literal["auto", "offline"] = "auto"
     secret_refs: list[str] = Field(default_factory=list, max_length=8)
 
     _relative_cwd = field_validator("cwd")(
@@ -183,6 +208,8 @@ class ShellInput(StrictModel):
 
     @model_validator(mode="after")
     def bounded_download(self) -> ShellInput:
+        if self.network == "offline" and self.download_policy is not None:
+            raise ValueError("offline commands cannot select a download policy")
         if self.download_policy is not None and self.lifecycle != "run":
             raise ValueError("downloads require a run-owned command")
         if (
@@ -197,6 +224,16 @@ class ShellInput(StrictModel):
 
 class ProcessInput(StrictModel):
     process_id: str = Field(min_length=1, max_length=128)
+
+
+class ProcessStatusInput(ProcessInput):
+    wait_seconds: float = Field(
+        default=0.0, ge=0, le=30,
+        description=(
+            "Optional bounded wait (0-30s) for a running process to reach a terminal state "
+            "before returning status."
+        ),
+    )
 
 
 class OutputInput(ProcessInput):
@@ -314,6 +351,8 @@ class DevelopmentService:
             configuration,
         )
         self.repositories = DevelopmentStore(store)
+        self.dependency_settings = DependencySettings(self)
+        self.dependencies = Dependencies(self)
         self._file_worker_source = worker_source()
         self.access_repository = SQLiteAccessRepository(store)
         self.vault = vault or NoSecretVault()
@@ -385,7 +424,14 @@ class DevelopmentService:
                 configuration.preview.origins(), WebsocketsConnector(self.preview_routes),
             )
             if configuration.browser is not None:
-                self.browsers = BrowserWorkers(self.preview_app, configuration.browser)
+                preview_port = (
+                    configuration.preview.listener.preview_port
+                    if configuration.preview.listener is not None
+                    else 443
+                )
+                self.browsers = BrowserWorkers(
+                    self.preview_app, configuration.browser, preview_port=preview_port
+                )
 
     async def _secret_workspace(self, request: CommandRequest) -> str:
         actor = self.identities.resolve(request.authorization.actor_id)
@@ -553,6 +599,8 @@ class DevelopmentService:
         expected_revision: int, hosts: tuple[str, ...], expires_at: float,
         revoked: bool = False,
     ) -> NetworkGrant:
+        if policy_id == "project-dependencies" or policy_id.startswith("project-dependencies-"):
+            raise ServiceError("invalid_input", 422)
         project = await self.sandbox.project(actor, project_id, write=True)
         actor.owns(project["workspace_id"], project["principal_id"], write=True, approve=True)
         if not time.time() < expires_at:
@@ -1049,23 +1097,36 @@ class DevelopmentService:
         values: ShellInput,
         identity: OperationIdentity,
         approval_id: str | None,
+        *, activate: bool = True,
     ) -> CommandRequest:
+        policy_ref = values.download_policy
+        if values.network == "auto" and values.lifecycle == "run" and policy_ref is None:
+            policy_ref = await self.dependency_settings.policy(
+                scope.actor, scope.environment.project_id,
+            )
         ref = AuthorizationRef(
             actor_id=scope.actor.principal_id,
             actor_generation=scope.actor.generation,
             project_id=scope.environment.project_id,
             approval_id=approval_id,
             arguments_digest="0" * 64,
-            network_policy_ref=values.download_policy,
+            network_policy_ref=policy_ref,
             secret_refs=tuple(values.secret_refs),
         )
+        dump = values.model_dump(exclude={"download_policy", "secret_refs", "network"})
+        if values.lifecycle == "project_service" and "wait_seconds" not in values.model_fields_set:
+            dump["wait_seconds"] = 3.0
         request = CommandRequest(
             operation_id=identity.operation_id,
             environment=scope.environment,
             ownership=scope.ownership,
             authorization=ref,
-            **values.model_dump(exclude={"download_policy", "secret_refs"}),
+            **dump,
         )
+        if activate:
+            request = request.model_copy(update={
+                "command": await self.dependencies.activate(scope, values.cwd, request.command),
+            })
         intent = command_intent(request, workspace_id=scope.workspace_id)
         return request.model_copy(
             update={
@@ -1075,15 +1136,19 @@ class DevelopmentService:
 
     async def bootstrap_approval_projection(
         self, invocation: Invocation, request: dict[str, JsonValue], intent: Any,
+        *, child_workspace: Any = None,
     ) -> dict[str, JsonValue]:
         """Project the fixed peer bootstrap before an SDK checkpoint exists."""
         from krim_agent.contracts import fingerprint
         from krim_agent.subagents.isolated_bootstrap import bootstrap_command
-        from krim_agent.subagents.workspace import WorkspaceLimits
+        from krim_agent.subagents.providers.process import workspace_prepare_options
 
         values = {
             "command": bootstrap_command(
-                intent.assignment.directory, WorkspaceLimits().copy_bounds(),
+                intent.assignment.directory,
+                workspace_prepare_options(
+                    intent.assignment, intent.baseline, child_workspace=child_workspace,
+                ),
             ),
             "wait_seconds": 20,
         }
@@ -1134,12 +1199,58 @@ class DevelopmentService:
             },
         }
 
+    async def child_bootstrap_approval_projection(
+        self, invocation: Invocation, request: dict[str, JsonValue], facts: Any,
+    ) -> dict[str, JsonValue]:
+        from types import SimpleNamespace
+
+        return await self.bootstrap_approval_projection(
+            invocation, request, SimpleNamespace(
+                assignment=facts.assignment, baseline=facts.baseline,
+                phase="pending", run_id=invocation.run_id,
+            ), child_workspace=facts,
+        )
+
     async def approval_projection(
         self, invocation: Invocation, request: dict[str, JsonValue]
     ) -> dict[str, JsonValue]:
-        if (invocation.name not in {"shell", "write", "edit", "remove"}
+        if (invocation.name not in {"shell", "write", "edit", "remove", "prepare_dependencies"}
                 and not invocation.name.startswith("git_")):
             return request
+        if (invocation.name == "prepare_dependencies"
+                and invocation.call_id == "dependency-" + invocation.run_id):
+            from krim_agent.development.dependency_execution import invocation_identity
+
+            resolved = (await self.scope(
+                invocation.run_id, lambda: None,
+                ExecutionBudget(asyncio.get_running_loop().time() + 30),
+            )).tools
+            assert isinstance(resolved, DevelopmentScope)
+            entry = await self.dependencies.entrypoint(resolved.ownership.session_id)
+            if (entry is None or entry["actor_id"] != resolved.actor.principal_id
+                    or entry["actor_generation"] != resolved.actor.generation
+                    or entry["project_id"] != resolved.environment.project_id):
+                raise ServiceError("permission_denied", 403)
+            expected, identity = invocation_identity(
+                invocation.run_id, entry["parameters"], invocation.tool_hash,
+                resolved.environment, resolved.ownership,
+            )
+            if expected != invocation:
+                raise ServiceError("facts_corrupt")
+            body = PrepareDependenciesInput.model_validate(entry["parameters"])
+            digest = await self.dependencies.manifests(resolved, body.cwd)
+            command = await self._command(
+                resolved, self.dependencies.shell(body, digest), identity,
+                cast(str, request["request_id"]), activate=False,
+            )
+            return {**request, "project_access": {
+                "actor_id": resolved.actor.principal_id,
+                "actor_generation": resolved.actor.generation,
+                "owner_id": resolved.ownership.owner_id, "workspace_id": resolved.workspace_id,
+                "project_id": resolved.environment.project_id,
+                "operation_id": identity.operation_id, "action": "shell.execute",
+                "arguments_digest": command.authorization.arguments_digest,
+            }}
         saved = await self.store.read_checkpoint(invocation.run_id)
         if saved is None:
             raise ServiceError("facts_corrupt")
@@ -1176,13 +1287,19 @@ class DevelopmentService:
                 operation, git_scope, identity, cast(str, request["request_id"]),
             )
             return {**request, "project_access": cast(JsonValue, derived.approval_projection)}
-        model = {"write": WriteInput, "edit": EditInput, "remove": RemoveInput}.get(
+        model = {"write": WriteInput, "edit": EditInput, "remove": RemoveInput,
+                 "prepare_dependencies": PrepareDependenciesInput}.get(
             invocation.name, ShellInput,
         )
         values = model.model_validate(parse_json(invocation.arguments_json))
-        shell = (self._file_shell(values)
-                 if isinstance(values, (WriteInput, EditInput, RemoveInput)) else values)
-        command = await self._command(scope, shell, identity, cast(str, request["request_id"]))
+        if isinstance(values, PrepareDependenciesInput):
+            digest = await self.dependencies.manifests(scope, values.cwd)
+            shell = self.dependencies.shell(values, digest)
+        else:
+            shell = (self._file_shell(values)
+                     if isinstance(values, (WriteInput, EditInput, RemoveInput)) else values)
+        command = await self._command(scope, shell, identity, cast(str, request["request_id"]),
+                                      activate=not isinstance(values, PrepareDependenciesInput))
         intent = command_intent(command, workspace_id=scope.workspace_id)
         return {
             **request,
@@ -1200,12 +1317,28 @@ class DevelopmentService:
 
     def _file_shell(self, values: WriteInput | EditInput | RemoveInput) -> ShellInput:
         return ShellInput(command=mutation_command(values, self._file_worker_source),
-                          timeout_seconds=None, wait_seconds=0)
+                          timeout_seconds=None, wait_seconds=0, network="offline")
 
     async def execute(
         self, invocation: Invocation, parameters: BaseModel, context: Any
     ) -> JsonValue:
         scope = self.current(invocation)
+        if isinstance(parameters, DependencyCapabilityInput):
+            return cast(JsonValue, await self.dependency_settings.read(
+                scope.actor, scope.environment.project_id,
+            ))
+        if isinstance(parameters, DependencyStatusInput):
+            return cast(JsonValue, await self.dependencies.get(
+                scope.actor, scope.environment.project_id, parameters.preparation_id,
+            ))
+        if isinstance(parameters, PrepareDependenciesInput):
+            identity = CURRENT_OPERATION.get()
+            if identity is None or identity.call_id != invocation.call_id:
+                raise ServiceError("facts_corrupt")
+            snapshot = await self.store.snapshot(invocation.run_id)
+            return cast(JsonValue, await self.dependencies.prepare(
+                scope, parameters, identity, _approved_request(snapshot, invocation.call_id),
+            ))
         if isinstance(parameters, (GitExecutionRequest, GitTreeRequest)):
             if self.git is None:
                 raise ServiceError("permission_denied", 403)
@@ -1244,10 +1377,66 @@ class DevelopmentService:
             request = await self._command(scope, values, identity, approval)
             await self.repositories.operations.bind_command(identity, request)
             if isinstance(parameters, ShellInput):
-                from krim_agent.development.output import shell_receipt
+                from krim_agent.development.output import service_lifetime, shell_receipt
 
                 command_handle = await self.terminal.submit(request)
-                return await shell_receipt(command_handle, self.terminal.read_output)
+                receipt = await shell_receipt(command_handle, self.terminal.read_output)
+                if request.lifecycle == "project_service":
+                    receipt["service_lifetime"] = service_lifetime(request)
+                return receipt
+            # Fast path: execute the fixed file worker inside the already-running
+            # verified project environment container (gVisor/runsc, non-root, offline)
+            # to avoid per-file container cold-boot/destroy latency (~6.5s -> ~0.15s).
+            fast_exec = (
+                getattr(self.environments, "execute_file_worker", None)
+                if isinstance(self.terminal, TerminalBackend)
+                else None
+            )
+            if callable(fast_exec):
+                stdin_bytes, payload_digest = mutation_payload_and_digest(parameters)
+                try:
+                    fast_reply = await fast_exec(
+                        scope.environment,
+                        self._file_worker_source,
+                        payload_digest,
+                        stdin_bytes,
+                        timeout_seconds=20.0,
+                    )
+                except OSError:
+                    fast_reply = None
+                except DevEnvironmentError as error:
+                    if error.code in {
+                        "environment_binding_drift",
+                        "environment_configuration_drift",
+                    }:
+                        raise
+                    fast_reply = None
+                except ServiceError as error:
+                    if error.code in {
+                        "permission_denied",
+                        "environment_binding_drift",
+                        "environment_configuration_drift",
+                    }:
+                        raise
+                    fast_reply = None
+                if fast_reply is not None:
+                    scope.check()
+                    fast_code, fast_stdout, _fast_stderr = fast_reply
+                    try:
+                        fast_result = parse_json(fast_stdout.strip())
+                        if (
+                            isinstance(fast_result, dict)
+                            and type(fast_result.get("ok")) is bool
+                            and fast_result["ok"] == (fast_code == 0)
+                        ):
+                            return {
+                                **fast_result,
+                                "process_id": "exec-" + identity.operation_id,
+                                "exit_code": fast_code,
+                            }
+                    except (ValueError, RecursionError):
+                        pass
+            # Fallback: durable per-command execution container.
             # Terminal admission owns the once-only stdin send. An existing or
             # uncertain process is inspected, never given the body a second time.
             command_handle = await self.terminal.submit(
@@ -1396,10 +1585,32 @@ class DevelopmentService:
                 expected_environment.environment_id, expected_environment.generation,
             ) or registered.handle.ownership.session_id != scope.ownership.session_id:
                 raise ServiceError("permission_denied", 403)
-            handle = await self.register_preview(
-                scope.actor, scope.environment.project_id, parameters.process_id,
-                parameters.port, request_key=identity.operation_id,
-            )
+            try:
+                handle = await self.register_preview(
+                    scope.actor, scope.environment.project_id, parameters.process_id,
+                    parameters.port, request_key=identity.operation_id,
+                )
+            except ServiceError as error:
+                if error.code not in {
+                    "preview_inactive", "preview_not_ready", "preview_route_unavailable",
+                    "preview_route_invalidated", "preview_route_capacity",
+                }:
+                    raise
+                from krim_agent.development.output import service_lifetime
+
+                observed = await self.terminal.inspect(registered.handle)
+                scope.check()
+                return {
+                    "ok": False, "code": error.code,
+                    "process": observed.model_dump(mode="json"),
+                    "service_lifetime": service_lifetime(registered.request),
+                    "next_action": "No usable preview is confirmed. Inspect process_status and "
+                    "read_output for this original process. If it exited, start a new "
+                    "project_service with the intended lifetime and register the new process. "
+                    "Use wait_seconds for startup waiting; timeout_seconds kills the service "
+                    "when it expires. Do not replay an unknown launch or publish access_path "
+                    "as a public GET link.",
+                }
             return cast(JsonValue, handle.model_dump(mode="json"))
         if isinstance(parameters, PreviewInput):
             try:
@@ -1447,7 +1658,12 @@ class DevelopmentService:
                 raise ServiceError("permission_denied")
             result: BaseModel
             if isinstance(parameters, OutputInput):
-                result = await self.terminal.read_output(record.handle, parameters.cursor)
+                page = await self.terminal.read_output(record.handle, parameters.cursor)
+                status = await self.terminal.inspect(record.handle)
+                payload = page.model_dump(mode="json")
+                payload["state"] = status.state
+                payload["exit_code"] = status.exit_code
+                return cast(JsonValue, payload)
             elif isinstance(parameters, StdinInput):
                 await self._grant(scope)
                 await self.terminal.write_stdin(
@@ -1458,6 +1674,16 @@ class DevelopmentService:
                 result = await self.terminal.cancel(record.handle)
             else:
                 result = await self.terminal.inspect(record.handle)
+                if isinstance(parameters, ProcessStatusInput) and parameters.wait_seconds > 0:
+                    loop = asyncio.get_running_loop()
+                    deadline = loop.time() + parameters.wait_seconds
+                    while result.state in {"accepted", "running"}:
+                        remaining = deadline - loop.time()
+                        if remaining <= 0:
+                            break
+                        scope.check()
+                        await asyncio.sleep(min(0.2, remaining))
+                        result = await self.terminal.inspect(record.handle)
             return cast(JsonValue, result.model_dump(mode="json"))
         if isinstance(parameters, FindInput):
             return cast(JsonValue, await self.sandbox.find_files(
@@ -1742,19 +1968,50 @@ class DevelopmentService:
         async def unavailable(_parameters: BaseModel) -> JsonValue:
             raise ServiceError("workspace_contract_required")
 
-        digest = implementation_digest(Path(__file__).read_text(encoding="utf-8"))
+        sources = (Path(__file__), *(Path(__file__).parent / name for name in (
+            "dependencies.py", "dependency_settings.py", "dependency_worker.py",
+            "dependency_execution.py",
+        )))
+        digest = implementation_digest("\n".join(
+            path.read_text(encoding="utf-8") for path in sources
+        ))
         specs: list[tuple[str, type[BaseModel], str, str]] = [
+            ("dependency_capabilities", DependencyCapabilityInput, "read",
+             "Inspect dependency download authorization, expiry, supported managers and limits. "
+             "Does not grant network access. Approved downloads need no policy ID."),
+            ("prepare_dependencies", PrepareDependenciesInput, "command",
+             "Install and verify npm/Python dependencies from manifests in the authorized cwd. "
+             "Uses npm ci with a lock, npm install without one, and project .venv for pip. "
+             "Retains install scripts, logs, process ID and a durable preparation receipt. "
+             "Use dependency_status until ready; installation is not project test success. "
+             "Never replay an unknown install. Unsupported managers need a supported environment."),
+            ("dependency_status", DependencyStatusInput, "read",
+             "Inspect the original dependency preparation and verified result; never restart it."),
             (
                 "shell",
                 ShellInput,
                 "command",
-                "Run project Shell commands (wait_seconds <= 20; cwd is project-relative, "
-                "'.' for root). Inspect exit_code and use "
-                "read_output to read logs. Use write/edit for file changes; project_service "
-                "retains explicitly requested services.",
+                "Run project Shell commands (wait_seconds default 15s, max 60s; cwd is "
+                "project-relative, '.' for root). Inspect exit_code and use "
+                "dependency_capabilities/prepare_dependencies for package installation. "
+                "Approved project downloads are bound by the host; use network=offline to opt out. "
+                "read_output to read logs (also returns current state and exit_code). "
+                "Use write/edit for file changes; project_service "
+                "retains explicitly requested services and their project resource lease. "
+                "For a persistent preview use lifecycle=project_service and omit timeout_seconds "
+                "(null); use wait_seconds=3..5 for startup waiting. An explicit timeout_seconds is "
+                "a hard service lifetime and kills it even after preview registration. "
+                "Secret references require an explicit finite lifetime; never remove that bound. "
+                "Finish file changes and workspace checks before starting a persistent service. "
+                "While it runs, use process_status/read_output/preview_status; stop that service "
+                "before conflicting file or shell operations. Each command has its own container: "
+                "localhost in a new shell is not another service's localhost.",
             ),
-            ("process_status", ProcessInput, "read", "Read process status without restarting it."),
-            ("read_output", OutputInput, "read", "Read process output using a byte cursor."),
+            ("process_status", ProcessStatusInput, "read",
+             "Read process status without restarting it; optionally wait_seconds (0-30s) "
+             "for completion."),
+            ("read_output", OutputInput, "read",
+             "Read process output using a byte cursor; also returns current state and exit_code."),
             ("write_stdin", StdinInput, "write", "Send terminal input or close stdin."),
             ("stop_process", ProcessInput, "write", "Stop the complete execution unit."),
             ("read", ReadInput, "read", "Read UTF-8 text with byte offset/limit and sha256. "
@@ -1767,9 +2024,10 @@ class DevelopmentService:
             ("find", FindInput, "read", "Find project files by glob, with bounded pagination."),
             ("search", SearchInput, "read", "Search a project file or directory, "
              "returning bounded matches with line numbers and up to 3 context lines."),
-            ("write", WriteInput, "write", "Create a UTF-8 file. "
+            ("write", WriteInput, "write", "Create or update a UTF-8 file. "
              "Existing files require expected_sha256 from read; null means create-only. "
-             "Parent directories must exist. Returns ok, size and sha256. "
+             "create_parents=true by default automatically creates missing parent directories. "
+             "Returns ok, size and sha256. "
              "If state=pending/unknown, "
              "use process_status/read_output and inspect the target; never repeat blindly."),
             ("remove", RemoveInput, "write",
@@ -1783,7 +2041,11 @@ class DevelopmentService:
         if self.previews is not None:
             specs.extend([
                 ("preview_register", PreviewRegisterInput, "write",
-                 "Register a running project_service port for an authorized preview."),
+                 "Register a running project_service port for an authorized preview. "
+                 "Registration does not extend the service's hard timeout. Check the returned "
+                 "ok/code/process facts and use preview_status until ready "
+                 "before claiming success. "
+                 "Use the product preview UI; access_path is a POST API, not a public GET link."),
                 ("preview_status", PreviewStatusInput, "read",
                  "Inspect or wait for an authorized preview; returns no browser ticket."),
                 ("preview_stop", PreviewInput, "write",
@@ -1833,6 +2095,7 @@ class DevelopmentService:
                     else "read",
                     scoped_executor=self.execute,
                     capability=capability,
+                    concurrency="parallel" if capability == "read" else "exclusive",
                     description=description,
                 )
                 for name, model, capability, description in specs

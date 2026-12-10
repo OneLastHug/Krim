@@ -102,8 +102,16 @@ async def data_resource_receipt(request, monkeypatch):
 
     from test_session_read_sides import Connections
 
-    from krim_agent.execution.linux import fds
     from krim_agent.storage.sqlite import SQLiteStore
+
+    def fds() -> dict[str, str]:
+        result: dict[str, str] = {}
+        for fd in os.listdir("/proc/self/fd"):
+            try:
+                result[fd] = os.readlink("/proc/self/fd/" + fd)
+            except FileNotFoundError:
+                pass
+        return result
 
     original = SQLiteStore.open
     probes = []

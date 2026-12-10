@@ -42,6 +42,13 @@ class ChannelRuntime:
     async def _poll(self, direction: str) -> None:
         queue = self.channels.inbox if direction == "inbox" else self.channels.outbox
         while not self.closed:
+            adapters = getattr(self.channels.outbox, "adapters", None)
+            if adapters is not None and not adapters:
+                try:
+                    await asyncio.wait_for(self._stop.wait(), timeout=self.poll_interval)
+                except TimeoutError:
+                    pass
+                continue
             try:
                 result = await queue.run_once(self._worker_id + "-" + direction)
                 if result is not None:

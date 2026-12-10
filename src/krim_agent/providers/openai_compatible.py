@@ -57,7 +57,40 @@ _RETRY_ATTEMPTS = 3
 _RETRY_BASE_DELAY = 0.5
 _RETRY_MAX_DELAY = 10.0
 _RETRYABLE_STATUS = frozenset({429, 500, 502, 503, 504})
-_RETRYABLE_CODES = frozenset({"provider_network", "provider_timeout"})
+_RETRYABLE_CODES = frozenset({
+    "provider_network",
+    "provider_timeout",
+    "provider_rate_limited",
+    "provider_upstream_unavailable",
+})
+_ERROR_TAG_PATTERN = re.compile(r"^[A-Za-z0-9_.:-]{1,48}$")
+
+
+def _sanitize_error_tag(value: Any) -> str | None:
+    if isinstance(value, int) and not isinstance(value, bool):
+        return str(value)
+    if not isinstance(value, str):
+        return None
+    trimmed = value.strip()
+    if _ERROR_TAG_PATTERN.fullmatch(trimmed) is None:
+        return None
+    return trimmed
+
+
+def _http_status_code(status: int) -> str:
+    if status in {401, 403}:
+        return "provider_auth_error"
+    if status == 402:
+        return "provider_quota_exceeded"
+    if status == 404:
+        return "provider_model_not_found"
+    if status == 429:
+        return "provider_rate_limited"
+    if status in {400, 422}:
+        return "provider_invalid_request"
+    if status in {500, 502, 503, 504}:
+        return "provider_upstream_unavailable"
+    return "provider_http_error"
 
 
 class ProviderError(ServiceError):
@@ -66,29 +99,73 @@ class ProviderError(ServiceError):
 
 def _stream_error(raw: Any) -> ProviderError:
     """Classify explicit remote errors without retaining or logging their text."""
-    known = {
-        "server_error": (503, "transient"),
-        "internal_error": (503, "transient"),
-        "internal_server_error": (503, "transient"),
-        "service_unavailable": (503, "transient"),
-        "overloaded_error": (503, "transient"),
-        "rate_limit_error": (429, "rate_limit"),
-        "rate_limit_exceeded": (429, "rate_limit"),
-        "authentication_error": (401, "authentication"),
-        "invalid_api_key": (401, "authentication"),
-        "invalid_request_error": (400, "invalid_request"),
-        "context_length_exceeded": (400, "invalid_request"),
-        "insufficient_quota": (400, "quota"),
+    known: dict[str, tuple[str, int, str]] = {
+        "server_error": ("provider_upstream_unavailable", 503, "transient"),
+        "internal_error": ("provider_upstream_unavailable", 503, "transient"),
+        "internal_server_error": ("provider_upstream_unavailable", 503, "transient"),
+        "service_unavailable": ("provider_upstream_unavailable", 503, "transient"),
+        "overloaded_error": ("provider_upstream_unavailable", 503, "transient"),
+        "upstream_error": ("provider_upstream_unavailable", 502, "transient"),
+        "bad_gateway": ("provider_upstream_unavailable", 502, "transient"),
+        "gateway_timeout": ("provider_upstream_unavailable", 504, "transient"),
+        "channel_error": ("provider_upstream_unavailable", 503, "transient"),
+        "stream_error": ("provider_upstream_unavailable", 503, "transient"),
+        "temporarily_unavailable": ("provider_upstream_unavailable", 503, "transient"),
+        "api_error": ("provider_upstream_unavailable", 503, "transient"),
+        "timeout": ("provider_timeout", 504, "transient"),
+        "request_timeout": ("provider_timeout", 504, "transient"),
+        "500": ("provider_upstream_unavailable", 500, "transient"),
+        "502": ("provider_upstream_unavailable", 502, "transient"),
+        "503": ("provider_upstream_unavailable", 503, "transient"),
+        "504": ("provider_upstream_unavailable", 504, "transient"),
+        "rate_limit_error": ("provider_rate_limited", 429, "rate_limit"),
+        "rate_limit_exceeded": ("provider_rate_limited", 429, "rate_limit"),
+        "429": ("provider_rate_limited", 429, "rate_limit"),
+        "authentication_error": ("provider_auth_error", 401, "authentication"),
+        "invalid_api_key": ("provider_auth_error", 401, "authentication"),
+        "permission_error": ("provider_auth_error", 403, "authentication"),
+        "invalid_request_error": ("provider_invalid_request", 400, "invalid_request"),
+        "context_length_exceeded": ("provider_context_length", 400, "context_length"),
+        "model_not_found": ("provider_model_not_found", 404, "model_not_found"),
+        "insufficient_quota": ("provider_quota_exceeded", 402, "quota"),
     }
-    values = (raw.get("code"), raw.get("type")) if isinstance(raw, dict) else ()
-    matched = next((known[value] for value in values if isinstance(value, str)
-                    and value in known), None)
+    raw_code = (
+        _sanitize_error_tag(raw.get("code"))
+        if isinstance(raw, dict)
+        else _sanitize_error_tag(raw)
+    )
+    raw_type = _sanitize_error_tag(raw.get("type")) if isinstance(raw, dict) else None
+    raw_status = (
+        raw.get("status")
+        if isinstance(raw, dict) and type(raw.get("status")) is int
+        else None
+    )
+    candidates = [
+        item.casefold()
+        for item in (raw_code, raw_type)
+        if item is not None
+    ]
+    matched = next((known[value] for value in candidates if value in known), None)
+    if matched is None and raw_status is not None:
+        mapped = _http_status_code(raw_status)
+        if mapped != "provider_http_error":
+            category = (
+                "transient"
+                if raw_status >= 500
+                else ("rate_limit" if raw_status == 429 else "http")
+            )
+            matched = (mapped, raw_status, category)
     logging.getLogger(__name__).warning(
-        "Provider stream error: category=%s", matched[1] if matched else "unclassified",
+        "Provider stream error: category=%s mapped=%s raw_code=%s raw_type=%s raw_status=%s",
+        matched[2] if matched else "unclassified",
+        matched[0] if matched else "provider_protocol",
+        raw_code,
+        raw_type,
+        raw_status,
     )
-    return ProviderError("provider_http_error", matched[0]) if matched else ProviderError(
-        "provider_protocol",
-    )
+    if matched is not None:
+        return ProviderError(matched[0], matched[1])
+    return ProviderError("provider_protocol")
 
 
 class OpenAICompatibleConfig(StrictModel):
@@ -902,7 +979,13 @@ class OpenAICompatibleProvider:
         if 300 <= response.status_code < 400:
             code = "provider_redirect"
         elif response.status_code != 200:
-            code = "provider_http_error"
+            code = _http_status_code(response.status_code)
+            logging.getLogger(__name__).warning(
+                "Provider HTTP error: model=%s status=%d code=%s",
+                self.config.model,
+                response.status_code,
+                code,
+            )
         elif (
             response.headers.get("content-type", "").split(";")[0].strip().lower()
             != "text/event-stream"
@@ -910,7 +993,7 @@ class OpenAICompatibleProvider:
         ):
             code = "provider_protocol"
         if code:
-            boundary.error = ProviderError(code)
+            boundary.error = ProviderError(code, response.status_code)
             await settled(response.aclose())
             raise boundary.error
         response.stream = _GuardedStream(response, boundary)

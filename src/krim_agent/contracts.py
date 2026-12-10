@@ -62,7 +62,10 @@ ERROR_CODES = frozenset(
         "compaction_budget",
         "workspace_contract_required",
         "workspace_unavailable",
+        "workspace_initialization_failed",
+        "work_mode_selection_required",
         "workspace_busy",
+        "workspace_conflict",
         # Execution-environment resolution: never a silent switch to another
         # environment, always the concrete reason the requested one is unusable.
         "environment_unavailable",
@@ -115,6 +118,8 @@ ERROR_CODES = frozenset(
         "tool_binding_changed",
         "provider_event",
         "provider_config",
+        "secret_vault_unconfigured",
+        "secret_vault_unavailable",
         "provider_not_configured",
         "provider_request_limit",
         "provider_response_limit",
@@ -125,6 +130,13 @@ ERROR_CODES = frozenset(
         "provider_incomplete_stream",
         "provider_http_error",
         "provider_auth",
+        "provider_auth_error",
+        "provider_rate_limited",
+        "provider_quota_exceeded",
+        "provider_context_length",
+        "provider_model_not_found",
+        "provider_upstream_unavailable",
+        "provider_invalid_request",
         "provider_models_unsupported",
         "provider_redirect",
         "provider_timeout",
@@ -151,6 +163,7 @@ ERROR_CODES = frozenset(
         "capacity",
         "closed",
         "self_wait",
+        "project_service_running",
         "invalid_cursor",
         "database_invalid",
         "database_busy",
@@ -173,6 +186,14 @@ ERROR_CODES = frozenset(
         "development_listener_unconfigured",
         "local_only",
         "body_too_large",
+        "payload_too_large",
+        "dependency_manifest_missing",
+        "dependency_output_unavailable",
+        "interaction_pending",
+        "project_required",
+        "report_pages_required",
+        "session_execution_policy_required",
+        "session_management_unavailable",
         "source_not_eligible",
         "source_changed",
         "candidate_input_mismatch",
@@ -318,7 +339,9 @@ class RunEvent(StrictModel):
 class ToolObservation(StrictModel):
     # Added only by the host's fixed workspace-step emitter. Keep model-facing
     # observation payloads unchanged; raw run events retain this provenance.
-    host_operation: Literal["workspace_prepare", "workspace_action"] | None = Field(
+    host_operation: Literal[
+        "workspace_prepare", "workspace_action", "dependency_prepare",
+    ] | None = Field(
         default=None, exclude=True,
     )
     outcome_version: Literal["tool-outcome/1"] | None = Field(
@@ -362,6 +385,9 @@ class RunFacts(StrictModel):
     events: list[RunEvent]
     token_usage: dict[str, JsonValue] | None = None
     usage_complete: bool = False
+    observed_token_usage: dict[str, JsonValue] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
 
 
 class ApprovalReply(StrictModel):

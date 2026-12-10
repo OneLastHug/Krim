@@ -26,6 +26,7 @@ from krim_agent.subagents.workspace import (
     WorkspaceLimits,
     WorkspacePatch,
     WorkspacePort,
+    baseline_fingerprint,
     workspace_directory,
 )
 
@@ -64,14 +65,7 @@ class PeerBaselineReader(SandboxWorkspaceReader):
 
 
 def _baseline_digest(baseline: WorkspaceBaseline) -> str:
-    return fingerprint({
-        "mode": baseline.mode,
-        "project_id": baseline.project_id,
-        "input_version": baseline.input_version,
-        "manifest": [entry.model_dump(mode="json") for entry in baseline.manifest],
-        "head": baseline.head,
-        "truncated": baseline.truncated,
-    })
+    return baseline_fingerprint(baseline)
 
 
 def _file_path(path: str) -> None:
@@ -358,7 +352,7 @@ class PeerWorkspaceArtifacts:
         snapshot.check_patch(fresh)
         if fresh.fingerprint != expected_patch_fingerprint:
             raise ServiceError("artifact_conflict")
-        removed = await isolation.discard(snapshot.assignment)
+        removed = await isolation.discard(snapshot.assignment, snapshot.baseline)
         if port._after_effect_error is not None:
             raise port._after_effect_error
         return removed

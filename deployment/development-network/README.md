@@ -1,5 +1,14 @@
 # 受控开发下载
 
+Code / Agent 依赖安装产品接入的完整方案见
+[依赖安装与环境准备实施计划](DEPENDENCY-INSTALLATION-PLAN.md)。当前实现已交付
+项目级标准/自定义下载授权、准备依赖入口、npm/pip 验证回执、审批恢复和 Code /
+Agent 共用状态；下文仍是现有下载通道的实现与验收边界。
+
+`verify_dependencies.py` 在真实 Docker/runsc 隔离容器中验证标准来源安装、安装脚本、
+原生包运行、离线复用和未授权目标拒绝。`verify_dependency_application.py` 用当前
+产品 API 与固定宿主入口验证真实授权、审批、准备回执、隐藏入口和会话隔离。
+
 容器始终使用 Docker/runsc `--network=none`。依赖管理器通过容器内 `127.0.0.1:39119` HTTPS 下载代理访问可信宿主；代理只在 Docker exec 的 stdin/stdout 上发送结构化下载消息，不监听宿主端口、不挂载 Docker socket、不添加 capability、不修改宿主网络或信任库。
 
 宿主复用已有 `ProjectEgressPolicy` 与 `PinnedAsyncTransport`：准确匹配授权 DNS host/端口，DNS 全部地址通过公共地址校验后钉扎连接，TLS 使用原域名 SNI 并验证证书。只允许 GET/HEAD，不接收调用者的 Host、Authorization、Proxy、Upgrade、SNI 配置或请求正文。宿主不跟随重定向；Location 先按同一策略校验，客户端的下一请求重新解析 DNS、复核策略及 TLS。Registry/CDN 必须同时存在于 D 的现有 NetworkGrant。

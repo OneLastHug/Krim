@@ -14,7 +14,6 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, cast
-from urllib.parse import urlsplit
 
 from pydantic import JsonValue, SecretStr
 
@@ -411,19 +410,12 @@ def _read_runtime_config(path: Path) -> JsonValue:
 
 
 def _mcp_egress_policy(server: MCPServerConfig) -> EgressPolicy:
+    from krim_agent.mcp.client import policy_for_http_config
+
     try:
-        parsed = urlsplit(server.url or "")
-        host = parsed.hostname
-        configured_port = parsed.port
-        port = configured_port if configured_port is not None else (
-            443 if parsed.scheme == "https" else 80
-        )
-        if host is None:
-            raise ValueError("MCP endpoint is missing a host")
-        policy_type = EgressPolicy.authorize_loopback if parsed.scheme == "http" else EgressPolicy
         # The host list is an explicit redirect boundary. Keep every configured
         # host, but pin all of them to the endpoint's configured port.
-        return policy_type(server.allowed_hosts, {port})
+        return policy_for_http_config(server)
     except (EgressViolation, ValueError):
         raise ServiceError("invalid_input", 422) from None
 

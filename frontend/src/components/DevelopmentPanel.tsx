@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type RefObject } from "react";
 import {
-  Cpu, Globe, Copy, FileCode, GitFork, ArrowUpRight, Maximize2, Minimize2, ChevronRight, ChevronUp, Columns2, Download, FileText, Folder, FolderOpen,
-  Image, KeyRound, Plus, Shield, Terminal, X,
+  Check, Cpu, Globe, Copy, FileCode, GitFork, ArrowUpRight, Maximize2, Minimize2, ChevronRight, ChevronUp, Columns2, Download, FileText, Folder, FolderOpen,
+  Image, KeyRound, Plus, Search, Shield, Terminal, X,
 } from "lucide-react";
 import { parseTurn, sessionPath, type Turn, type SessionContextPolicy } from "../lib/session-contracts.ts";
 import {
@@ -30,6 +30,7 @@ import type { SessionContextState } from "../hooks/use-session-context";
 import { SubagentPanel, type SubagentsState } from "./SubagentPanel";
 import type { DevelopmentActionDetail } from "../lib/workbench-events";
 import { projectTurn } from "../lib/session-presentation";
+import { DependencySettingsPanel } from "./DependencySettingsPanel";
 
 // 开发信息栏与工作区：结构对应已验收的 H 原型（Environment/Context/Outputs + 右侧标签工作区），
 // 数据全部来自真实接口；后端尚未提供的能力一律"敬请期待"，不使用模拟数据。
@@ -80,10 +81,11 @@ const lastSegment = (path: string) => path.split("/").at(-1) ?? path;
 
 const EMPTY_TABS: WorkTab[] = [];
 
-export function DevelopmentPanel({ chat, apiKey, active, fence, development, dark, context, subagents, onContextTrace, onMaximizedChange }: {
+export function DevelopmentPanel({ chat, apiKey, active, fence, development, dark, context, subagents, onContextTrace, onMaximizedChange, onChooseProject }: {
   chat: SessionState; apiKey: string; active: boolean; fence: { current: number };
   subagents?: SubagentsState;
   development?: DevelopmentState; dark?: boolean; context?: SessionContextState; onContextTrace?: () => void; onMaximizedChange?: (maximized: boolean) => void;
+  onChooseProject?: (projectId: string) => void;
 }) {
   const fallbackDev = useDevelopment(chat, apiKey, active && !development, fence);
   const dev = development ?? fallbackDev;
@@ -139,7 +141,7 @@ export function DevelopmentPanel({ chat, apiKey, active, fence, development, dar
     setSlots([EMPTY_TABS, EMPTY_TABS]); setActiveTabs([null, null]); setSplit(false); setActiveSlot(0);
     setDialog(null); setAddMenuSlot(null);
   }, [identity]);
-  const projectId = dev.binding?.project_id ?? null;
+  const projectId = dev.projectId;
 
   const filesTab = useCallback((): WorkTab => ({ id: "project-files", type: "document", title: "项目文件", path: null }), []);
   function addTab(tab: WorkTab, slot = activeSlot) {
@@ -328,7 +330,7 @@ export function DevelopmentPanel({ chat, apiKey, active, fence, development, dar
           </table>}
           <p className="dev-context-note">上下文用量未提供。</p></>}
           <div className="g-context-end">
-            <span>{context?.used !== null && context?.used !== undefined && context.limit !== null ? `距压缩预估余 ${contextCount(Math.max(0, context.limit - context.used))}` : "整理在运行时内自动进行"}</span>
+            <span>{context?.used !== null && context?.used !== undefined && context.limit !== null ? `距整理余 ${contextCount(Math.max(0, context.limit - context.used))}` : "自动整理"}</span>
             <Button variant="outline" size="sm" disabled={compaction.disabled} aria-label="Compact session" onClick={() => void compaction.compact()}>{compaction.busy ? "提交中…" : "Compact"}</Button>
           </div>
           <details className="g-detail">
@@ -353,7 +355,7 @@ export function DevelopmentPanel({ chat, apiKey, active, fence, development, dar
         <div className="g-info-head"><h2>Outputs</h2>{outputFiles.length > 3 && <button type="button" className="g-info-link" onClick={() => setShowAllFiles(value => !value)}>{showAllFiles ? "收起" : `展开全部 (${outputFiles.length})`}</button>}</div>
         {outputFiles.length > 0 && <div className="g-output-group-label">本会话涉及文件</div>}
         {(showAllFiles ? outputFiles : outputFiles.slice(0, 3)).map(path => <button type="button" className="g-output-row" key={path} title={path} onClick={() => addTab({ id: "file:" + path, type: "document", title: lastSegment(path), path }, 0)}>{/\.(md|markdown)$/i.test(path) ? <FileText aria-hidden="true"/> : <FileCode aria-hidden="true"/>}<span>{path.split("/").slice(-2).join("/")}</span></button>)}
-        <div className="g-output-group-label">工作区面板</div>
+        {outputFiles.length > 0 && <div className="g-output-group-label">工作区面板</div>}
         <button type="button" className="g-output-row" onClick={() => addTab(filesTab(), 0)}><FolderOpen aria-hidden="true"/><span>浏览全部项目文件</span></button>
         <button type="button" className="g-output-row" onClick={() => addTab({ id: "browser", type: "browser", title: "浏览器预览" }, 0)}><Globe aria-hidden="true"/><span>打开浏览器实时预览</span></button>
         <button type="button" className="g-output-row" onClick={() => comingSoon("项目打包下载")}><Download aria-hidden="true"/><span>下载项目文件归档 (.tar.gz)</span></button>
@@ -391,7 +393,7 @@ export function DevelopmentPanel({ chat, apiKey, active, fence, development, dar
         if (chat.session) addTab({ id: "aux:" + chat.session.id, type: "aux", title: chat.session.title, sessionId: chat.session.id }, target);
       }}>辅助会话</button>
     </PopoverMenu>
-    <DevelopmentDialogs dialog={dialog} onClose={() => setDialog(null)} dev={dev} chat={chat} apiKey={apiKey}
+    <DevelopmentDialogs dialog={dialog} onClose={() => setDialog(null)} onSelectProject={() => setDialog({ kind: "project" })} onChooseProject={onChooseProject} dev={dev} chat={chat} apiKey={apiKey}
       projectId={projectId} project={dev.project} environmentState={environmentState} onInspectConnection={connection => setDialog({ kind: "connection", connection })} />
   </div>;
 }
@@ -704,8 +706,9 @@ function AuxView({ chat, apiKey, sessionId, onComing }: {
   </article>;
 }
 
-function DevelopmentDialogs({ dialog, onClose, dev, chat, apiKey, projectId, project, environmentState, onInspectConnection }: {
+function DevelopmentDialogs({ dialog, onClose, onSelectProject, onChooseProject, dev, chat, apiKey, projectId, project, environmentState, onInspectConnection }: {
   dialog: PanelDialog | null; onClose: () => void; dev: DevelopmentState;
+  onSelectProject: () => void; onChooseProject?: (projectId: string) => void;
   chat: SessionState; apiKey: string; projectId: string | null; project: SandboxProject | null;
   environmentState: EnvironmentState | null; onInspectConnection: (connection: McpConnection) => void;
 }) {
@@ -713,55 +716,74 @@ function DevelopmentDialogs({ dialog, onClose, dev, chat, apiKey, projectId, pro
     <DialogContent className={`dev-dialog${dialog?.kind === "project" || dialog?.kind === "secrets" ? " is-wide" : ""}`} aria-describedby={undefined}>
       {dialog?.kind === "coming" && <>
         <DialogHeader><DialogTitle>敬请期待</DialogTitle></DialogHeader>
-        <p className="g-answer">{dialog.label}暂未开放。</p>
-        <div className="dev-dialog-footer"><DialogClose render={<Button variant="ghost" size="sm" />}>知道了</DialogClose></div>
+        <div className="krim-dialog-body"><p className="g-answer">{dialog.label}暂未开放。</p></div>
+        <div className="dev-dialog-footer"><DialogClose render={<Button variant="outline" size="sm" />}>知道了</DialogClose></div>
       </>}
-      {dialog?.kind === "environment" && <EnvironmentDialogBody dev={dev} project={project} projectId={projectId} environmentState={environmentState} onClose={onClose} />}
-      {dialog?.kind === "project" && <ProjectDialogBody dev={dev} apiKey={apiKey} projectId={projectId} workspace={chat.workspace} onClose={onClose} />}
+      {dialog?.kind === "environment" && <EnvironmentDialogBody dev={dev} apiKey={apiKey} sessionId={chat.id ?? undefined} project={project} projectId={projectId} environmentState={environmentState} onSelectProject={onSelectProject} />}
+      {dialog?.kind === "project" && <ProjectDialogBody dev={dev} apiKey={apiKey} projectId={projectId} workspace={chat.workspace} onClose={onClose} onChoose={onChooseProject} />}
       {dialog?.kind === "secrets" && <SecretsDialogBody dev={dev} projectId={projectId} />}
       {dialog?.kind === "context" && <ContextDialogBody chat={chat} />}
       {dialog?.kind === "tool" && <ToolDialogBody tool={dialog.tool} />}
-      {dialog?.kind === "connections" && <><DialogHeader><DialogTitle>MCP 连接</DialogTitle><DialogDescription>当前账号配置的服务连接</DialogDescription></DialogHeader><div className="g-mcp-connections">{dev.connections === null ? <p role="status">账号 MCP 服务暂不可用</p> : dev.connections.length === 0 ? <p>还没有账号 MCP 连接</p> : dev.connections.map(connection => <button type="button" className="g-mcp-connection" key={connection.id} onClick={() => onInspectConnection(connection)}><Cpu aria-hidden="true"/><span>{connection.name}</span><small>{connection.credential_configured ? "凭据已配置" : "未配置凭据"}</small><ChevronRight aria-hidden="true"/></button>)}</div></>}
+      {dialog?.kind === "connections" && <>
+        <DialogHeader><DialogTitle>MCP 连接</DialogTitle><DialogDescription>当前账号配置的服务连接</DialogDescription></DialogHeader>
+        <div className="krim-dialog-body">
+          <div className="g-mcp-connections">{dev.connections === null ? <p className="g-empty" role="status">账号 MCP 服务暂不可用</p> : dev.connections.length === 0 ? <p className="g-empty">还没有账号 MCP 连接</p> : dev.connections.map(connection => <button type="button" className="g-mcp-connection" key={connection.id} onClick={() => onInspectConnection(connection)}><Cpu aria-hidden="true"/><span>{connection.name}</span><small>{connection.credential_configured ? "凭据已配置" : "未配置凭据"}</small><ChevronRight aria-hidden="true"/></button>)}</div>
+        </div>
+      </>}
       {dialog?.kind === "connection" && <ConnectionDialogBody connection={dialog.connection} />}
     </DialogContent>
   </Dialog>;
 }
 
-function EnvironmentDialogBody({ dev, project, environmentState, onClose }: {
-  dev: DevelopmentState; project: SandboxProject | null; projectId: string | null;
-  environmentState: EnvironmentState | null; onClose: () => void;
+function EnvironmentDialogBody({ dev, apiKey, sessionId, project, environmentState, onSelectProject }: {
+  dev: DevelopmentState; apiKey: string; project: SandboxProject | null; projectId: string | null;
+  sessionId?: string;
+  environmentState: EnvironmentState | null; onSelectProject: () => void;
 }) {
   const [confirmStop, setConfirmStop] = useState(false);
   const busy = dev.preparing || dev.stopping;
   const transitional = environmentState !== null && ["creating", "starting", "stopping"].includes(environmentState);
   return <>
     <DialogHeader>
-      <DialogTitle>项目环境</DialogTitle>
-      <DialogDescription>{project ? project.title : "请先绑定项目。"}</DialogDescription>
+      <DialogTitle className="krim-dialog-title-with-icon"><Terminal aria-hidden="true" />项目环境</DialogTitle>
+      <DialogDescription>{project ? `管理“${project.title}”的 Linux 容器生命周期。` : "请先绑定项目后再准备开发环境。"}</DialogDescription>
     </DialogHeader>
-    {project ? <>
-      <dl className="g-description-list">
-        <dt>状态</dt><dd>{environmentRowLabel(environmentState)}</dd>
-        <dt>项目状态</dt><dd>{projectStatusLabels[project.status] ?? project.status}</dd>
-        <dt>环境 ID</dt><dd className="g-mono">{dev.environment?.environment_id ?? "未创建"}</dd>
-        <dt>项目文件</dt><dd>停止环境后保留</dd>
-      </dl>
-      {confirmStop && <div className="g-inline-confirm">
-        <p>停止环境会结束项目中的进程和预览。文件与已保存的修改会保留。</p>
-        <div className="g-inline-actions">
-          <Button variant="ghost" size="sm" onClick={() => setConfirmStop(false)}>继续运行</Button>
-          <Button variant="destructive" size="sm" disabled={busy} onClick={() => { setConfirmStop(false); void dev.stopEnvironment(); }}>停止环境</Button>
+    <div className="krim-dialog-body">
+      {dev.notice && <p className="krim-dialog-alert g-error" role="status">{dev.notice}</p>}
+      {project ? <>
+        <div className="dev-env-hero">
+          <div className="dev-env-hero-main">
+            <strong>{project.title}</strong>
+            <span className="g-mono">{dev.environment?.environment_id ?? "容器尚未创建"}</span>
+          </div>
+          <span className={`dev-status-badge${environmentState === "ready" ? " is-ready" : environmentState === "failed" ? " is-failed" : ""}`}>
+            <i aria-hidden="true" />{environmentRowLabel(environmentState)}
+          </span>
         </div>
-      </div>}
-    </> : <p className="g-empty">绑定项目后即可准备开发环境。</p>}
-    <div className="dev-dialog-footer">
-      <Button variant="ghost" size="sm" onClick={onClose}>关闭</Button>
-      {project && dev.canWrite && !confirmStop && (environmentState === "ready"
+        <dl className="krim-stat-grid g-description-list">
+          <div className="krim-stat-cell"><dt>状态</dt><dd>{environmentRowLabel(environmentState)}</dd></div>
+          <div className="krim-stat-cell"><dt>项目状态</dt><dd>{projectStatusLabels[project.status] ?? project.status}</dd></div>
+          <div className="krim-stat-cell"><dt>项目文件</dt><dd>停止环境后保留</dd></div>
+          <div className="krim-stat-cell"><dt>环境 ID</dt><dd className="g-mono">{dev.environment?.environment_id ?? "未创建"}</dd></div>
+        </dl>
+        <DependencySettingsPanel projectId={project.project_id} apiKey={apiKey} sourceSessionId={sessionId} canWrite={dev.canWrite} runtimeReady={environmentState === "ready"} />
+        {confirmStop && <div className="g-inline-confirm">
+          <p>停止环境会结束项目中的进程和预览。文件与已保存的修改会保留。</p>
+          <div className="g-inline-actions">
+            <Button variant="outline" size="sm" onClick={() => setConfirmStop(false)}>继续运行</Button>
+            <Button variant="destructive" size="sm" disabled={busy} onClick={() => { setConfirmStop(false); void dev.stopEnvironment(); }}>停止环境</Button>
+          </div>
+        </div>}
+      </> : <p className="g-empty">绑定项目后即可准备开发环境。</p>}
+    </div>
+    {(!project || (dev.canWrite && !confirmStop)) && <div className="dev-dialog-footer">
+      {!project ? <Button size="sm" disabled={!dev.canWrite} onClick={onSelectProject}>选择项目</Button>
+        : environmentState === "ready"
         ? <Button variant="outline" size="sm" disabled={busy} onClick={() => setConfirmStop(true)}>停止环境</Button>
         : transitional
           ? <Button size="sm" disabled>{dev.preparing || dev.stopping ? "处理中…" : environmentRowLabel(environmentState) + "…"}</Button>
-          : <Button size="sm" disabled={busy} onClick={() => void dev.prepareEnvironment()}>准备环境</Button>)}
-    </div>
+          : <Button size="sm" disabled={busy} onClick={() => void dev.prepareEnvironment()}>准备环境</Button>}
+    </div>}
   </>;
 }
 
@@ -771,6 +793,7 @@ export function ProjectDialogBody({ dev, apiKey, projectId, workspace, onClose, 
 }) {
   const [page, setPage] = useState<SandboxProject[] | null>(null);
   const [selected, setSelected] = useState<string | null>(projectId);
+  const [filter, setFilter] = useState("");
   const [error, setError] = useState("");
   const [creating, setCreating] = useState(false);
   const [title, setTitle] = useState("");
@@ -806,6 +829,7 @@ export function ProjectDialogBody({ dev, apiKey, projectId, workspace, onClose, 
         pendingCreate.current = null;
         setCreating(false);
         setTitle("");
+        setFilter("");
         setPage(currentPage => {
           const list = (currentPage ?? []).filter(item => item.project_id !== created.project_id);
           return [...list, created];
@@ -818,39 +842,91 @@ export function ProjectDialogBody({ dev, apiKey, projectId, workspace, onClose, 
       })
       .finally(() => { if (alive.current) setCreatingBusy(false); });
   }
+  const visibleProjects = (page ?? []).filter(item => !filter.trim() || item.title.toLowerCase().includes(filter.trim().toLowerCase()));
+  const selectedItem = (page ?? []).find(item => item.project_id === selected) ?? null;
+  const formatCompactTime = (sec: number) => {
+    const d = new Date(sec * 1000);
+    return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  };
   return <>
     <DialogHeader>
-      <DialogTitle>项目</DialogTitle>
-      <DialogDescription>{onChoose ? "选择新会话使用的开发项目。" : "为这段会话绑定开发项目。"}</DialogDescription>
+      <DialogTitle className="krim-dialog-title-with-icon">
+        <Folder aria-hidden="true" />
+        <span>{creating ? "新建项目" : "项目"}</span>
+        {!creating && page !== null && <span className="krim-dialog-count">{page.length}</span>}
+      </DialogTitle>
+      <DialogDescription>{creating ? "为当前工作区创建一个新的开发项目，创建后会自动选中。" : onChoose ? "选择新会话使用的开发项目。" : "为这段会话绑定开发项目。"}</DialogDescription>
     </DialogHeader>
-    {error && <p className="g-error" role="status">{error}</p>}
-    <div className="g-project-options question-options" role="radiogroup" aria-label="选择项目">
-      {(page ?? []).map(item => <label className="g-project-option question-option" key={item.project_id}>
-        <input type="radio" name="dev-project" value={item.project_id} checked={selected === item.project_id}
-          onChange={() => setSelected(item.project_id)} />
-        <span><strong>{item.title}</strong><small>{projectStatusLabels[item.status] ?? item.status} · 更新于 {new Date(item.updated_at * 1000).toLocaleString()}</small></span>
-      </label>)}
-      {page !== null && page.length === 0 && <p className="dev-detail-empty">当前工作区还没有项目</p>}
-      {page === null && !error && <p className="dev-detail-empty" role="status">读取中…</p>}
-    </div>
-    {creating && <form className="dev-create-form" onSubmit={event => { event.preventDefault(); createProject(); }}>
-      <div className="g-field">
-        <label htmlFor="dev-project-title">新项目名称</label>
-        <Input id="dev-project-title" value={title} onChange={event => setTitle(event.target.value)} maxLength={128} autoComplete="off" />
-      </div>
-      <div className="g-inline-actions">
-        <Button type="button" variant="ghost" size="sm" onClick={() => { setCreating(false); setTitle(""); setError(""); pendingCreate.current = null; }}>取消</Button>
-        <Button type="submit" size="sm" disabled={creatingBusy || !title.trim() || !canCreate}>{creatingBusy ? "创建中…" : "创建项目"}</Button>
-      </div>
-    </form>}
-    <div className="dev-dialog-footer">
-      {!creating && canCreate && <Button variant="outline" size="sm" onClick={() => { setCreating(true); setError(""); }}>新建项目</Button>}
-      <Button variant="ghost" size="sm" onClick={onClose}>关闭</Button>
-      <Button size="sm" disabled={dev.busy || (onChoose ? !selected || !canCreate : selected === projectId || !dev.canWrite)} onClick={() => {
-        if (onChoose && selected) { onChoose(selected); onClose(); }
-        else void dev.bindProject(selected).then(onClose);
-      }}>{onChoose ? "使用项目" : "绑定项目"}</Button>
-    </div>
+    {creating ? (
+      <form className="dev-create-form-shell" onSubmit={event => { event.preventDefault(); createProject(); }}>
+        <div className="krim-dialog-body">
+          {error && <p className="krim-dialog-alert" role="status">{error}</p>}
+          <div className="dev-create-panel">
+            <div className="g-field">
+              <label htmlFor="dev-project-title">新项目名称</label>
+              <Input id="dev-project-title" value={title} onChange={event => setTitle(event.target.value)} maxLength={128} placeholder="例如：图片服务、API 网关…" autoComplete="off" autoFocus />
+            </div>
+            <p className="krim-dialog-hint">项目拥有独立的文件目录与 Linux 容器环境，可随时在多段会话中复用。</p>
+          </div>
+        </div>
+        <div className="dev-dialog-footer">
+          <Button type="button" variant="outline" size="sm" onClick={() => { setCreating(false); setTitle(""); setError(""); pendingCreate.current = null; }}>取消</Button>
+          <Button type="submit" size="sm" disabled={creatingBusy || !title.trim() || !canCreate}>{creatingBusy ? "创建中…" : "创建项目"}</Button>
+        </div>
+      </form>
+    ) : (
+      <>
+        <div className="krim-dialog-body">
+          {error && <p className="krim-dialog-alert" role="status">{error}</p>}
+          {!onChoose && dev.notice && <p className="krim-dialog-alert g-error" role="status">{dev.notice}</p>}
+          {!onChoose && !dev.canWrite && <p className="krim-dialog-hint" role="status">{dev.ready ? "此会话当前只读，请恢复会话或新建任务后绑定项目。" : "请先连接账号，再为新任务选择项目。"}</p>}
+          <div className="dev-project-toolbar">
+            <label className="dev-project-search">
+              <Search aria-hidden="true" />
+              <Input value={filter} onChange={event => setFilter(event.target.value)} placeholder="筛选项目…" aria-label="筛选项目" autoComplete="off" />
+            </label>
+            {canCreate && <Button variant="outline" size="sm" onClick={() => { setCreating(true); setError(""); }}>新建项目</Button>}
+          </div>
+          <div className="g-project-list-frame">
+            <div className="g-project-options question-options" role="radiogroup" aria-label="选择项目">
+              {visibleProjects.map(item => {
+                const active = selected === item.project_id;
+                return (
+                  <label className={`g-project-option question-option${active ? " is-selected" : ""}`} key={item.project_id}>
+                    <input type="radio" className="g-project-radio-native" name="dev-project" value={item.project_id} checked={active}
+                      onChange={() => setSelected(item.project_id)} />
+                    <Folder className="g-project-icon-glyph" aria-hidden="true" />
+                    <span className="g-project-meta">
+                      <strong title={item.title}>{item.title}</strong>
+                      <span className="g-project-status">
+                        <span className={`g-project-dot${item.status === "ready" ? " is-ready" : ""}`} aria-hidden="true" />
+                        {projectStatusLabels[item.status] ?? item.status}
+                      </span>
+                    </span>
+                    <time className="g-project-time" title={new Date(item.updated_at * 1000).toLocaleString()}>{formatCompactTime(item.updated_at)}</time>
+                    <span className="g-project-check" aria-hidden="true">{active ? <Check /> : null}</span>
+                  </label>
+                );
+              })}
+              {page !== null && page.length === 0 && <p className="dev-detail-empty g-empty">当前工作区还没有项目</p>}
+              {page !== null && page.length > 0 && visibleProjects.length === 0 && <p className="dev-detail-empty g-empty">没有匹配“{filter.trim()}”的项目</p>}
+              {page === null && !error && <p className="dev-detail-empty g-empty" role="status">读取中…</p>}
+            </div>
+          </div>
+        </div>
+        <div className="dev-dialog-footer">
+          <span className="krim-dialog-footer-hint" role={!onChoose && projectId && selected === projectId ? "status" : undefined}>
+            {!onChoose && projectId && selected === projectId
+              ? "当前会话已绑定此项目；准备环境请打开“Linux 容器”。"
+              : selectedItem ? `已选择：${selectedItem.title}` : "选择列表中的项目以绑定"}
+          </span>
+          <Button size="sm" disabled={dev.busy || (onChoose ? !selected || !canCreate : selected === projectId || !dev.canWrite)} onClick={() => {
+            if (onChoose && selected) { onChoose(selected); onClose(); }
+            else void dev.bindProject(selected).then(bound => { if (bound) onClose(); });
+          }}>{onChoose ? "使用项目" : "绑定项目"}</Button>
+        </div>
+      </>
+    )}
   </>;
 }
 
@@ -884,50 +960,54 @@ function SecretsDialogBody({ dev, projectId }: {
       <DialogTitle>Secret 引用</DialogTitle>
       <DialogDescription>命令只使用引用名称；面板不读取也不回显凭据内容。</DialogDescription>
     </DialogHeader>
-    {!projectId && <p className="g-empty">绑定项目后即可添加 Secret 引用。</p>}
-    {projectId && <>
-      {result && <p className="dev-secret-result" role="status">{result}</p>}
-      {error && <p className="g-error" role="status">{error}</p>}
-      {dev.secretRefs.map(ref => <div className="g-row" key={ref.name}>
-        <div className="g-row-main">
-          <strong>{ref.name}</strong>
-          <small className="g-mono">版本 {ref.revision} · 本会话写入</small>
-        </div>
-        <div className="g-row-actions">
-          <Button variant="outline" size="sm" disabled={busy || !dev.canApprove} onClick={() => { setRotateTarget(ref.name); setName(ref.name); setValue(""); setResult(""); setError(""); }}>轮换</Button>
-          <Button variant="destructive" size="sm" disabled={busy || !dev.canApprove} onClick={() => setRevokeTarget(ref.name)}>撤销</Button>
-        </div>
-      </div>)}
-      <form className="dev-secret-form" onSubmit={event => { event.preventDefault(); if (dev.canApprove) void submit(rotateTarget ? "rotate" : "add", rotateTarget ?? name); }}>
-        <strong className="dev-secret-heading">新增或轮换环境变量</strong>
-        <div className="dev-secret-fields">
-        <div className="g-field">
-          <label htmlFor="dev-secret-name">引用名称</label>
-          <Input id="dev-secret-name" disabled={!!rotateTarget || busy || !dev.canApprove} value={name} onChange={event => setName(event.target.value)} maxLength={64} autoComplete="off" placeholder="例如 API_TOKEN" />
-        </div>
-        <div className="g-field">
-          <label htmlFor="dev-secret-value">凭据值（仅写入，不会显示或保存到本机）</label>
-          <Input id="dev-secret-value" type="password" disabled={busy || !dev.canApprove} value={value} onChange={event => setValue(event.target.value)} maxLength={8192} autoComplete="new-password" />
-        </div>
-        <div className="g-field">
-          <label htmlFor="dev-secret-hours">有效期（小时，1-24）</label>
-          <Input id="dev-secret-hours" type="number" min={1} max={24} value={hours} onChange={event => setHours(event.target.value)} />
-        </div>
-        </div>
-        <div className="g-inline-actions">
-          {rotateTarget && <Button type="button" variant="ghost" size="sm" disabled={busy} onClick={() => { setRotateTarget(null); setName(""); setValue(""); }}>取消轮换</Button>}
-          <Button type="submit" size="sm" disabled={busy || !dev.canApprove || !name.trim() || !value}>{rotateTarget ? "确认轮换" : "添加引用"}</Button>
-        </div>
-      </form>
-      {revokeTarget && <div className="g-inline-confirm" role="alertdialog" aria-label={`撤销 ${revokeTarget}`}>
-        <p>撤销后，正在使用旧版本的进程会停止。确认撤销 {revokeTarget}？</p>
-        <div className="g-inline-actions">
-          <Button variant="ghost" size="sm" onClick={() => setRevokeTarget(null)}>取消</Button>
-          <Button variant="destructive" size="sm" disabled={busy} onClick={() => { const target = revokeTarget; setRevokeTarget(null); void submit("revoke", target); }}>确认撤销</Button>
-        </div>
-      </div>}
-      <p className="g-dialog-description">轮换会以新值覆盖同一引用；撤销后，使用旧版本的进程会停止。面板不读取凭据，无法列出项目里已有的引用。</p>
-    </>}
+    <div className="krim-dialog-body">
+      {!projectId && <p className="g-empty">绑定项目后即可添加 Secret 引用。</p>}
+      {projectId && <>
+        {result && <p className="krim-dialog-success dev-secret-result" role="status">{result}</p>}
+        {error && <p className="krim-dialog-alert g-error" role="status">{error}</p>}
+        {dev.secretRefs.length > 0 && <div className="dev-secret-list">
+          {dev.secretRefs.map(ref => <div className="g-row" key={ref.name}>
+            <div className="g-row-main">
+              <strong>{ref.name}</strong>
+              <small className="g-mono">版本 {ref.revision} · 本会话写入</small>
+            </div>
+            <div className="g-row-actions">
+              <Button variant="outline" size="sm" disabled={busy || !dev.canApprove} onClick={() => { setRotateTarget(ref.name); setName(ref.name); setValue(""); setResult(""); setError(""); }}>轮换</Button>
+              <Button variant="destructive" size="sm" disabled={busy || !dev.canApprove} onClick={() => setRevokeTarget(ref.name)}>撤销</Button>
+            </div>
+          </div>)}
+        </div>}
+        <form className="dev-secret-form" onSubmit={event => { event.preventDefault(); if (dev.canApprove) void submit(rotateTarget ? "rotate" : "add", rotateTarget ?? name); }}>
+          <strong className="dev-secret-heading">新增或轮换环境变量</strong>
+          <div className="dev-secret-fields">
+            <div className="g-field">
+              <label htmlFor="dev-secret-name">引用名称</label>
+              <Input id="dev-secret-name" disabled={!!rotateTarget || busy || !dev.canApprove} value={name} onChange={event => setName(event.target.value)} maxLength={64} autoComplete="off" placeholder="例如 API_TOKEN" />
+            </div>
+            <div className="g-field">
+              <label htmlFor="dev-secret-value">凭据值（仅写入，不会显示或保存到本机）</label>
+              <Input id="dev-secret-value" type="password" disabled={busy || !dev.canApprove} value={value} onChange={event => setValue(event.target.value)} maxLength={8192} autoComplete="new-password" />
+            </div>
+            <div className="g-field">
+              <label htmlFor="dev-secret-hours">有效期（小时，1-24）</label>
+              <Input id="dev-secret-hours" type="number" min={1} max={24} value={hours} onChange={event => setHours(event.target.value)} />
+            </div>
+          </div>
+          <div className="g-inline-actions">
+            {rotateTarget && <Button type="button" variant="ghost" size="sm" disabled={busy} onClick={() => { setRotateTarget(null); setName(""); setValue(""); }}>取消轮换</Button>}
+            <Button type="submit" size="sm" disabled={busy || !dev.canApprove || !name.trim() || !value}>{rotateTarget ? "确认轮换" : "添加引用"}</Button>
+          </div>
+        </form>
+        {revokeTarget && <div className="g-inline-confirm" role="alertdialog" aria-label={`撤销 ${revokeTarget}`}>
+          <p>撤销后，正在使用旧版本的进程会停止。确认撤销 {revokeTarget}？</p>
+          <div className="g-inline-actions">
+            <Button variant="ghost" size="sm" onClick={() => setRevokeTarget(null)}>取消</Button>
+            <Button variant="destructive" size="sm" disabled={busy} onClick={() => { const target = revokeTarget; setRevokeTarget(null); void submit("revoke", target); }}>确认撤销</Button>
+          </div>
+        </div>}
+        <p className="krim-dialog-hint g-dialog-description">轮换会以新值覆盖同一引用；撤销后，使用旧版本的进程会停止。面板不读取凭据，无法列出项目里已有的引用。</p>
+      </>}
+    </div>
   </>;
 }
 
@@ -935,42 +1015,45 @@ function ContextDialogBody({ chat }: { chat: SessionState }) {
   const policy = chat.session?.context_policy ?? null;
   return <>
     <DialogHeader><DialogTitle>Context</DialogTitle><DialogDescription>当前会话的策略容量</DialogDescription></DialogHeader>
-    {policy ? <dl className="g-description-list">
-      <dt>总容量</dt><dd>{contextWindowLabel(policy)}</dd>
-      <dt>消息上限</dt><dd>{policy.max_messages === null ? "不设消息数上限" : `${fmtCount(policy.max_messages)} 条`}</dd>
-      <dt>输出预留</dt><dd>{contextCount(policy.reserved_output_tokens)} tokens</dd>
-      <dt>计数口径</dt><dd className="g-mono">{policy.counter_version}</dd>
-    </dl> : <p className="g-empty">会话载入后显示上下文容量。</p>}
-    <p className="g-dialog-description">实时用量未提供。</p>
-    <div className="dev-dialog-footer"><DialogClose render={<Button variant="ghost" size="sm" />}>关闭</DialogClose></div>
+    <div className="krim-dialog-body">
+      {policy ? <dl className="krim-stat-grid g-description-list">
+        <div className="krim-stat-cell"><dt>总容量</dt><dd>{contextWindowLabel(policy)}</dd></div>
+        <div className="krim-stat-cell"><dt>消息上限</dt><dd>{policy.max_messages === null ? "不设消息数上限" : `${fmtCount(policy.max_messages)} 条`}</dd></div>
+        <div className="krim-stat-cell"><dt>输出预留</dt><dd>{contextCount(policy.reserved_output_tokens)} tokens</dd></div>
+        <div className="krim-stat-cell"><dt>计数口径</dt><dd className="g-mono">{policy.counter_version}</dd></div>
+      </dl> : <p className="g-empty">会话载入后显示上下文容量。</p>}
+      <p className="krim-dialog-hint g-dialog-description">实时用量未提供。</p>
+    </div>
   </>;
 }
 
 function ToolDialogBody({ tool }: { tool: ToolEntry }) {
   return <>
-    <DialogHeader><DialogTitle>{displayToolName(tool.name)}</DialogTitle><DialogDescription>会话工具目录</DialogDescription></DialogHeader>
-    <dl className="g-source-details">
-      <dt>来源</dt><dd>{tool.kind ? `${tool.kind === "mcp" ? "MCP" : "HTTP"} · ${tool.server} / ${tool.tool}` : "内置工具"}</dd>
-      {tool.version && <><dt>版本</dt><dd>{tool.version}</dd></>}
-      <dt>风险</dt><dd>{riskLabel(tool.risk)}</dd>
-      {tool.fingerprint && <><dt>指纹</dt><dd className="g-mono">{tool.fingerprint}</dd></>}
-    </dl>
-    <div className="dev-dialog-footer"><DialogClose render={<Button variant="ghost" size="sm" />}>关闭</DialogClose></div>
+    <DialogHeader><DialogTitle className="krim-dialog-title-with-icon"><Cpu aria-hidden="true" />{displayToolName(tool.name)}</DialogTitle><DialogDescription>会话工具目录</DialogDescription></DialogHeader>
+    <div className="krim-dialog-body">
+      <dl className="krim-stat-grid g-source-details">
+        <div className="krim-stat-cell"><dt>来源</dt><dd>{tool.kind ? `${tool.kind === "mcp" ? "MCP" : "HTTP"} · ${tool.server} / ${tool.tool}` : "内置工具"}</dd></div>
+        <div className="krim-stat-cell"><dt>风险</dt><dd>{riskLabel(tool.risk)}</dd></div>
+        {tool.version && <div className="krim-stat-cell"><dt>版本</dt><dd>{tool.version}</dd></div>}
+        {tool.fingerprint && <div className="krim-stat-cell is-full"><dt>指纹</dt><dd className="g-mono">{tool.fingerprint}</dd></div>}
+      </dl>
+    </div>
   </>;
 }
 
 function ConnectionDialogBody({ connection }: { connection: McpConnection }) {
   return <>
-    <DialogHeader><DialogTitle>{connection.name}</DialogTitle><DialogDescription>账号 MCP 连接</DialogDescription></DialogHeader>
-    <dl className="g-source-details">
-      <dt>地址</dt><dd className="g-mono">{connection.url}</dd>
-      <dt>允许主机</dt><dd>{connection.allowed_hosts.map(shortHost).join("、")}</dd>
-      <dt>已选工具</dt><dd>{connection.selected_tools.join("、")}</dd>
-      {connection.readonly_tools.length > 0 && <><dt>只读工具</dt><dd>{connection.readonly_tools.join("、")}</dd></>}
-      <dt>超时</dt><dd>{connection.timeout_seconds}s</dd>
-      <dt>配置版本</dt><dd>{connection.revision}</dd>
-      <dt>凭据</dt><dd>{connection.credential_configured ? `已配置（版本 ${connection.credential_revision}），内容不可读取` : "未配置"}</dd>
-    </dl>
-    <div className="dev-dialog-footer"><DialogClose render={<Button variant="ghost" size="sm" />}>关闭</DialogClose></div>
+    <DialogHeader><DialogTitle className="krim-dialog-title-with-icon"><Cpu aria-hidden="true" />{connection.name}</DialogTitle><DialogDescription>账号 MCP 连接</DialogDescription></DialogHeader>
+    <div className="krim-dialog-body">
+      <dl className="krim-stat-grid g-source-details">
+        <div className="krim-stat-cell is-full"><dt>地址</dt><dd className="g-mono">{connection.url}</dd></div>
+        <div className="krim-stat-cell"><dt>超时</dt><dd>{connection.timeout_seconds}s</dd></div>
+        <div className="krim-stat-cell"><dt>配置版本</dt><dd>v{connection.revision}</dd></div>
+        <div className="krim-stat-cell is-full"><dt>允许主机</dt><dd>{connection.allowed_hosts.map(shortHost).join("、")}</dd></div>
+        <div className="krim-stat-cell is-full"><dt>已选工具</dt><dd>{connection.selected_tools.join("、")}</dd></div>
+        {connection.readonly_tools.length > 0 && <div className="krim-stat-cell is-full"><dt>只读工具</dt><dd>{connection.readonly_tools.join("、")}</dd></div>}
+        <div className="krim-stat-cell is-full"><dt>凭据</dt><dd>{connection.credential_configured ? `已配置（版本 ${connection.credential_revision}），内容不可读取` : "未配置"}</dd></div>
+      </dl>
+    </div>
   </>;
 }

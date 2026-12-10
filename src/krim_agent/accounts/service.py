@@ -17,7 +17,7 @@ import re
 import secrets
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
@@ -25,10 +25,12 @@ from pydantic import JsonValue, ValidationError
 from sqlalchemy import delete, func, insert, select, update
 from sqlalchemy.ext.asyncio import AsyncConnection
 
+from krim_agent.collaboration.contracts import validate_avatar_url
 from krim_agent.contracts import ServiceError, StrictModel, encoded, fingerprint
 from krim_agent.runtime.contracts import settled
 from krim_agent.security import AccessPolicy, Membership, PrincipalContext
 from krim_agent.storage.account_models import (
+    AVATARS_META_ID,
     IDENTITY_META_ID,
     access_keys,
     account_events,
@@ -303,19 +305,7 @@ class IdentityService:
     # ---- 事务与快照发布 ----
 
     async def _read[T](self, operation: Callable[[AsyncConnection], Awaitable[T]]) -> T:
-        if self.store.closed:
-            raise ServiceError("closed")
-
-        async def owned() -> T:
-            async with self.store.lock, self.store.engine.begin() as conn:
-                return await operation(conn)
-
-        try:
-            return await settled(owned())
-        except ServiceError:
-            raise
-        except Exception:
-            raise ServiceError("storage_unavailable", 503) from None
+        return await self.store.read(operation)
 
     async def _load(
         self, conn: AsyncConnection
@@ -566,6 +556,50 @@ class IdentityService:
 
     # ---- 读取接口 ----
 
+    async def _avatars_map(self, conn: AsyncConnection) -> dict[str, str]:
+        raw = await conn.scalar(
+            select(account_meta.c.body).where(account_meta.c.id == AVATARS_META_ID)
+        )
+        if not isinstance(raw, dict):
+            return {}
+        return {
+            str(key): str(val)
+            for key, val in raw.items()
+            if isinstance(key, str) and isinstance(val, str) and val
+        }
+
+    async def _set_avatar(
+        self, conn: AsyncConnection, principal_id: str, avatar_url: str | None
+    ) -> bool:
+        existing = await conn.scalar(
+            select(account_meta.c.body).where(account_meta.c.id == AVATARS_META_ID)
+        )
+        avatars = (
+            {
+                str(key): str(val)
+                for key, val in existing.items()
+                if isinstance(key, str) and isinstance(val, str) and val
+            }
+            if isinstance(existing, dict)
+            else {}
+        )
+        current = avatars.get(principal_id)
+        if current == avatar_url:
+            return False
+        if avatar_url is None:
+            avatars.pop(principal_id, None)
+        else:
+            avatars[principal_id] = avatar_url
+        if existing is None:
+            await conn.execute(insert(account_meta).values(id=AVATARS_META_ID, body=avatars))
+        else:
+            await conn.execute(
+                update(account_meta)
+                .where(account_meta.c.id == AVATARS_META_ID)
+                .values(body=avatars)
+            )
+        return True
+
     async def _account_view(self, conn: AsyncConnection, principal_id: str) -> AccountView:
         row = (
             (await conn.execute(select(accounts).where(accounts.c.principal_id == principal_id)))
@@ -587,9 +621,11 @@ class IdentityService:
         )
         active = [item for item in keys if item["status"] == "active"]
         current = active[-1] if active else (keys[-1] if keys else None)
+        avatar_url = (await self._avatars_map(conn)).get(principal_id)
         return AccountView(
             principal_id=row["principal_id"],
             display_name=row["display_name"],
+            avatar_url=avatar_url,
             status=row["status"],
             platform_role=row["platform_role"],
             generation=row["authorization_generation"],
@@ -601,34 +637,98 @@ class IdentityService:
             key=_key_view(current) if current is not None else None,
         )
 
+    async def _account_views_batch(
+        self, conn: AsyncConnection, principal_ids: Sequence[str]
+    ) -> list[AccountView]:
+        if not principal_ids:
+            return []
+        account_rows = {
+            str(row["principal_id"]): row
+            for row in (
+                await conn.execute(
+                    select(accounts).where(accounts.c.principal_id.in_(principal_ids))
+                )
+            )
+            .mappings()
+            .all()
+        }
+        keys_by_principal: dict[str, list[Any]] = {}
+        for key_row in (
+            await conn.execute(
+                select(access_keys)
+                .where(access_keys.c.principal_id.in_(principal_ids))
+                .order_by(access_keys.c.principal_id, access_keys.c.credential_version)
+            )
+        ).mappings():
+            keys_by_principal.setdefault(str(key_row["principal_id"]), []).append(key_row)
+        avatars = await self._avatars_map(conn)
+        views: list[AccountView] = []
+        for principal_id in principal_ids:
+            row = account_rows.get(principal_id)
+            if row is None:
+                raise ServiceError("not_found", 404)
+            keys = keys_by_principal.get(principal_id, [])
+            active = [item for item in keys if item["status"] == "active"]
+            current = active[-1] if active else (keys[-1] if keys else None)
+            views.append(
+                AccountView(
+                    principal_id=row["principal_id"],
+                    display_name=row["display_name"],
+                    avatar_url=avatars.get(principal_id),
+                    status=row["status"],
+                    platform_role=row["platform_role"],
+                    generation=row["authorization_generation"],
+                    revision=row["revision"],
+                    legacy=row["legacy"],
+                    created_at=row["created_at"],
+                    updated_at=row["updated_at"],
+                    has_active_key=bool(active),
+                    key=_key_view(current) if current is not None else None,
+                )
+            )
+        return views
+
     async def profile(self, actor: PrincipalContext) -> ProfileView:
         """仅自己的资料；含个人密钥元数据与workspace可读名称。"""
         state = self._actor(actor)
 
         async def read(conn: AsyncConnection) -> ProfileView:
             view = await self._account_view(conn, state.principal_id)
-            refs: list[WorkspaceRef] = []
-            for membership in state.memberships:
-                row = (
+            ws_ids = [membership.workspace_id for membership in state.memberships]
+            profiles_by_ws: dict[str, tuple[str | None, str | None]] = {}
+            if ws_ids:
+                for row in (
                     await conn.execute(
                         select(
-                            workspace_profiles.c.display_name, workspace_profiles.c.owner_id
-                        ).where(workspace_profiles.c.workspace_id == membership.workspace_id)
+                            workspace_profiles.c.workspace_id,
+                            workspace_profiles.c.display_name,
+                            workspace_profiles.c.owner_id,
+                        ).where(workspace_profiles.c.workspace_id.in_(ws_ids))
                     )
-                ).first()
-                refs.append(
-                    WorkspaceRef(
-                        workspace_id=membership.workspace_id,
-                        display_name=(row[0] if row is not None else None)
-                        or membership.workspace_id,
-                        role=membership.role,
-                        approve=membership.approve,
-                        personal=row is not None and row[1] == state.principal_id,
+                ).all():
+                    profiles_by_ws[str(row[0])] = (row[1], row[2])
+            refs = [
+                WorkspaceRef(
+                    workspace_id=membership.workspace_id,
+                    display_name=(
+                        profiles_by_ws[membership.workspace_id][0]
+                        if membership.workspace_id in profiles_by_ws
+                        else None
                     )
+                    or membership.workspace_id,
+                    role=membership.role,
+                    approve=membership.approve,
+                    personal=(
+                        membership.workspace_id in profiles_by_ws
+                        and profiles_by_ws[membership.workspace_id][1] == state.principal_id
+                    ),
                 )
+                for membership in state.memberships
+            ]
             return ProfileView(
                 principal_id=view.principal_id,
                 display_name=view.display_name,
+                avatar_url=view.avatar_url,
                 status=view.status,
                 platform_role=view.platform_role,
                 generation=view.generation,
@@ -738,7 +838,7 @@ class IdentityService:
                 .scalars()
                 .all()
             )
-            items = [await self._account_view(conn, principal_id) for principal_id in rows]
+            items = await self._account_views_batch(conn, list(rows))
             return AccountsPage(items=tuple(items), offset=offset, total=total)
 
         return await self._read(read)
@@ -920,6 +1020,13 @@ class IdentityService:
         ):
             raise ServiceError("permission_denied", 403)
         display = None if body.display_name is None else _display_name(body.display_name)
+        avatar_requested = body.avatar_url is not None
+        avatar_value: str | None = None
+        if avatar_requested:
+            try:
+                avatar_value = validate_avatar_url(body.avatar_url)
+            except ValueError:
+                raise ServiceError("invalid_input", 422) from None
         target_state = self._accounts.get(principal_id)
         if target_state is None:
             invalidate, mutation_action = True, "update"
@@ -961,7 +1068,12 @@ class IdentityService:
                 changes["status"] = body.status
             if body.platform_role is not None and body.platform_role != row["platform_role"]:
                 changes["platform_role"] = body.platform_role
-            if changes:
+            avatar_changed = (
+                await self._set_avatar(conn, principal_id, avatar_value)
+                if avatar_requested
+                else False
+            )
+            if changes or avatar_changed:
                 admin_loginable = (
                     row["platform_role"] == "platform_admin" and row["status"] == "active"
                 )
@@ -1000,16 +1112,19 @@ class IdentityService:
                 conn, state.principal_id, generation=actor.generation, admin=admin_check
             )
 
+        update_extras: dict[str, JsonValue] = {
+            "display_name": display,
+            "status": body.status,
+            "platform_role": body.platform_role,
+            "expected_revision": body.expected_revision,
+        }
+        if avatar_requested:
+            update_extras["avatar_url"] = avatar_value
         result = await self._submit(
             action="update",
             actor_id=state.principal_id,
             target=principal_id,
-            extras={
-                "display_name": display,
-                "status": body.status,
-                "platform_role": body.platform_role,
-                "expected_revision": body.expected_revision,
-            },
+            extras=update_extras,
             request_key=_request_key(request_key),
             perform=perform,
             rebuild=rebuild,

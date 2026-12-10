@@ -3,11 +3,13 @@
 from types import SimpleNamespace
 
 import ai
+import pytest
 
 from krim_agent.agent_sdk.adapter import SDKAdapter
 from krim_agent.agent_sdk.host import HostExecution
 from krim_agent.agent_sdk.model import HostModelProvider, agent_tools
 from krim_agent.contracts import StrictModel
+from krim_agent.development.contracts import EnvironmentHandle, RunOwnership
 from krim_agent.interaction.contracts import RequestPending
 from krim_agent.providers.types import ModelText, ModelToolCall
 from krim_agent.runtime.contracts import ExecutionBudget
@@ -16,6 +18,7 @@ from krim_agent.tools.core import ToolSpec
 from krim_agent.tools.executor import ToolContext, ToolExecutor
 from krim_agent.tools.registry import ToolRegistry
 from tests.coding_agent.sdk_fixtures import MemoryRunStore
+from tests.coding_agent.test_sdk_outcome_replay import ReceiptFixture
 
 
 class Args(StrictModel):
@@ -46,8 +49,10 @@ class Script:
         pass
 
 
-async def test_input_parks_without_failure_and_resumes_once():
+@pytest.mark.parametrize("development", [False, True])
+async def test_input_parks_without_failure_and_resumes_once(development):
     store, script = Store(), Script()
+    operations = ReceiptFixture() if development else None
     state = SimpleNamespace(answered=False, request=None, calls=[])
 
     async def unavailable(_args):
@@ -86,7 +91,15 @@ async def test_input_parks_without_failure_and_resumes_once():
         host = HostExecution(context, ExecutionBudget(None), reject, provider.step_index,
                              provider.checkpoint, provider.restore)
         adapter = SDKAdapter(store=store, executor=executor, tools=agent_tools(executor.registry),
-                             run_id="run", host=host, read_result=reject, approval_request=reject)
+                             run_id="run", host=host, read_result=reject, approval_request=reject,
+                             operations=operations,
+                             environment=EnvironmentHandle(
+                                 owner_id="owner", project_id="project",
+                                 environment_id="environment", generation=1, state="ready",
+                             ) if development else None,
+                             ownership=RunOwnership(
+                                 owner_id="owner", session_id="session", run_id="run",
+                             ) if development else None)
         return adapter, ai.Model(id="input-script", provider=provider)
 
     adapter, model = make()
@@ -105,3 +118,4 @@ async def test_input_parks_without_failure_and_resumes_once():
     assert len(state.calls) == 2 and len(set(state.calls)) == 1
     results = [event for event in store.events if event.kind == "tool_end"]
     assert len(results) == 1 and results[0].data["status"] == "ok"
+    assert len([event for event in store.events if event.kind == "tool_intent"]) == 1

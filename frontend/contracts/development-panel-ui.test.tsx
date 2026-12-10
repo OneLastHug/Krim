@@ -833,6 +833,7 @@ test("绑定冲突只提交一次并如实提示", async () => {
   await flush();
 
   expect(putCount).toBe(1);
+  expect(dialog().textContent).toContain("状态已更新，本次未执行；请刷新后重试");
   expect(host.textContent).toContain("状态已更新，本次未执行；请刷新后重试");
   expect(localStorage.getItem("krim.development.writes/1")).toBe("[]");
   await act(async () => (projectRow as HTMLButtonElement).click());

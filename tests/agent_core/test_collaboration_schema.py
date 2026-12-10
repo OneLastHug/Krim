@@ -17,14 +17,18 @@ from krim_agent.storage.collaboration_resource_models import COLLABORATION_RESOU
 from krim_agent.storage.execution_environment_models import (
     EXECUTION_ENVIRONMENT_TABLE_NAMES,
 )
+from krim_agent.storage.interaction_models import CHILD_INTERACTION_TABLE_NAMES
 from krim_agent.storage.models import metadata, sessions
 from krim_agent.storage.observation_outbox import create_schema
+from krim_agent.storage.peer_workspace_models import PEER_WORKSPACE_TABLE_NAMES
+from krim_agent.storage.session_origins import ORIGIN_TABLE_NAMES
 from krim_agent.storage.sqlite import APPLICATION_ID, SCHEMA_VERSION, SQLiteStore
 
 NEW_TABLES = (
     COLLABORATION_TABLE_NAMES | COLLABORATION_RESOURCE_TABLE_NAMES | CHANNEL_TABLE_NAMES
     | RESOURCE_HOST_TABLE_NAMES | EXECUTION_TABLE_NAMES
     | EXECUTION_ENVIRONMENT_TABLE_NAMES
+    | PEER_WORKSPACE_TABLE_NAMES | CHILD_INTERACTION_TABLE_NAMES | ORIGIN_TABLE_NAMES
 )
 
 
@@ -94,7 +98,9 @@ async def test_schema23_24_readonly_and_upgrade_keep_original_runs(tmp_path: Pat
     run, _ = await store.begin(RunRequest(text="preserve", request_key="legacy23"), {})
     await store.close()
     with sqlite3.connect(path) as conn:
-        for name in sorted(EXECUTION_TABLE_NAMES | EXECUTION_ENVIRONMENT_TABLE_NAMES):
+        for name in sorted(EXECUTION_TABLE_NAMES | EXECUTION_ENVIRONMENT_TABLE_NAMES
+                           | PEER_WORKSPACE_TABLE_NAMES | CHILD_INTERACTION_TABLE_NAMES
+                           | ORIGIN_TABLE_NAMES):
             conn.execute(f'DROP TABLE "{name}"')
         if version == 23:
             conn.execute("DROP TABLE collaboration_resource_stop_proofs")
@@ -148,5 +154,32 @@ async def test_missing_unique_constraint_still_rejects_database(tmp_path: Path):
             )""")
     finally:
         await engine.dispose()
+    with pytest.raises(ServiceError, match="database_invalid"):
+        await SQLiteStore.open(path)
+
+
+async def test_notice_protocol_upgrade_preserves_data_and_blocks_old_program(tmp_path, monkeypatch):
+    import sqlite3
+
+    from krim_agent.storage import sqlite as storage
+
+    path = tmp_path / "version29.sqlite"
+    await legacy22(path)
+    store = await SQLiteStore.open(path)
+    await store.close()
+    with sqlite3.connect(path) as conn:
+        conn.execute("PRAGMA user_version=29")
+        before = conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    upgraded = await SQLiteStore.open(path)
+    assert upgraded.schema_version == 30
+    assert await upgraded.work_read(lambda conn: conn.scalar(select(sessions.c.title).where(
+        sessions.c.id == "legacy-session",
+    ))) == "Preserved"
+    await upgraded.close()
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 30
+        after = conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        assert after == before
+    monkeypatch.setattr(storage, "SCHEMA_VERSION", 29)
     with pytest.raises(ServiceError, match="database_invalid"):
         await SQLiteStore.open(path)

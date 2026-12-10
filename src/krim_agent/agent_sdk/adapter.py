@@ -60,10 +60,28 @@ class ProbeStopped(RuntimeError):
 
 
 @dataclass(frozen=True)
+class HostBoundaryStop:
+    """Host evidence that this closed tool step ends the current normal Turn."""
+
+    continuation_id: str
+    revision: int
+    evidence_fingerprint: str
+
+
+@dataclass(frozen=True)
+class HostBoundaryPark:
+    """Host evidence that this closed step must await an exact external effect."""
+
+    wait_id: str
+    evidence_fingerprint: str
+
+
+@dataclass(frozen=True)
 class ProbeResult:
     status: str
     messages: list[messages.Message]
     events: list[events.AgentEvent]
+    boundary_stop: HostBoundaryStop | None = None
 
 
 @dataclass(frozen=True)
@@ -86,7 +104,10 @@ class StepBoundary:
 
 
 StepBoundaryCallback = Callable[
-    [StepBoundary], Awaitable[Sequence[messages.Message] | messages.Message | None]
+    [StepBoundary],
+    Awaitable[
+        Sequence[messages.Message] | messages.Message | HostBoundaryStop | HostBoundaryPark | None
+    ],
 ]
 StepCommitCallback = Callable[["StepCommit"], Awaitable[None]]
 EventCallback = Callable[[events.AgentEvent], Awaitable[None]]
@@ -120,9 +141,12 @@ class _Entry:
     predecessors: tuple[asyncio.Event, ...] = ()
     input_request: dict[str, Any] | None = None
     startup_gate: asyncio.Lock | None = None
+    slot_held: bool = False
     input_error: dict[str, JsonValue] | None = None
     # 会话启动闸门：ordered() 在最新判定前获取；execute() 移交 StartupHandoff
     # 后置 None，executor 在 entered 边界释放。停靠/异常路径由 ordered() 兜底。
+    # 锁序不变量：永远先获取 _ExecutionSlots 槽位再获取 startup_gate，绝不持有
+    # startup_gate 时等待 slots.enter()，彻底避免并发 AB-BA 死锁。
 
 
 class _ExecutionSlots:
@@ -235,6 +259,13 @@ class _OrderedAgent(ai.Agent):
                         tool_call_id=part.tool_call_id,
                         tool_name=part.tool_name,
                     )
+                if (
+                    owner._slots is not None
+                    and part.cached_result is None
+                    and entry.admission.decision == "allow"
+                ):
+                    await owner._slots.enter(entry, owner.check_stop)
+                    entry.slot_held = True
                 startup_gate = owner.dispatch_gate()
                 if startup_gate is not None and part.cached_result is None:
                     # 会话启动闸门：与模式CAS提交同锁排序，覆盖最新判定重读、
@@ -275,6 +306,16 @@ class _OrderedAgent(ai.Agent):
                             code=None if approval.granted else "approval_denied",
                         )
                         if approval.granted:
+                            if owner._slots is not None and not entry.slot_held:
+                                # 保持单调锁序：先释放 startup_gate 再等待槽位，避免 AB-BA 死锁。
+                                held_lock, entry.startup_gate = entry.startup_gate, None
+                                if held_lock is not None:
+                                    held_lock.release()
+                                await owner._slots.enter(entry, owner.check_stop)
+                                entry.slot_held = True
+                                if startup_gate is not None:
+                                    await startup_gate.acquire()
+                                    entry.startup_gate = startup_gate
                             # 批准回程不覆盖新权限：放行前按当前项目访问重验，
                             # 停靠期间撤权时该调用以 deny 落账，不重放副作用。
                             entry.admission = await owner.revalidate(
@@ -326,7 +367,11 @@ class _OrderedAgent(ai.Agent):
                         startup_lock.release()
             finally:
                 if owner._slots is not None:
-                    await settled(owner._slots.skip(entry))
+                    if entry.slot_held:
+                        entry.slot_held = False
+                        await settled(owner._slots.leave(entry))
+                    else:
+                        await settled(owner._slots.skip(entry))
                 entry.gate.set()
 
         # The SDK runner deduplicates by this id *within this run only*.
@@ -362,6 +407,14 @@ class _OrderedAgent(ai.Agent):
                         run_id=owner.run_id, step=owner.step,
                         messages=tuple(context.messages),
                     ))
+                    if isinstance(injected, (HostBoundaryStop, HostBoundaryPark)):
+                        owner.host_boundary_stop = (
+                            injected if isinstance(injected, HostBoundaryStop) else None
+                        )
+                        owner.host_boundary_park = (
+                            injected if isinstance(injected, HostBoundaryPark) else None
+                        )
+                        return
                     if injected is not None:
                         # A bare Message is accepted for convenience; a pydantic
                         # Message would otherwise iterate into its parts.
@@ -462,6 +515,8 @@ class SDKAdapter:
         # retained in ProbeResult. All default to the previous single-agent
         # behavior.
         self.step_boundary, self.on_step_commit = step_boundary, on_step_commit
+        self.host_boundary_stop: HostBoundaryStop | None = None
+        self.host_boundary_park: HostBoundaryPark | None = None
         self.on_event, self.max_events = on_event, max_events
         # 失联恢复缝：generic event ledger 围栏命中（intent/失败 tool_end 且无旧
         # ok）时，先问宿主的持久接受回执（domain 只查 spawn/send/Team 已接受
@@ -733,6 +788,7 @@ class SDKAdapter:
         handoff_gate, entry.startup_gate = entry.startup_gate, None
         handoff = StartupHandoff(handoff_gate) if handoff_gate is not None else None
         identity = entry.identity
+        input_intent = None
         if identity is not None and entry.admission.decision != "deny":
             assert self.operations is not None
             receipt = await self.operations.lookup(identity)
@@ -779,7 +835,7 @@ class SDKAdapter:
                 await self.check_stop()
                 return self._model_result(observed)
             await self.check_stop()
-        if self.operations is None:
+        if self.operations is None or entry.invocation.name in INPUT_TOOLS:
             # The existing event ledger is the operation fence for non-development
             # targets. An intent or any terminal observation forbids dispatch on
             # resume, including an executor that crashed before recording output.
@@ -806,6 +862,21 @@ class SDKAdapter:
                     if recovered is not None:
                         return recovered
                     raise ServiceError("facts_corrupt")
+                intents = [event for event in prior if event.kind == "tool_intent"]
+                if entry.invocation.name in INPUT_TOOLS and intents:
+                    if len(intents) != 1:
+                        raise ServiceError("facts_corrupt")
+                    invocation = entry.invocation
+                    starts = [event for event in snapshot.events
+                              if event.kind == "tool_start"
+                              and event.data.get("call_id") == invocation.call_id]
+                    if (len(starts) != 1
+                            or starts[0].data.get("name") != invocation.name
+                            or starts[0].data.get("provider_call_id") != invocation.provider_call_id
+                            or starts[0].data.get("span_id") != invocation.span_id
+                            or starts[0].data.get("step_index") != invocation.step_index):
+                        raise ServiceError("facts_corrupt")
+                    input_intent = intents[0]
         if self.operations is None and entry.admission.decision == "deny":
             # A denied legacy batch item never entered execute/wrap. Preserve
             # that boundary, including an explicit rejected approval observation.
@@ -823,15 +894,40 @@ class SDKAdapter:
             await self.check_stop()
             return observation.model_dump(mode="json")
         slots = self._slots
-        needs_slot = entry.admission.decision != "deny"
+        acquired_here = False
+        needs_slot = entry.admission.decision != "deny" and not entry.slot_held
         if needs_slot:
             if slots is None:
                 raise ValueError("tool execution has no response admission gate")
+            # 兜底防御：直接调用 execute() 时若持有 startup_gate，先释放再等槽位。
+            reacquire_lock: asyncio.Lock | None = None
+            if handoff is not None and handoff.gate is not None:
+                reacquire_lock, handoff.gate = handoff.gate, None
+                reacquire_lock.release()
             await slots.enter(entry, self.check_stop)
+            acquired_here = True
+            if reacquire_lock is not None:
+                await reacquire_lock.acquire()
+                handoff = StartupHandoff(reacquire_lock)
         token = CURRENT_OPERATION.set(identity)
         try:
             await self.check_stop()
             dispatch_context = self.context()
+            if input_intent is not None:
+                original_emit = dispatch_context.emit
+                saved_intent = input_intent
+
+                async def resume_input_emit(kind: str, data: dict[str, JsonValue]) -> Any:
+                    if kind == "tool_intent":
+                        await self.check_stop()
+                        if data != saved_intent.data:
+                            raise ServiceError("facts_corrupt")
+                        return saved_intent
+                    return await original_emit(kind, data)
+
+                # A parked input resumes the same tool invocation, not a new
+                # dispatch. Keep its original intent and strict event pairing.
+                dispatch_context = replace(dispatch_context, emit=resume_input_emit)
             if handoff is not None:
                 dispatch_context = replace(dispatch_context, startup_gate=handoff)
             observation = await self.executor.execute(
@@ -840,13 +936,13 @@ class SDKAdapter:
         finally:
             CURRENT_OPERATION.reset(token)
             try:
-                if needs_slot and slots is not None:
-                    await settled(slots.leave(entry))
-            finally:
                 if handoff is not None and handoff.gate is not None:
                     # executor 未到达 entered 边界（lookup 短路/前置异常）：兜底释放。
                     unreleased, handoff.gate = handoff.gate, None
                     unreleased.release()
+            finally:
+                if acquired_here and slots is not None:
+                    await settled(slots.leave(entry))
         # Existing RunStore tool_end is the result record; the C0 receipt stores
         # only its reference. A crash before this receipt leaves accepted/unknown,
         # which lookup will not dispatch again.
@@ -1168,6 +1264,7 @@ class SDKAdapter:
         *,
         resume: bool = False,
         replies: Mapping[str, bool] | None = None,
+        resume_input: list[messages.Message] | None = None,
     ) -> ProbeResult:
         """Run the SDK, deferring approval to a durable checkpoint when necessary.
 
@@ -1175,6 +1272,8 @@ class SDKAdapter:
         must use its existing reply_approval binding/expiry checks before here.
         """
         await self.check_stop()
+        self.host_boundary_stop = None
+        self.host_boundary_park = None
         if resume:
             saved = await self.store.read_checkpoint(self.run_id)
             if saved is None:
@@ -1186,6 +1285,10 @@ class SDKAdapter:
                 raise ProbeStopped("host has not claimed the run")
         if history is None:
             raise ValueError("missing history")
+        if resume_input:
+            if not resume or any(message.replay for message in resume_input):
+                raise ValueError("host resume input requires a restored checkpoint")
+            history = [*history, *resume_input]
         # SDK replay bypasses the provider; authorize before entering Agent.run
         # as well as at each real model request. No checkpoint implies permission.
         history = await self.prepare_input(history)
@@ -1240,4 +1343,11 @@ class SDKAdapter:
                 raise ProbeStopped("stop won awaiting transition")
             await self.check_stop()
             return ProbeResult("awaiting", current, collected)
+        if self.host_boundary_park is not None:
+            # The host callback already wrote the canonical checkpoint bound to
+            # its wait marker; replay reads it without re-executing the batch.
+            await self.check_stop()
+            return ProbeResult("awaiting", current, collected)
+        if self.host_boundary_stop is not None:
+            return ProbeResult("host_completed", current, collected, self.host_boundary_stop)
         return ProbeResult("completed", current, collected)

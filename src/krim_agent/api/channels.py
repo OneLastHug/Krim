@@ -81,6 +81,23 @@ def mount_channels(app: FastAPI) -> None:
             )
         ).model_dump(mode="json")
 
+    @router.get(base + "/bindings")
+    async def bindings(
+        workspace_id: str,
+        request: Request,
+        conversation_id: str | None = None,
+        installation_id: str | None = None,
+        active_only: bool = True,
+    ) -> Any:
+        values = await _channels(request).installations.list_bindings(
+            principal(request),
+            workspace_id,
+            conversation_id=conversation_id,
+            installation_id=installation_id,
+            active_only=active_only,
+        )
+        return {"items": [item.model_dump(mode="json") for item in values]}
+
     @router.post(base + "/bindings", status_code=201)
     async def binding(body: EndpointCreate, request: Request) -> Any:
         return (await _channels(request).installations.bind(principal(request), body)).model_dump(

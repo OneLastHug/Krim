@@ -6,6 +6,7 @@ from typing import cast
 from fastapi import APIRouter, FastAPI, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import JsonValue
+from sqlalchemy.ext.asyncio import AsyncConnection
 
 from krim_agent.composition import Application
 from krim_agent.contracts import ApprovalReply, RunEvent, ServiceError, encoded
@@ -138,6 +139,25 @@ def mount_sessions(app: FastAPI) -> None:
 
         await service(request).get(principal(request), workspace_id, session_id)
         return await read_control(application(request).store, session_id, key)
+
+    @router.get(base + "/{session_id}/origin")
+    async def origin(workspace_id: str, session_id: str, request: Request) -> dict[str, str]:
+        from sqlalchemy import select
+
+        from krim_agent.storage.session_origins import code_sessions
+        from krim_agent.storage.sessions import read
+
+        await service(request).get(principal(request), workspace_id, session_id)
+        store = application(request).store
+
+        async def load(conn: AsyncConnection) -> str | None:
+            from krim_agent.storage.models import sessions
+
+            return await conn.scalar(select(sessions.c.id).where(
+                sessions.c.id == session_id, code_sessions(store.schema_version),
+            ))
+
+        return {"origin": "code" if await read(store, load) else "collaboration"}
 
     @router.post(base + "/{session_id}/rename")
     async def rename(

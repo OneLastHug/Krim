@@ -33,7 +33,8 @@ export function ContextSummary({ context, onTrace, compactView = false, dark = d
     <div className="g-context-overview"><strong>{ratio === null ? "输入预估" : `${(ratio * 100).toFixed(1)}% 预估`}</strong><span title={`上次请求输入预估${manifest ? ` · ${manifest.counter_version}` : ""}`}>{contextCount(used)} / {contextCount(limit)}</span></div>
     {initialLoading && <p className="dev-context-note" role="status">正在读取上下文用量…</p>}
     {context.error && <div role="status" className="dev-context-note">{context.error}<Button variant="ghost" size="sm" onClick={context.refresh}>重试</Button></div>}
-    {!context.turnId && <p className="dev-context-note">发送首条消息后统计各来源占比。</p>}
+    {!context.turnId && <div className="g-context-empty-track" aria-hidden="true"><span /></div>}
+    {!context.turnId && <p className="dev-context-note">发送首条消息后更新</p>}
     {manifest && <>
       <svg className="context-composition dev-context-bar" viewBox="0 0 300 7" preserveAspectRatio="none" role="img" aria-label={tokenMode ? "上次请求输入来源预估占窗口容量；右侧灰色为剩余空间" : "来源 token 明细未提供，字节明细见下表"}>
         <title>{tokenMode ? "上次请求输入 token 预估与剩余窗口" : "来源 token 明细未提供；下表按字节列出来源"}</title>

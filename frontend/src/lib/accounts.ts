@@ -33,6 +33,7 @@ export interface Membership {
 export interface AccountView {
   principal_id: string;
   display_name: string;
+  avatar_url?: string | null;
   status: AccountStatus;
   platform_role: PlatformRole;
   generation: number;
@@ -53,6 +54,7 @@ export interface WorkspaceRef {
 export interface AccountProfile {
   principal_id: string;
   display_name: string;
+  avatar_url?: string | null;
   status: AccountStatus;
   platform_role: PlatformRole;
   generation: number;
@@ -137,9 +139,11 @@ const flag = (v: unknown): v is boolean => typeof v === "boolean";
 const bounded = (v: unknown, max: number): v is string => typeof v === "string" && v.length >= 1 && v.length <= max;
 const named = (v: unknown): v is string => bounded(v, ACCOUNT_LIMITS.principal_id) && PRINCIPAL.test(v);
 
-function exact(v: Record<string, unknown>, fields: string[]) {
-  if (Object.keys(v).some(k => !fields.includes(k)) || fields.some(k => !(k in v))) throw new Error("账号响应结构无效");
+function exact(v: Record<string, unknown>, fields: string[], optional: string[] = []) {
+  if (Object.keys(v).some(k => !fields.includes(k) && !optional.includes(k)) || fields.some(k => !(k in v))) throw new Error("账号响应结构无效");
 }
+const optionalAvatar = (v: unknown): boolean =>
+  v === undefined || v === null || (typeof v === "string" && v.length <= 131072);
 function oneOf(v: unknown, values: readonly string[]): boolean {
   return typeof v === "string" && values.includes(v);
 }
@@ -171,8 +175,8 @@ function parseMembership(raw: unknown): Membership {
 
 export function parseAccount(raw: unknown): AccountView {
   const v = object(raw);
-  exact(v, ["principal_id", "display_name", "status", "platform_role", "generation", "revision", "legacy", "created_at", "updated_at", "has_active_key", "key"]);
-  if (!named(v.principal_id) || !bounded(v.display_name, ACCOUNT_LIMITS.display_name) ||
+  exact(v, ["principal_id", "display_name", "status", "platform_role", "generation", "revision", "legacy", "created_at", "updated_at", "has_active_key", "key"], ["avatar_url"]);
+  if (!named(v.principal_id) || !bounded(v.display_name, ACCOUNT_LIMITS.display_name) || !optionalAvatar(v.avatar_url) ||
       !oneOf(v.status, ["active", "disabled"]) || !oneOf(v.platform_role, ["member", "platform_admin"]) ||
       !count(v.generation) || !count(v.revision) || !flag(v.legacy) || !finite(v.created_at) || !finite(v.updated_at) || !flag(v.has_active_key))
     throw new Error("账号响应无效");
@@ -192,8 +196,8 @@ function parseWorkspaceRef(raw: unknown): WorkspaceRef {
 
 export function parseAccountProfile(raw: unknown): AccountProfile {
   const v = object(raw);
-  exact(v, ["principal_id", "display_name", "status", "platform_role", "generation", "revision", "legacy", "key", "workspaces"]);
-  if (!named(v.principal_id) || !bounded(v.display_name, ACCOUNT_LIMITS.display_name) ||
+  exact(v, ["principal_id", "display_name", "status", "platform_role", "generation", "revision", "legacy", "key", "workspaces"], ["avatar_url"]);
+  if (!named(v.principal_id) || !bounded(v.display_name, ACCOUNT_LIMITS.display_name) || !optionalAvatar(v.avatar_url) ||
       !oneOf(v.status, ["active", "disabled"]) || !oneOf(v.platform_role, ["member", "platform_admin"]) ||
       !count(v.generation) || !count(v.revision) || !flag(v.legacy))
     throw new Error("身份响应无效");
@@ -414,6 +418,7 @@ export interface AccountCreateInput {
 }
 export interface ProfileUpdateInput {
   display_name: string;
+  avatar_url?: string | null;
   expected_revision: number;
 }
 export interface AccountUpdateInput {
@@ -495,7 +500,8 @@ export const accountsApi = {
   updateProfile(apiKey: string, input: ProfileUpdateInput, requestKey: string, signal?: AbortSignal): Promise<AccountUpdated> {
     requireKey(requestKey);
     if (!count(input.expected_revision)) throw new Error("修订号无效");
-    const body = { display_name: displayName(input.display_name), expected_revision: input.expected_revision, request_key: requestKey };
+    const body: Record<string, unknown> = { display_name: displayName(input.display_name), expected_revision: input.expected_revision, request_key: requestKey };
+    if (input.avatar_url !== undefined) body.avatar_url = input.avatar_url;
     return accountRequest(PROFILE_PATH, apiKey, { method: "PATCH", body, signal }).then(raw => decided(parseAccountUpdated, raw));
   },
   create(apiKey: string, input: AccountCreateInput, requestKey: string, signal?: AbortSignal): Promise<AccountCreated> {

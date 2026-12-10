@@ -5,13 +5,15 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from functools import partial
 from typing import Any
 
-from sqlalchemy import select, update
+from sqlalchemy import insert, select, update
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from krim_agent.collaboration.contracts import (
     DeliveryClaim,
+    DeliveryIntent,
     DeliveryTerminal,
     GrantContext,
     MessageOrigin,
@@ -19,31 +21,42 @@ from krim_agent.collaboration.contracts import (
     TextBlock,
 )
 from krim_agent.context import builder
-from krim_agent.contracts import ServiceError
+from krim_agent.contracts import ServiceError, fingerprint
 from krim_agent.runtime.lifecycle import attach_lifecycle
 from krim_agent.sessions.types import TurnView
 from krim_agent.storage import sessions as session_sql
 from krim_agent.storage.collaboration_execution_models import execution_deliveries as executions
-from krim_agent.storage.collaboration_models import collab_deliveries
+from krim_agent.storage.collaboration_models import (
+    collab_conversations,
+    collab_deliveries,
+    collab_events,
+    collab_messages,
+)
 
+from . import phases
 from .authority import _COMPLETION, CompletionPermit
 from .binding import BindingMixin
+from .work_mode_lifecycle import WorkModeLifecycleMixin
+from .workspace_consumer import WorkspaceConsumerMixin
 
 logger = logging.getLogger(__name__)
 _SUPERVISOR_RECHECK_SECONDS = 0.5
 _SUPERVISOR_ACTIVE_RECHECK_SECONDS = 2.0
 
 
-class ExecutionService(BindingMixin):
+class ExecutionService(WorkspaceConsumerMixin, WorkModeLifecycleMixin, BindingMixin):
     def __init__(self, collaboration: Any) -> None:
         self.collaboration = collaboration
         self.application = collaboration.application
         self.store = collaboration.store
         self.messages = collaboration.messages
         self.deliveries = collaboration.deliveries
+        self.deliveries.terminal_hook = self.queue_failure_notice
+        self.deliveries.control_hook = self._check_delivery_controller
         self.authorizer = collaboration.authorizer
         # C0 injects the real bootstrap receipt, stop proof and action-run host.
         self.workspace_host: Any | None = None
+        self.child_workspaces: Any | None = None
         # 执行环境不再由本服务固定：每个 delivery 经宿主解析器按项目与授权决定。
         self.closed = False
         self.failure: str | None = None
@@ -127,6 +140,115 @@ class ExecutionService(BindingMixin):
             return True
         await self.store.work_write(save, lambda: asyncio.sleep(0, result=None))
 
+    async def queue_failure_notice(self, conn: AsyncConnection, row: Any) -> None:
+        if row["status"] != "failed" or row["id"].startswith("peer-notice-"):
+            return
+        intent = DeliveryIntent.model_validate(row["intent"])
+        if intent.grant.requester.kind != "agent":
+            return
+        message = await conn.scalar(select(collab_messages.c.body).where(
+            collab_messages.c.id == row["message_id"],
+        ))
+        if (message is None or message.get("correlation_id")
+                != "peer-task:" + str(message["origin"].get("source_run_id"))):
+            return
+        try:
+            await self._check_grant_chain(conn, intent.grant)
+            parent = await self._grant_source_claim(conn, intent.grant)
+            parent_row = await self.deliveries._row(conn, parent.delivery.id)
+            if parent_row["status"] in {"failed", "cancelled"}:
+                return
+            await self.authorizer.target(
+                parent.delivery.grant, parent.delivery.target, operation="wake", connection=conn,
+            )
+        except ServiceError as error:
+            if error.status not in {401, 403, 404, 409}:
+                raise
+            await self.collaboration.repository.event_in_transaction(
+                conn, intent.conversation_id, "delivery.notice_unavailable",
+                {"delivery_id": intent.id, "code": error.code},
+            )
+            return
+        identity = "peer-notice-" + fingerprint({
+            "parent": parent.delivery.id, "assignment": intent.message_id,
+        })[:48]
+        if await conn.scalar(select(collab_deliveries.c.id).where(
+            collab_deliveries.c.id == identity,
+        )) is not None:
+            return
+        notice = DeliveryIntent(
+            id=identity, message_id=intent.message_id,
+            conversation_id=parent.delivery.conversation_id, topic_id=parent.delivery.topic_id,
+            target=parent.delivery.target, grant=intent.grant, created_at=time.time(),
+        )
+        active = await self.deliveries._allowed(conn, notice)
+        if not active:
+            notice = notice.model_copy(update={"status": "held"})
+        await conn.execute(insert(collab_deliveries).values(
+            id=notice.id, message_id=notice.message_id, conversation_id=notice.conversation_id,
+            target_agent_id=notice.target.agent_id, target_version=notice.target.version,
+            intent=notice.model_dump(mode="json"), status=notice.status, epoch=0,
+            created_at=notice.created_at,
+        ))
+        cutoff = await conn.scalar(select(collab_conversations.c.message_seq).where(
+            collab_conversations.c.id == notice.conversation_id,
+        ))
+        await self.collaboration.repository.event_in_transaction(
+            conn, notice.conversation_id, "delivery.failure_notice",
+            {"delivery_id": identity, "parent_delivery_id": parent.delivery.id,
+             "parent_message_id": parent.delivery.message_id,
+             "child_delivery_id": intent.id, "agent_id": intent.target.agent_id,
+             "status": "failed", "code": row["code"], "cutoff_seq": cutoff},
+        )
+
+    async def failure_notice_in_transaction(
+        self, conn: AsyncConnection, delivery: DeliveryIntent,
+    ) -> dict[str, Any] | None:
+        if not delivery.id.startswith("peer-notice-"):
+            return None
+        body = await conn.scalar(select(collab_events.c.body).where(
+            collab_events.c.conversation_id == delivery.conversation_id,
+            collab_events.c.body["kind"].as_string() == "delivery.failure_notice",
+            collab_events.c.body["data"]["delivery_id"].as_string() == delivery.id,
+        ))
+        if body is None:
+            raise ServiceError("permission_denied", 403)
+        data = body["data"]
+        parent = await self.deliveries._row(conn, data["parent_delivery_id"])
+        if parent["status"] in {"failed", "cancelled"}:
+            raise ServiceError("cancelled")
+        child = await self.deliveries._row(conn, data["child_delivery_id"])
+        source = DeliveryIntent.model_validate(parent["intent"])
+        child_intent = DeliveryIntent.model_validate(child["intent"])
+        origin = await self._grant_source_claim(conn, delivery.grant)
+        if (source.message_id != data["parent_message_id"] or source.target != delivery.target
+                or child_intent.message_id != delivery.message_id
+                or child_intent.grant.context_key() != delivery.grant.context_key()
+                or origin.delivery.id != parent["id"]
+                or child["status"] != "failed"
+                or child["conversation_id"] != delivery.conversation_id
+                or parent["conversation_id"] != delivery.conversation_id
+                or data["agent_id"] != child["target_agent_id"]
+                or data["code"] != child["code"]
+                or type(data["cutoff_seq"]) is not int or data["cutoff_seq"] < 1
+                or child["intent"]["grant"]["requester"]["id"] != delivery.target.agent_id):
+            raise ServiceError("permission_denied", 403)
+        results = (await conn.execute(select(
+            collab_deliveries.c.id, collab_deliveries.c.target_agent_id,
+            collab_deliveries.c.status, collab_deliveries.c.code,
+        ).where(
+            collab_deliveries.c.message_id == delivery.message_id,
+            collab_deliveries.c.target_agent_id != delivery.target.agent_id,
+        ).order_by(collab_deliveries.c.created_at).limit(100))).mappings().all()
+        data = {**data, "results": [{
+            "delivery_id": result["id"], "agent_id": result["target_agent_id"],
+            "status": result["status"], "code": result["code"],
+        } for result in results]}
+        data["cutoff_seq"] = await conn.scalar(select(collab_conversations.c.message_seq).where(
+            collab_conversations.c.id == delivery.conversation_id,
+        ))
+        return dict(data)
+
     async def _supervise(self, claim: DeliveryClaim) -> None:
         launch = None
         bound_run_id: str | None = None
@@ -142,9 +264,11 @@ class ExecutionService(BindingMixin):
                 if launch is None:
                     try:
                         launch = await self.bind(claim)
+                        claim = await self._refresh_binding_claim(claim)
                     except ServiceError as error:
                         if error.code != "capacity":
                             raise
+                        claim = await self._refresh_binding_claim(claim)
                         await self._wait_for_recheck(wake, claim)
                         continue
                 turn = await self._owned_turn(claim, launch.turn_id)
@@ -156,6 +280,28 @@ class ExecutionService(BindingMixin):
                     # _bind_run rechecks the lease in its write transaction.
                     await self._bind_run(claim, bound_run_id)
                 if turn.status not in {"queued", "running"}:
+                    advanced = await self._advance_work_mode(claim, turn)
+                    if advanced is not None:
+                        claim = await self._refresh_binding_claim(claim)
+                        launch = advanced
+                        continue
+                    if turn.status == "completed":
+                        from .consumer_binding import bind_workspace_consumer
+
+                        try:
+                            advanced = await self._with_preparation_lease(
+                                claim, partial(bind_workspace_consumer, self, claim),
+                            )
+                            claim = await self._refresh_binding_claim(claim)
+                        except ServiceError as error:
+                            if error.code not in {"workspace_busy", "capacity"}:
+                                raise
+                            claim = await self._refresh_binding_claim(claim)
+                            await self._wait_for_recheck(wake, claim)
+                            continue
+                        if advanced is not None and advanced.turn_id != turn.id:
+                            launch = advanced
+                            continue
                     await self._complete(claim, turn)
                     return
                 await self._wait_for_recheck(wake, claim, active=bound_run_id is not None)
@@ -177,6 +323,26 @@ class ExecutionService(BindingMixin):
             if bound_run_id is not None and self._run_wakes.get(bound_run_id) is wake:
                 del self._run_wakes[bound_run_id]
 
+    async def _advance_work_mode(self, claim: DeliveryClaim, turn: Any) -> Any:
+        from krim_agent.storage.collaboration_execution_models import execution_continuations
+
+        async def read(conn: AsyncConnection) -> Any:
+            await self.deliveries._owned(conn, claim)
+            current = await phases.current(conn, claim.delivery.id)
+            if current is None or current["phase"] != 0 or current["turn_id"] != turn.id:
+                return None
+            return (await conn.execute(select(execution_continuations).where(
+                execution_continuations.c.delivery_id == claim.delivery.id,
+            ))).mappings().one_or_none()
+
+        record = await self.store.work_read(read)
+        if (record is None or record["state"] in {"planning", "execution"}
+                or record["planner"] == {}):
+            return None
+        if record["state"] != "boundary_closed":
+            raise ServiceError(record["code"] or "execution_unknown")
+        return await self.bind(claim, continuation=True)
+
     async def _wait_for_recheck(
         self, wake: asyncio.Event, claim: DeliveryClaim, *, active: bool = False,
     ) -> None:
@@ -197,6 +363,9 @@ class ExecutionService(BindingMixin):
         async def read(conn: AsyncConnection) -> TurnView:
             turn = session_sql.turn_view(await session_sql.turn_row(conn, turn_id))
             await self._owned_execution(conn, claim)
+            current = await phases.current(conn, claim.delivery.id)
+            if current is None or current["turn_id"] != turn_id:
+                raise ServiceError("revision_conflict")
             return turn
         return await self.store.work_read(read)
 
@@ -206,9 +375,9 @@ class ExecutionService(BindingMixin):
         await self.store.work_read(read)
 
     async def _owned_execution(self, conn: AsyncConnection, claim: DeliveryClaim) -> Any:
-        execution = (await conn.execute(select(executions).where(
-            executions.c.delivery_id == claim.delivery.id,
-        ))).mappings().one()
+        execution = await phases.current(conn, claim.delivery.id)
+        if execution is None:
+            raise ServiceError("facts_corrupt")
         saved = DeliveryClaim.model_validate(execution["claim"])
         if saved.epoch != claim.epoch or saved.worker_id != claim.worker_id:
             raise ServiceError("revision_conflict")
@@ -217,9 +386,10 @@ class ExecutionService(BindingMixin):
     async def _bind_run(self, claim: DeliveryClaim, run_id: str) -> None:
         async def save(conn: AsyncConnection) -> bool:
             await self.deliveries._owned(conn, claim)
-            await conn.execute(update(executions).where(
-                executions.c.delivery_id == claim.delivery.id,
-            ).values(run_id=run_id))
+            current = await phases.current(conn, claim.delivery.id)
+            if current is None:
+                raise ServiceError("facts_corrupt")
+            await phases.bind_run(conn, current, run_id)
             return True
         await self.store.work_write(save, lambda: asyncio.sleep(0, result=None))
 
@@ -228,6 +398,22 @@ class ExecutionService(BindingMixin):
             "cancelled" if turn.status == "cancelled" else "failed"
         )
         await self._check_owned(claim)
+        code = turn.code
+        if status == "completed":
+            from krim_agent.storage.collaboration_execution_models import execution_continuations
+
+            async def missing_choice(conn: AsyncConnection) -> bool:
+                phase = await phases.current(conn, claim.delivery.id)
+                if phase is None or phase["phase"] != 0 or phase["turn_id"] != turn.id:
+                    return False
+                row = (await conn.execute(select(execution_continuations).where(
+                    execution_continuations.c.delivery_id == claim.delivery.id,
+                ))).mappings().first()
+                return bool(row is not None and row["state"] == "planning"
+                            and row["planner"].get("format") == "peer-work-mode-planning/1")
+
+            if await self.store.work_read(missing_choice):
+                status, code = "failed", "work_mode_selection_required"
         reply_id = None
         if status == "completed" and turn.run_id is not None:
             snapshot = await self.store.snapshot(turn.run_id)
@@ -259,12 +445,20 @@ class ExecutionService(BindingMixin):
                 finally:
                     permit.active = False
                     _COMPLETION.reset(token)
-        await self.deliveries.finish(claim, status, code=turn.code, reply_message_id=reply_id)
+        await self.deliveries.finish(claim, status, code=code, reply_message_id=reply_id)
 
         async def save(conn: AsyncConnection) -> bool:
             await conn.execute(update(executions).where(
                 executions.c.delivery_id == claim.delivery.id,
             ).values(status=status, reply_message_id=reply_id))
+            from krim_agent.storage.collaboration_execution_models import execution_continuations
+
+            await conn.execute(update(execution_continuations).where(
+                execution_continuations.c.delivery_id == claim.delivery.id,
+                execution_continuations.c.consumer_turn_id == turn.id,
+            ).values(consumer_state="completed" if status == "completed" else "blocked",
+                     consumer_revision=execution_continuations.c.consumer_revision + 1,
+                     updated_at=time.time()))
             return True
         await self.store.work_write(save, lambda: asyncio.sleep(0, result=None))
 
@@ -306,16 +500,28 @@ class ExecutionService(BindingMixin):
         session_service = self.application.sessions
         if session_service is None:
             raise ServiceError("closed")
-        async with session_service._input_lock:
-            await session_sql.fail_queued(self.store, execution["turn_id"], "cancelled",
-                                          status="cancelled")
-        turn = await session_sql.get_turn(self.store, execution["turn_id"])
-        if turn.run_id is not None:
-            await self.application.service.cancel(turn.run_id)
+        history = await self.store.work_read(lambda conn: phases.history(conn, delivery_id))
+        for phase in history:
+            async with session_service._input_lock:
+                await session_sql.fail_queued(self.store, phase["turn_id"], "cancelled",
+                                              status="cancelled")
+            turn = await session_sql.get_turn(self.store, phase["turn_id"])
+            if turn.run_id is not None:
+                await self.application.service.cancel(turn.run_id)
         async def save(conn: AsyncConnection) -> bool:
+            from krim_agent.storage.collaboration_execution_models import execution_continuations
+
             await conn.execute(update(executions).where(
                 executions.c.delivery_id == delivery_id,
-            ).values(status="cancelled", cancel_applied=1, run_id=turn.run_id))
+            ).values(status="cancelled", cancel_applied=1))
+            await conn.execute(update(execution_continuations).where(
+                execution_continuations.c.delivery_id == delivery_id,
+            ).values(state="cancelled", code="cancelled", updated_at=time.time()))
+            await conn.execute(update(execution_continuations).where(
+                execution_continuations.c.delivery_id == delivery_id,
+                execution_continuations.c.consumer_state.is_not(None),
+            ).values(consumer_state="cancelled",
+                     consumer_revision=execution_continuations.c.consumer_revision + 1))
             return True
         await self.store.work_write(save, lambda: asyncio.sleep(0, result=None))
 

@@ -170,7 +170,7 @@ class ModelGatewayService:
         request = body if isinstance(body, GatewayUpdate) else _validate(GatewayUpdate, body)
         self._validate_gateways(request)
         if self._has_plaintext_key(request) and self.vault is None:
-            raise ServiceError("provider_config", 422)
+            raise ServiceError("secret_vault_unconfigured", 503)
         digest = self._digest(principal, request)
 
         async def operation(conn: AsyncConnection) -> GatewaySettingsView:
@@ -483,7 +483,7 @@ class ModelGatewayService:
         entry = _secret_map(secret).get(gateway_id)
         if entry is not None:
             if self.vault is None:
-                raise ServiceError("provider_config", 422)
+                raise ServiceError("secret_vault_unconfigured", 503)
             credential_revision = entry.get("credential_revision")
             ciphertext = entry.get("ciphertext")
             if type(credential_revision) is not int or not isinstance(ciphertext, str):
@@ -494,13 +494,13 @@ class ModelGatewayService:
                     ciphertext,
                 )
             except Exception:
-                raise ServiceError("provider_config", 422) from None
+                raise ServiceError("secret_vault_unavailable", 503) from None
             if not isinstance(plaintext, bytes):
-                raise ServiceError("provider_config", 422)
+                raise ServiceError("secret_vault_unavailable", 503)
             try:
                 return SecretStr(plaintext.decode("utf-8"))
             except UnicodeDecodeError:
-                raise ServiceError("provider_config", 422) from None
+                raise ServiceError("secret_vault_unavailable", 503) from None
         env_name = gateway.get("api_key_env")
         if isinstance(env_name, str):
             value = os.environ.get(env_name)
@@ -577,16 +577,16 @@ class ModelGatewayService:
                 continue
             if raw:
                 if self.vault is None:
-                    raise ServiceError("provider_config", 422)
+                    raise ServiceError("secret_vault_unconfigured", 503)
                 try:
                     ciphertext = self.vault.encrypt(
                         SecretContext(principal, gateway.gateway_id, revision, _PURPOSE),
                         raw.encode("utf-8"),
                     )
                 except Exception:
-                    raise ServiceError("provider_config", 422) from None
+                    raise ServiceError("secret_vault_unavailable", 503) from None
                 if not isinstance(ciphertext, str) or not ciphertext:
-                    raise ServiceError("provider_config", 422)
+                    raise ServiceError("secret_vault_unavailable", 503)
                 stored[gateway.gateway_id] = {
                     "ciphertext": ciphertext,
                     "credential_revision": revision,

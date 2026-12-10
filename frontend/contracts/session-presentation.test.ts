@@ -325,4 +325,17 @@ if (withoutPath[0]!.type === "tool" && withPath[0]!.type === "tool") {
 }
 checks += 2;
 
+const reviewed = projectTurn(turn(), [start(1),
+  event(2, "auto_review_start", { call_id: "internal-1" }),
+  event(3, "auto_review_result", { call_id: "internal-1", decision: "allow", reason: "routine", model: "review-model", usage: { total_tokens: 110 } }),
+  event(4, "execution_policy_decision", { call_id: "internal-1", decision: "allow", source: "model" }),
+  end(5, "ok", true, true),
+], []);
+assert.equal(reviewed[0]!.type, "tool");
+if (reviewed[0]!.type === "tool") assert.deepEqual(reviewed[0]!.automaticReview, { state: "allow", reason: "routine", model: "review-model", tokens: 110 });
+if (reviewed[0]!.type === "tool") assert.deepEqual(reviewed[0]!.executionPolicy, { source: "model", decision: "allow" });
+const interruptedReview = projectTurn(turn("failed"), [start(1), event(2, "auto_review_start", { call_id: "internal-1" })], []);
+if (interruptedReview[0]!.type === "tool") assert.equal(interruptedReview[0]!.automaticReview?.state, "ask");
+checks += 2;
+
 console.log(JSON.stringify({ checks, projection: "run-scoped and read-only" }));

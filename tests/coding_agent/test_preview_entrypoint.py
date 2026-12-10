@@ -21,7 +21,11 @@ from krim_agent.development.configuration import (
     DevelopmentPreviewConfiguration,
 )
 from krim_agent.development.contracts import OperationIdentity
-from krim_agent.development.service import DevelopmentScope, DevelopmentService
+from krim_agent.development.service import (
+    DevelopmentScope,
+    DevelopmentService,
+    PreviewRegisterInput,
+)
 from krim_agent.runtime.contracts import ExecutionBudget
 from krim_agent.sandbox.configuration import SandboxConfiguration
 from krim_agent.storage.preview_models import preview_credentials, preview_records
@@ -235,7 +239,8 @@ async def test_open_requires_same_origin_bearer_and_consumes_once(mounted):
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=preview)) as browser:
         response = await browser.post(body["action"], data={"ticket": body["ticket"]},
                                       headers={"Origin": "https://control.example"})
-        assert response.status_code == 303, response.text
+        assert response.status_code == 200, response.text
+        assert 'window.location.replace("/")' in response.text
         cookie = response.headers["set-cookie"]
         assert "Secure" in cookie and "HttpOnly" in cookie and "Domain=" not in cookie
         repeated = await browser.post(body["action"], data={"ticket": body["ticket"]},
@@ -522,3 +527,73 @@ async def test_preview_tools_are_project_scoped_and_return_no_ticket(mounted):
                      cross_project=True)
     stopped = await invoke("preview_stop", {"preview_id": result["preview_id"]})
     assert stopped["state"] == "stopped" and "ticket" not in stopped
+
+
+async def failed_preview_registration(mounted, monkeypatch, code, *, cross_session=False):
+    app, _, record, grant, _ = mounted
+    selected = app.development
+    actor = app.identities.resolve(record.process.ownership.owner_id)
+    invocation = Invocation(record.process.ownership.run_id, "register-call", "register-span", 1,
+                            "preview_register", "{}", "a" * 64)
+    ownership = record.process.ownership
+    if cross_session:
+        ownership = ownership.model_copy(update={"session_id": "another-session"})
+    scope = DevelopmentScope(
+        actor, grant.workspace_id, record.handle.environment, ownership, selected,
+        lambda: None, ExecutionBudget(asyncio.get_running_loop().time() + 30), invocation,
+    )
+    identity = OperationIdentity(
+        operation_id="register-failed-operation", call_id=invocation.call_id,
+        environment=record.handle.environment, ownership=ownership, request_digest="b" * 64,
+    )
+    inspected = []
+
+    async def register(*arguments, **keywords):
+        raise ServiceError(code)
+
+    async def inspect(handle):
+        inspected.append(handle.process_id)
+        return handle.model_copy(update={"state": "exited", "exit_code": 137})
+
+    monkeypatch.setattr(selected, "register_preview", register)
+    monkeypatch.setattr(selected.terminal, "inspect", inspect)
+    scope_token = CURRENT.set(scope)
+    operation_token = CURRENT_OPERATION.set(identity)
+    try:
+        result = await selected.execute(invocation, PreviewRegisterInput(
+            process_id=record.process.process_id, port=8000,
+        ), None)
+        return result, inspected
+    finally:
+        CURRENT_OPERATION.reset(operation_token)
+        CURRENT.reset(scope_token)
+
+
+@pytest.mark.parametrize("code", [
+    "preview_inactive", "preview_not_ready", "preview_route_unavailable",
+    "preview_route_invalidated", "preview_route_capacity",
+])
+async def test_registration_failure_returns_original_service_facts(mounted, monkeypatch, code):
+    result, inspected = await failed_preview_registration(mounted, monkeypatch, code)
+    assert result["ok"] is False and result["code"] == code
+    assert result["process"]["state"] == "exited"
+    assert result["process"]["exit_code"] == 137
+    assert inspected == [result["process"]["process_id"]]
+    assert "wait_seconds" in result["next_action"]
+    assert "timeout_seconds" in result["next_action"]
+    assert "access_path" not in result and "ticket" not in result
+
+
+@pytest.mark.parametrize("code", [
+    "permission_denied", "preview_route_denied", "preview_binding_drift",
+    "storage_unavailable", "facts_corrupt", "key_conflict",
+])
+async def test_registration_authority_and_storage_errors_still_fail(mounted, monkeypatch, code):
+    with pytest.raises(ServiceError, match=code):
+        await failed_preview_registration(mounted, monkeypatch, code)
+
+
+async def test_registration_recovery_never_exposes_another_session(mounted, monkeypatch):
+    with pytest.raises(ServiceError, match="permission_denied"):
+        await failed_preview_registration(mounted, monkeypatch, "preview_route_invalidated",
+                                           cross_session=True)

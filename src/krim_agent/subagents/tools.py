@@ -59,7 +59,9 @@ def bundle(service: Any, resolve: SessionScopeResolver) -> ToolBundle:
             "list_agents",
             "parallel",
             "List this tree's visible members, paths, tasks and exact activation states. Use "
-            "after_path for the next page. History does not occupy residency capacity.",
+            "after_path for the next page. History does not occupy residency capacity. "
+            "This is not a collaboration conversation's member roster; use collab_status "
+            "with the current conversation_id to discover group peers.",
         ),
         (
             "interrupt_agent",

@@ -26,6 +26,7 @@ from krim_agent.collaboration.contracts import (
 from krim_agent.collaboration.conversations import ConversationCreate, ConversationService
 from krim_agent.collaboration.deliveries import DeliveryService
 from krim_agent.collaboration.messages import MessageEdit, MessageService
+from krim_agent.collaboration.work_modes import WorkModeService, selection_request_payload
 from krim_agent.contracts import ServiceError, StrictModel
 from krim_agent.security import PrincipalContext
 
@@ -71,6 +72,12 @@ class MemberBody(StrictModel):
     status: Literal["active", "paused", "left"] = "active"
 
 
+class ConversationProjectBody(StrictModel):
+    project_id: Key
+    expected_revision: int = Field(ge=1)
+    request_key: Key
+
+
 class TopicBody(StrictModel):
     title: str = Field(min_length=1, max_length=256)
     topic_id: Key | None = None
@@ -84,6 +91,10 @@ class PeerWorkspaceSelectionBody(StrictModel):
     stable_input: bool = False
     access: Literal["read", "write"] = "write"
     reason: str = Field(min_length=1, max_length=2048)
+    baseline_source: Literal["git_head", "working_tree"] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
+    source_message_id: Key | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class PeerWorkspaceCollectBody(StrictModel):
@@ -222,6 +233,33 @@ def mount_collaboration(
             expected_version=body.expected_version,
         )
 
+    @router.get("/subagent-profiles")
+    async def list_subagent_profiles(request: Request, workspace_id: str) -> Any:
+        actor = principal(request)
+        actor.member(workspace_id)
+        application = getattr(request.app.state, "application", None)
+        subagents = getattr(application, "subagents", None)
+        config = getattr(subagents, "configuration", None)
+        if config is None:
+            return {"enabled": False, "default_profile": None, "items": []}
+        items = [
+            {
+                "name": name,
+                "model": profile.model,
+                "provider": profile.provider,
+                "workspace": profile.workspace,
+                "max_depth": profile.max_depth,
+                "tools": list(profile.tools) if profile.tools is not None else None,
+                "structured_output": profile.structured_output,
+            }
+            for name, profile in sorted(config.profiles.items())
+        ]
+        return {
+            "enabled": bool(config.enabled),
+            "default_profile": config.default_profile,
+            "items": items,
+        }
+
     @router.post("/conversations")
     async def create_conversation(
         request: Request,
@@ -246,10 +284,42 @@ def mount_collaboration(
             principal(request), workspace_id, after_id=after_id, limit=limit
         )
 
+    @router.get("/conversations/summaries")
+    async def list_conversation_summaries(
+        request: Request,
+        workspace_id: str,
+        after_id: str = "",
+        limit: int = Query(default=100, ge=1, le=200),
+    ) -> Any:
+        items = await current(request).conversations.summaries(
+            principal(request), workspace_id, after_id=after_id, limit=limit
+        )
+        return {"items": [item.model_dump(mode="json") for item in items]}
+
     @router.get("/conversations/{conversation_id}")
     async def get_conversation(request: Request, workspace_id: str, conversation_id: str) -> Any:
         return await current(request).conversations.get(
             principal(request), workspace_id, conversation_id
+        )
+
+    @router.get("/conversations/{conversation_id}/profiles")
+    async def get_profiles(request: Request, workspace_id: str, conversation_id: str) -> Any:
+        items = await current(request).conversations.profiles(
+            principal(request), workspace_id, conversation_id
+        )
+        return {
+            "conversation_id": conversation_id,
+            "items": [item.model_dump(mode="json") for item in items],
+        }
+
+    @router.put("/conversations/{conversation_id}/project")
+    async def set_conversation_project(
+        request: Request, workspace_id: str, conversation_id: str,
+        body: ConversationProjectBody,
+    ) -> Any:
+        return await current(request).conversations.set_project(
+            principal(request), workspace_id, conversation_id, body.project_id,
+            expected_revision=body.expected_revision, request_key=body.request_key,
         )
 
     @router.get("/conversations/{conversation_id}/members")
@@ -409,9 +479,29 @@ def mount_collaboration(
         )
 
         grant = await grant_for(request, workspace_id, conversation_id, "control")
-        return await execution_service(request).set_workspace_selection(
-            grant, conversation_id, agent_id,
-            PeerWorkspaceSelectionRequest.model_validate(body.model_dump()),
+        execution = execution_service(request)
+        source_message = None
+        if body.baseline_source == "working_tree":
+            if body.source_message_id is None:
+                raise ServiceError("permission_denied", 403)
+            source_message = await WorkModeService(execution).selection_message(
+                grant, body.source_message_id,
+            )
+        payload = selection_request_payload(
+            body.model_dump(mode="json"), source_message=source_message,
+        )
+        if any(key not in PeerWorkspaceSelectionRequest.model_fields for key in payload):
+            raise ServiceError("workspace_contract_required")
+        selection = PeerWorkspaceSelectionRequest.model_validate(payload)
+        if body.baseline_source == "working_tree":
+            # The final source-message check must share the selection write
+            # transaction. A preliminary read is not authority across this await.
+            atomic_select = getattr(execution, "set_workspace_selection_from_message", None)
+            if atomic_select is None:
+                raise ServiceError("workspace_contract_required")
+            return await atomic_select(grant, conversation_id, agent_id, selection)
+        return await execution.set_workspace_selection(
+            grant, conversation_id, agent_id, selection,
         )
 
     @router.post("/conversations/{conversation_id}/executions/{delivery_id}/workspace/collect")
@@ -468,5 +558,64 @@ def mount_collaboration(
     ) -> Any:
         grant = await grant_for(request, workspace_id, conversation_id, "read")
         return await execution_service(request).workspace_action(grant, action_id)
+
+    @router.get("/conversations/{conversation_id}/agents/{agent_id}/workspace-review")
+    async def get_peer_workspace_review(
+        request: Request, workspace_id: str, conversation_id: str, agent_id: str,
+        delivery_id: Key | None = None,
+    ) -> Any:
+        from krim_agent.collaboration.execution.workspace_review import workspace_review
+
+        grant = await grant_for(request, workspace_id, conversation_id, "read")
+        return await workspace_review(
+            execution_service(request), grant, conversation_id, agent_id, delivery_id,
+        )
+
+    @router.get("/conversations/{conversation_id}/agents/{agent_id}/previews")
+    async def get_peer_previews(
+        request: Request, workspace_id: str, conversation_id: str, agent_id: str,
+        delivery_id: Key, run_id: Key,
+    ) -> Any:
+        from krim_agent.collaboration.execution.workspace_review import execution_previews
+
+        grant = await grant_for(request, workspace_id, conversation_id, "read")
+        return await execution_previews(
+            execution_service(request), grant, conversation_id, agent_id, delivery_id, run_id,
+        )
+
+    @router.get(
+        "/conversations/{conversation_id}/executions/{delivery_id}"
+        "/workspace/artifacts/{artifact_id}",
+    )
+    async def get_peer_workspace_artifact(
+        request: Request, workspace_id: str, conversation_id: str,
+        delivery_id: str, artifact_id: str,
+    ) -> Any:
+        from krim_agent.collaboration.execution.workspace_review import artifact_detail
+
+        grant = await grant_for(request, workspace_id, conversation_id, "read")
+        return await artifact_detail(
+            execution_service(request), grant, conversation_id, delivery_id, artifact_id,
+        )
+
+    @router.get(
+        "/conversations/{conversation_id}/executions/{delivery_id}"
+        "/workspace/artifacts/{artifact_id}/file",
+    )
+    async def get_peer_workspace_artifact_file(
+        request: Request, workspace_id: str, conversation_id: str,
+        delivery_id: str, artifact_id: str,
+        path: str = Query(min_length=1, max_length=512),
+        side: Literal["source", "copy"] = "source",
+        offset: int = Query(default=0, ge=0),
+        limit: int = Query(default=65536, ge=1, le=65536),
+    ) -> Any:
+        from krim_agent.collaboration.execution.workspace_review import artifact_file
+
+        grant = await grant_for(request, workspace_id, conversation_id, "read")
+        return await artifact_file(
+            execution_service(request), grant, conversation_id, delivery_id, artifact_id,
+            path=path, side=side, offset=offset, limit=limit,
+        )
 
     app.include_router(router)

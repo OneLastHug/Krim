@@ -1,6 +1,16 @@
 """Tables registered separately for the central schema migration."""
 
-from sqlalchemy import JSON, Column, Float, ForeignKey, Integer, String, Table, UniqueConstraint
+from sqlalchemy import (
+    JSON,
+    CheckConstraint,
+    Column,
+    Float,
+    ForeignKey,
+    Integer,
+    String,
+    Table,
+    UniqueConstraint,
+)
 
 from .models import metadata
 
@@ -41,6 +51,23 @@ interaction_mutations = Table(
     Column("result", JSON, nullable=False),
 )
 
-INTERACTION_TABLES = (interaction_modes, interaction_requests, interaction_mutations)
+# A child shares its owner's Session but must not change the parent's or a
+# sibling's planning mode. Requests and mutation receipts retain their existing
+# run_id identity; only this missing mode partition needs an additive table.
+child_interaction_modes = Table(
+    "child_interaction_modes",
+    metadata,
+    Column("run_id", String(36), ForeignKey("subagent_child_runs.run_id"), primary_key=True),
+    Column("mode", String(16), nullable=False),
+    Column("revision", Integer, nullable=False),
+    Column("updated_at", Float, nullable=False),
+    CheckConstraint("mode IN ('plan', 'execute')"),
+    CheckConstraint("revision >= 1"),
+)
+CHILD_INTERACTION_TABLES = (child_interaction_modes,)
+CHILD_INTERACTION_TABLE_NAMES = frozenset(table.name for table in CHILD_INTERACTION_TABLES)
+INTERACTION_TABLES = (
+    interaction_modes, interaction_requests, interaction_mutations, *CHILD_INTERACTION_TABLES,
+)
 INTERACTION_TABLE_NAMES = frozenset(table.name for table in INTERACTION_TABLES)
 TABLE_NAMES = INTERACTION_TABLE_NAMES

@@ -46,6 +46,7 @@ from krim_agent.tools.session import SessionToolScope
 
 from .contracts import ExecutionBudget
 from .engine import AgentLoop, ApprovalRequest, _no_inprocess_wait
+from .event_throttle import TransientEventThrottle
 from .recovery import BootstrapResume
 from .recovery import SDKResume as SDKResume
 from .sdk_execution import SDKExecutionPlan, SDKExecutionPolicy, SDKHistory, execute_sdk
@@ -90,6 +91,7 @@ class DevelopmentSDKLoop(AgentLoop):
         ] | None = None,
         workspace_recovery: Callable[..., Awaitable[Any | None]] | None = None,
         workspace_facts: Callable[[str], Awaitable[Any]] | None = None,
+        dependency_task: Callable[..., Awaitable[bool]] | None = None,
     ) -> None:
         super().__init__(store, provider, executor, settings)
         self.development_scope = resolve_scope
@@ -104,6 +106,8 @@ class DevelopmentSDKLoop(AgentLoop):
         self.action_approval_projection = action_approval_projection
         self.peer_workspace_recovery = workspace_recovery
         self.peer_workspace_facts = workspace_facts
+        self.dependency_task = dependency_task
+        self.child_bootstrap_approval_projection: Any | None = None
         # Wrap once here: the binding descriptor fingerprints this callable by
         # identity, so it must not be replaced per run.
         self.development_approval_projection = (
@@ -142,6 +146,10 @@ class DevelopmentSDKLoop(AgentLoop):
     async def _invocation_directory(self, run_id: str) -> str | None:
         snapshot = await self.store.snapshot(run_id)
         if isinstance(snapshot.session_context, ChildRunContext):
+            if self.subagents is not None:
+                facts = await self.subagents.workspace_facts_for_run(run_id, for_approval=True)
+                if facts is not None:
+                    return cast(str, facts.target_view.directory)
             assignment = await self._isolated_assignment(snapshot.session_context)
             return assignment.directory if assignment is not None else None
         if self.peer_workspace_prepared is None:
@@ -160,6 +168,17 @@ class DevelopmentSDKLoop(AgentLoop):
         arguments and an explicit workspace field.
         """
         async def project(invocation: Any, data: dict[str, JsonValue]) -> dict[str, JsonValue]:
+            if (self.subagents is not None and invocation.name == "shell"
+                    and invocation.call_id == "bootstrap-" + invocation.run_id):
+                child = await self.subagents.workspace_facts_for_run(
+                    invocation.run_id, for_approval=True,
+                )
+                if child is not None:
+                    if self.child_bootstrap_approval_projection is None:
+                        raise ServiceError("workspace_contract_required")
+                    child_projection = self.child_bootstrap_approval_projection
+                    result = await child_projection(invocation, data, child)
+                    return cast(dict[str, JsonValue], result)
             if invocation.name == "workspace_action":
                 if self.action_approval_projection is None:
                     raise ServiceError("workspace_contract_required")
@@ -259,9 +278,13 @@ class DevelopmentSDKLoop(AgentLoop):
         # that has not sampled yet restarts execute_sdk from its own input.
         resume_for_sdk = None if bootstrap_resume is not None else resume
         assignment: WorkspaceAssignment | None = None
+        child_facts = None
         child_task_id = ""
         if child_context is not None:
-            assignment = await self._isolated_assignment(child_context)
+            if self.subagents is not None:
+                child_facts = await self.subagents.workspace_facts_for_run(run_id)
+            assignment = (child_facts.assignment if child_facts is not None
+                          else await self._isolated_assignment(child_context))
             child_task_id = child_context.task_id
         source = (DevelopmentCompactionSource(development_context.frozen)
                   if development_context is not None else None)
@@ -273,10 +296,16 @@ class DevelopmentSDKLoop(AgentLoop):
                 )
             assert_target_current()
 
+        event_throttle = TransientEventThrottle()
+
         async def emit(kind: str, data: dict[str, JsonValue]) -> RunEvent:
             (check_stream if kind in {"text", "summary_text", "model_activity",
                                           "file_change_preview"}
              else assert_target_current)()
+            if not event_throttle.should_persist(kind, data):
+                return RunEvent(
+                    run_id=run_id, seq=0, event_id="throttled", kind=kind, data=data,
+                )
             if kind == "model_start":
                 await verify_source()
             event = await self.store.append(run_id, kind, data)
@@ -300,6 +329,19 @@ class DevelopmentSDKLoop(AgentLoop):
             return await emit(kind, {**data, "host_operation": "workspace_action"})
 
         host_context = replace(context, emit=host_emit)
+        async def dependency_emit(kind: str, data: dict[str, JsonValue]) -> RunEvent:
+            return await emit(kind, {**data, "host_operation": "dependency_prepare"})
+
+        if child_context is None and self.dependency_task is not None:
+            handled = await self.dependency_task(
+                run_id=run_id, executor=active, context=replace(context, emit=dependency_emit),
+                environment=scope.environment, ownership=scope.ownership,
+                emit=dependency_emit, approval_request=approval_request, resume=bootstrap_resume,
+                budget=execution_budget, check=assert_target_current,
+                operations=self.development_store.operations,
+            )
+            if handled:
+                return
         if child_context is None and self.peer_workspace_action is not None:
             handled = await self.peer_workspace_action(
                 run_id=run_id, executor=active, context=replace(context, emit=action_emit),
@@ -337,7 +379,7 @@ class DevelopmentSDKLoop(AgentLoop):
                         environment=scope.environment, ownership=scope.ownership,
                         emit=host_emit, approval_request=approval_request,
                         resume=bootstrap_resume, budget=execution_budget,
-                        assignment=peer_intent.assignment,
+                        assignment=peer_intent.assignment, baseline=peer_intent.baseline,
                         task_id=peer_intent.preparation_id, check=assert_target_current,
                     )
                     peer_workspace = await self.peer_workspace_complete(run_id)
@@ -400,11 +442,34 @@ class DevelopmentSDKLoop(AgentLoop):
                 assignment=assignment,
                 task_id=child_task_id,
                 check=assert_target_current,
+                baseline=(child_facts.baseline if child_facts is not None
+                          else await self.subagents.workspace_baseline(run_id)
+                          if self.subagents is not None else None),
+                child_workspace=child_facts,
             )
-            active = isolated_executor(active, assignment.directory)
+            active = (active if child_facts is not None
+                      else isolated_executor(active, assignment.directory))
             if run_tools is not None:
                 # HostModelProvider and SDKAdapter must agree on the same
                 # derived schema/digests, including across approval restores.
+                run_tools.executor = active
+                run_tools._registry_hash = fingerprint(active.registry.schemas())
+        if child_facts is not None:
+            from krim_agent.subagents.child_tools import child_view_executor
+
+            child_service = self.subagents
+            if child_service is None:
+                raise ServiceError("workspace_contract_required")
+
+            async def check_child_view() -> None:
+                current = await child_service.workspace_facts_for_run(run_id, prepared=True)
+                if current != child_facts:
+                    raise ServiceError("target_binding_changed")
+                assert_target_current()
+
+            await check_child_view()
+            active = child_view_executor(active, child_facts, check_child_view)
+            if run_tools is not None:
                 run_tools.executor = active
                 run_tools._registry_hash = fingerprint(active.registry.schemas())
         legacy_context = (snapshot.session_context
@@ -516,6 +581,7 @@ class DevelopmentSDKLoop(AgentLoop):
             else None
         )
         authorize_request = getattr(self.session_tool_host, "authorize_model_request", None)
+        boundary_hook, resume_facts_hook = self.host_boundary, self.resume_host_facts
         await execute_sdk(SDKExecutionPlan(
             store=self.store,
             provider=self.provider,
@@ -549,7 +615,15 @@ class DevelopmentSDKLoop(AgentLoop):
             resume=resume_for_sdk,
             workspace=development_context is not None,
             on_completed=verify_source,
+            resume_host_facts=(
+                (lambda: resume_facts_hook(run_id))
+                if resume_facts_hook is not None else None
+            ),
             subagents=self.subagents,
+            host_boundary=(
+                (lambda boundary, checkpoint: boundary_hook(run_id, boundary, checkpoint))
+                if boundary_hook is not None else None
+            ),
         ))
         if assignment is not None and assignment.directory and self.subagents is not None:
             from krim_agent.subagents.workspace import SandboxWorkspaceReader, WorkspaceIsolation
@@ -560,6 +634,13 @@ class DevelopmentSDKLoop(AgentLoop):
             if sandbox_service is None or actor is None:
                 raise ServiceError("workspace_contract_required")
             baseline = await self.subagents.workspace_baseline(run_id)
+            if child_facts is not None:
+                child_scope = await self.subagents.session_tools.by_run(run_id)
+                patch = await self.subagents.child_workspace_host.collect_patch_for_run(child_scope)
+                await emit("workspace_patch", {"patch": patch.model_dump(mode="json"),
+                                               "fingerprint": patch.fingerprint})
+                assert_target_current()
+                return
             patch = await WorkspaceIsolation(SandboxWorkspaceReader(
                 sandbox_service, actor,
             )).collect(assignment, baseline)

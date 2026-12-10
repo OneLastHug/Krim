@@ -1,6 +1,9 @@
 """Canonical project tool names; legacy names are reserved, never auto-replayed."""
 
 PROJECT_CAPABILITIES = {
+    "dependency_capabilities": "read",
+    "prepare_dependencies": "command",
+    "dependency_status": "read",
     "shell": "command",
     "process_status": "read",
     "read_output": "read",
