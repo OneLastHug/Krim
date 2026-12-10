@@ -121,7 +121,27 @@ APPLICATION_ID = 0x4B4C4331
 # 27: peer 副本选择、准备回执、不可变产物与显式处置动作。
 # 28: child Run 独立规划模式；29：协作会话来源与群聊项目变更回执。
 # 30: 受限失败通知协议；旧程序不得把通知投递当作原任务重新执行。
-SCHEMA_VERSION = 31
+# 31: 项目依赖准备与受控下载配置表。
+# 32: 核心热表二级索引补齐（无表/列结构变化）。
+SCHEMA_VERSION = 32
+
+_HOT_INDEX_DDL = (
+    "CREATE INDEX IF NOT EXISTS ix_runs_status ON runs (status)",
+    "CREATE INDEX IF NOT EXISTS ix_runs_created_at_id ON runs (created_at, id)",
+    "CREATE INDEX IF NOT EXISTS ix_sessions_owner_status ON sessions (owner_id, status)",
+    "CREATE INDEX IF NOT EXISTS ix_sessions_workspace_owner_created "
+    "ON sessions (workspace_id, owner_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS ix_turns_session_status ON turns (session_id, status)",
+    "CREATE INDEX IF NOT EXISTS ix_turns_workspace_owner ON turns (workspace_id, owner_id)",
+    "CREATE INDEX IF NOT EXISTS ix_session_controls_session_kind_status "
+    "ON session_controls (session_id, kind, status)",
+    "CREATE INDEX IF NOT EXISTS ix_access_keys_principal_status "
+    "ON access_keys (principal_id, status)",
+    "CREATE INDEX IF NOT EXISTS ix_account_events_target_at ON account_events (target, at)",
+    "CREATE INDEX IF NOT EXISTS ix_observation_outbox_workspace_phase "
+    "ON observation_outbox (workspace_id, phase)",
+    "CREATE INDEX IF NOT EXISTS ix_observation_outbox_run_id ON observation_outbox (run_id)",
+)
 GENERAL_TABLE_NAMES = (
     PLANNING_TABLE_NAMES | INTERACTION_TABLE_NAMES | CONTEXT_TABLE_NAMES | GOAL_TABLE_NAMES
 )
@@ -168,12 +188,36 @@ class SQLiteStore:
         self.healthy = True
         self.closed = False
         self.schema_version = SCHEMA_VERSION
+        self._run_waiters: dict[str, set[asyncio.Event]] = {}
         self.turn_environment_check: (
             Callable[[AsyncConnection, str], Awaitable[None]] | None
         ) = None
         self.turn_role_prompt: (
             Callable[[AsyncConnection, str], Awaitable[str | None]] | None
         ) = None
+
+    def subscribe_run(self, run_id: str) -> asyncio.Event:
+        waiter = asyncio.Event()
+        self._run_waiters.setdefault(run_id, set()).add(waiter)
+        return waiter
+
+    def unsubscribe_run(self, run_id: str, waiter: asyncio.Event) -> None:
+        waiters = self._run_waiters.get(run_id)
+        if waiters is not None:
+            waiters.discard(waiter)
+            if not waiters:
+                self._run_waiters.pop(run_id, None)
+
+    def notify_run(self, run_id: str) -> None:
+        waiters = self._run_waiters.get(run_id)
+        if waiters:
+            for waiter in list(waiters):
+                waiter.set()
+
+    def _notify_all_runs(self) -> None:
+        for waiters in list(self._run_waiters.values()):
+            for waiter in list(waiters):
+                waiter.set()
 
     @staticmethod
     async def _validate_schema(
@@ -299,6 +343,8 @@ class SQLiteStore:
         from .session_sidebar import migrate_project_groups
 
         await migrate_project_groups(conn)
+        for ddl in _HOT_INDEX_DDL:
+            await conn.exec_driver_sql(ddl)
         await conn.exec_driver_sql(f"PRAGMA user_version={SCHEMA_VERSION}")
 
     @staticmethod
@@ -348,13 +394,14 @@ class SQLiteStore:
             database="file:" + str(path),
             query={"mode": "ro" if readonly else "rw", "uri": "true"},
         )
-        engine = create_async_engine(url, hide_parameters=True, connect_args={"timeout": 1})
+        engine = create_async_engine(url, hide_parameters=True, connect_args={"timeout": 5})
 
         @event.listens_for(engine.sync_engine, "connect")
         def configure(connection: Any, _record: Any) -> None:
             connection.isolation_level = None
             cursor = connection.cursor()
             cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.execute("PRAGMA busy_timeout=5000")
             cursor.close()
 
         @event.listens_for(engine.sync_engine, "begin")
@@ -381,7 +428,8 @@ class SQLiteStore:
                     await conn.exec_driver_sql(f"PRAGMA user_version={SCHEMA_VERSION}")
                 else:
                     current_tables = set(metadata.tables) | set(TABLES)
-                    schema31 = current_tables
+                    schema32 = current_tables
+                    schema31 = schema32
                     schema30 = schema31 - DEPENDENCY_TABLE_NAMES
                     schema29 = schema30
                     schema28 = schema29 - ORIGIN_TABLE_NAMES
@@ -463,6 +511,7 @@ class SQLiteStore:
                         29: schema29,
                         30: schema30,
                         31: schema31,
+                        32: schema32,
                     }.get(version, set())
                     if (
                         application != APPLICATION_ID
@@ -476,6 +525,17 @@ class SQLiteStore:
                     if not readonly and version < SCHEMA_VERSION:
                         await cls._upgrade(conn)
                         store.schema_version = SCHEMA_VERSION
+            if not readonly:
+                def _enable_wal(sync_conn: Any) -> None:
+                    cursor = sync_conn.connection.cursor()
+                    try:
+                        cursor.execute("PRAGMA journal_mode=WAL")
+                        cursor.execute("PRAGMA synchronous=NORMAL")
+                    finally:
+                        cursor.close()
+
+                async with engine.connect() as wal_conn:
+                    await wal_conn.run_sync(_enable_wal)
             return store
         except BaseException:
             await engine.dispose()
@@ -542,7 +602,9 @@ class SQLiteStore:
             raise ServiceError("run_closed")
         seq = (
             await conn.execute(
-                select(func.count()).select_from(run_events).where(run_events.c.run_id == run_id)
+                select(func.coalesce(func.max(run_events.c.seq), -1) + 1).where(
+                    run_events.c.run_id == run_id
+                )
             )
         ).scalar_one()
         if not terminal and self.max_events is not None and seq >= self.max_events - 1:
@@ -639,7 +701,9 @@ class SQLiteStore:
 
         prior_health = self.healthy
         try:
-            return await settled(self._write(operation))
+            event_record = await settled(self._write(operation))
+            self.notify_run(run_id)
+            return event_record
         except asyncio.CancelledError:
             raise
         except Exception as failure:
@@ -655,6 +719,7 @@ class SQLiteStore:
                     and encoded(found.data) == encoded(frozen)
                 ):
                     self.healthy = prior_health
+                    self.notify_run(run_id)
                     return found
             except Exception:
                 pass
@@ -736,7 +801,9 @@ class SQLiteStore:
 
         prior_health = self.healthy
         try:
-            return await settled(self._write(operation))
+            finished_view = await settled(self._write(operation))
+            self.notify_run(run_id)
+            return finished_view
         except asyncio.CancelledError:
             raise
         except Exception as failure:
@@ -761,6 +828,7 @@ class SQLiteStore:
                     confirmed = False
             if confirmed and snap.run.status == status and snap.run.code == code:
                 self.healthy = prior_health
+                self.notify_run(run_id)
                 return snap.run
             self.healthy = False
             raise ServiceError("storage_unavailable", 503) from None
@@ -780,6 +848,7 @@ class SQLiteStore:
             await conn.execute(update(runs).where(runs.c.id == run_id).values(status="running"))
 
         await settled(self._write(operation))
+        self.notify_run(run_id)
 
     async def set_awaiting(self, run_id: str) -> bool:
         """Atomically park unless a stop request has already won the transition."""
@@ -793,7 +862,10 @@ class SQLiteStore:
             await conn.execute(update(runs).where(runs.c.id == run_id).values(status="awaiting"))
             return True
 
-        return await settled(self._write(operation))
+        parked = await settled(self._write(operation))
+        if parked:
+            self.notify_run(run_id)
+        return parked
 
     async def write_checkpoint(
         self, run_id: str, checkpoint: dict[str, object], fingerprint_value: str
@@ -858,6 +930,7 @@ class SQLiteStore:
                     )
 
         await settled(self._write(operation))
+        self.notify_run(run_id)
 
     async def _event_page(
         self, conn: AsyncConnection, run_id: str, from_seq: int, limit: int
@@ -1659,7 +1732,21 @@ class SQLiteStore:
         if self.closed:
             return
         self.closed = True
+        self._notify_all_runs()
         try:
+            if not self.readonly and self.healthy:
+                try:
+                    def _checkpoint(sync_conn: Any) -> None:
+                        cursor = sync_conn.connection.cursor()
+                        try:
+                            cursor.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                        finally:
+                            cursor.close()
+
+                    async with self.engine.connect() as conn:
+                        await conn.run_sync(_checkpoint)
+                except Exception:
+                    pass
             await self.engine.dispose()
         finally:
             os.close(self.fd)

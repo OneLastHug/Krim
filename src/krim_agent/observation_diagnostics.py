@@ -11,6 +11,7 @@ from pydantic import Field
 
 from krim_agent.contracts import RunEvent, StrictModel
 from krim_agent.runtime.contracts import RunSnapshot
+from krim_agent.tools.project_names import PROJECT_CAPABILITIES
 
 if TYPE_CHECKING:
     from krim_agent.observation_views import (
@@ -30,6 +31,7 @@ _READ_TOOL_NAMES = frozenset(
         "dev_file_read",
         "file_read",
         "read_file",
+        *(name for name, cap in PROJECT_CAPABILITIES.items() if cap == "read"),
     }
 )
 _WRITE_TOOL_NAMES = frozenset(
@@ -44,6 +46,7 @@ _WRITE_TOOL_NAMES = frozenset(
         "dev_git_commit",
         "write_file",
         "edit_file",
+        *(name for name, cap in PROJECT_CAPABILITIES.items() if cap in {"write", "command"}),
     }
 )
 

@@ -145,6 +145,14 @@ HISTORICAL_TABLES[28] = HISTORICAL_TABLES[27] | {
 HISTORICAL_TABLES[29] = HISTORICAL_TABLES[28] | {
     "session_origins", "collab_project_changes",
 }
+HISTORICAL_TABLES[30] = HISTORICAL_TABLES[29]
+HISTORICAL_TABLES[31] = HISTORICAL_TABLES[30] | {
+    "dependency_settings",
+    "dependency_setting_requests",
+    "dependency_preparations",
+    "dependency_entrypoints",
+}
+HISTORICAL_TABLES[32] = HISTORICAL_TABLES[31]
 
 
 def downgrade_to_version(path, version):

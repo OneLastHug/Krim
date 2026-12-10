@@ -3,18 +3,18 @@
   "scripts": [
     {
       "path": "assets/app.js",
-      "size_bytes": 1551197,
-      "sha256": "c08c8a98cf2e5dad6e19160e2376de38c3fec9f03e874b69199e90422f60c0e3"
+      "size_bytes": 1552236,
+      "sha256": "ab26b8f08c5e455cef75752c7e4b4594cb8245dca60028493cdbf0e6eed559f7"
     },
     {
       "path": "assets/observability.js",
-      "size_bytes": 67624,
-      "sha256": "02fa2f99f0d94b3ad48f89a5879a22b44ae0c35080c9876fab96d6cb187bf769"
+      "size_bytes": 67701,
+      "sha256": "f849dccda0623dcd8b4a2dea00edb168e2056aaa44d1b0e18e4aa69f259b8fa2"
     },
     {
       "path": "assets/quality.js",
       "size_bytes": 27685,
-      "sha256": "1b0256c1e44806cdc32a7938a70800b700e473ce170912e9d8b3fd5aabf8157e"
+      "sha256": "0fbab4e8404f3c976648a352a9dfd1e06f6f97255f50d5e5e6548e6b6dec5b99"
     }
   ]
 }

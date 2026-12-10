@@ -393,7 +393,10 @@ def create_app(
     @app.get("/v1/evals", include_in_schema=False)
     async def no_eval_listing() -> JSONResponse:
         # 不新增批次枚举；保留M1对这个未支持读入口的404约定。
-        return JSONResponse({"error": {"code": "not_found"}}, status_code=404)
+        return JSONResponse(
+            {"error": {"code": "not_found", "message": "请求未完成，请检查操作及运行状态。"}},
+            status_code=404,
+        )
 
     @app.post("/v1/evals", status_code=202)
     async def evaluate(body: EvalRequest, request: Request) -> EvalView:

@@ -116,6 +116,7 @@ class RunBinding:
     identities: tuple[int | str, ...]
     tool_identities: tuple[int, ...]
     _http_token: tuple[object, ...] | None = field(default=None, repr=False)
+    key: str | None = field(default=None, repr=False)
 
     @staticmethod
     def runtime_identities(loop: AgentLoop) -> tuple[int | str, ...]:
@@ -366,6 +367,7 @@ class RunBinding:
             loop.provider.binding_token()
             if isinstance(loop.provider, OpenAICompatibleProvider)
             else None,
+            key,
         )
 
     def assert_runtime_current(self) -> None:
@@ -385,11 +387,11 @@ class RunBinding:
         self.assert_runtime_current()
         # Full model/tool boundaries still rebuild and compare live schemas;
         # a cached descriptor must never certify its own unchanged contents.
-        descriptor = cast(dict[str, JsonValue], parse_json(self.descriptor_json))
-        if (
-            encoded(self.describe(cast(str, descriptor["key"]), self.loop, self.loop.settings))
-            != self.descriptor_json
-        ):
+        key = self.key
+        if key is None:
+            descriptor = cast(dict[str, JsonValue], parse_json(self.descriptor_json))
+            key = cast(str, descriptor["key"])
+        if encoded(self.describe(key, self.loop, self.loop.settings)) != self.descriptor_json:
             raise ServiceError("target_binding_changed")
 
 
@@ -1120,18 +1122,38 @@ class RunService:
     async def stream(self, run_id: str, from_seq: int = 0) -> AsyncIterator[RunEvent | None]:
         cursor = from_seq
         heartbeat = time.monotonic()
-        while True:
-            page = await self.store.event_page(run_id, cursor, 64)
-            for record in page.events:
-                cursor = record.seq + 1
-                heartbeat = time.monotonic()
-                yield record
-            if cursor >= page.event_count and page.status in TERMINAL:
-                return
-            if time.monotonic() - heartbeat >= 10:
-                heartbeat = time.monotonic()
-                yield None
-            await asyncio.sleep(0.02)
+        subscribe = getattr(self.store, "subscribe_run", None)
+        unsubscribe = getattr(self.store, "unsubscribe_run", None)
+        waiter: asyncio.Event | None = subscribe(run_id) if callable(subscribe) else None
+        try:
+            while True:
+                if waiter is not None:
+                    waiter.clear()
+                page = await self.store.event_page(run_id, cursor, 64)
+                for record in page.events:
+                    cursor = record.seq + 1
+                    heartbeat = time.monotonic()
+                    yield record
+                if cursor >= page.event_count and page.status in TERMINAL:
+                    return
+                if len(page.events) >= 64:
+                    continue
+                remaining = 10.0 - (time.monotonic() - heartbeat)
+                if remaining <= 0:
+                    heartbeat = time.monotonic()
+                    yield None
+                    continue
+                if waiter is not None:
+                    try:
+                        await asyncio.wait_for(waiter.wait(), timeout=remaining)
+                    except TimeoutError:
+                        heartbeat = time.monotonic()
+                        yield None
+                else:
+                    await asyncio.sleep(min(0.02, remaining))
+        finally:
+            if waiter is not None and callable(unsubscribe):
+                unsubscribe(run_id, waiter)
 
     async def cancel(self, run_id: str) -> RunView:
         self._external()
@@ -1321,28 +1343,25 @@ class RunService:
                 if isinstance(spec.get("source"), dict):
                     provenance["source"] = spec["source"]
                 break
-        binding = await self._binding_for_run(snapshot)
-        if binding is None:
-            raise ServiceError("target_binding_changed")
         timeout = binding.settings.approval_timeout
         # timeout=None 表示取消产品审批倒计时；批复与取消仍是唯一定稿路径。
         expires = None if timeout is None else time.time() + timeout
+        parsed_arguments = parse_json(invocation.arguments_json)
         data: dict[str, JsonValue] = {
             "request_id": secrets.token_hex(16),
             "run_id": invocation.run_id,
             "call_id": invocation.call_id,
             "step_index": invocation.step_index,
-            "arguments_hash": fingerprint(parse_json(invocation.arguments_json)),
+            "arguments_hash": fingerprint(parsed_arguments),
             "tool_hash": invocation.tool_hash,
-            "arguments": parse_json(invocation.arguments_json),
+            "arguments": parsed_arguments,
             "name": invocation.name,
             "expires_at": expires,
             "budget_remaining": budget_remaining,
             **provenance,
         }
-        selected_binding = await self._binding_for_run(snapshot)
-        if selected_binding is not None and isinstance(selected_binding.loop, DevelopmentSDKLoop):
-            projection = selected_binding.loop.development_approval_projection
+        if isinstance(binding.loop, DevelopmentSDKLoop):
+            projection = binding.loop.development_approval_projection
             if projection is not None:
                 data = await projection(invocation, data)
         return data

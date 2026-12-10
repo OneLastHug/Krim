@@ -53,10 +53,19 @@ def mount_browser_ui(app: FastAPI, *, root: Path | None = None) -> None:
         return RedirectResponse("/ui/", headers=headers(request))
 
     def endpoint(
-        name: str, media_type: str | None = None,
+        name: str,
+        media_type: str | None = None,
+        *,
+        immutable_cache: bool = False,
     ) -> Callable[[Request], Awaitable[FileResponse]]:
         async def serve(request: Request) -> FileResponse:
-            return FileResponse(root / name, headers=headers(request), media_type=media_type)
+            response_headers = headers(request)
+            if immutable_cache:
+                response_headers = {
+                    **response_headers,
+                    "Cache-Control": "public, max-age=31536000, immutable",
+                }
+            return FileResponse(root / name, headers=response_headers, media_type=media_type)
 
         return serve
 
@@ -79,7 +88,7 @@ def mount_browser_ui(app: FastAPI, *, root: Path | None = None) -> None:
     for font_asset in fonts:
         app.add_api_route(
             "/ui/" + font_asset.path,
-            endpoint(font_asset.path, media_type="font/woff2"),
+            endpoint(font_asset.path, media_type="font/woff2", immutable_cache=True),
             methods=["GET", "HEAD"],
             include_in_schema=False,
         )

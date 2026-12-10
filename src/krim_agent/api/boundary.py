@@ -1,9 +1,11 @@
 """本机/同源/Key 与有限 JSON 边界；不提供多租户或 OS 沙箱。"""
 
 import ipaddress
+import logging
 import secrets
 import time
 from collections import OrderedDict, deque
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from starlette.datastructures import Headers
@@ -15,6 +17,9 @@ from krim_agent.contracts import ServiceError, parse_json
 from krim_agent.security import LOCAL, AccessPolicy
 
 from .web import PUBLIC_UI_PATHS
+
+logger = logging.getLogger(__name__)
+DEFAULT_MAX_HTTP_BODY_BYTES = 32 * 1024 * 1024
 
 
 def local(value: str | None) -> bool:
@@ -64,8 +69,17 @@ class _FailGate:
 
 
 class LocalBoundary:
-    def __init__(self, app: ASGIApp, settings: Settings) -> None:
+    def __init__(
+        self,
+        app: ASGIApp,
+        settings: Settings,
+        *,
+        max_body_bytes: int = DEFAULT_MAX_HTTP_BODY_BYTES,
+    ) -> None:
+        if max_body_bytes <= 0:
+            raise ValueError("max_body_bytes must be positive")
         self.app, self.settings = app, settings
+        self.max_body_bytes = max_body_bytes
         self._gate = _FailGate()
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -108,24 +122,13 @@ class LocalBoundary:
         public = scope["method"] in {"GET", "HEAD"} and (
             scope["path"] in public_paths or scope["path"] == "/healthz"
         )
-        if (
-            key
-            and not managed
-            and not public
-            and not secrets.compare_digest(
-                headers.get("authorization", "").encode(), ("Bearer " + key).encode()
-            )
-        ):
-            await reject("unauthorized", 401)
-            return
         if not public:
+            address = str(client[0]) if client is not None else ""
             if managed:
                 assert identities is not None
                 # 托管身份只认IdentityService；认证失败不回落LOCAL或旧全局key。
                 # 节流按来源地址分桶：坏客户端不阻其他地址的合法认证。
-                address = str(client[0]) if client is not None else ""
-                now = time.monotonic()
-                if self._gate.throttled(address, now):
+                if self._gate.throttled(address, time.monotonic()):
                     await reject("unauthorized", 401)
                     return
                 authorization = headers.get("authorization", "")
@@ -139,32 +142,60 @@ class LocalBoundary:
                 state["principal"] = principal
                 # 供SSE发送/心跳复核复用；不写入任何日志或响应。
                 state["authorization"] = authorization
+            elif key:
+                if self._gate.throttled(address, time.monotonic()):
+                    await reject("unauthorized", 401)
+                    return
+                if not secrets.compare_digest(
+                    headers.get("authorization", "").encode(), ("Bearer " + key).encode()
+                ):
+                    self._gate.record(address, time.monotonic())
+                    await reject("unauthorized", 401)
+                    return
+                if isinstance(access, AccessPolicy):
+                    try:
+                        principal = access.authenticate(headers.get("authorization", ""))
+                    except ServiceError:
+                        self._gate.record(address, time.monotonic())
+                        await reject("unauthorized", 401)
+                        return
+                    scope.setdefault("state", {})["principal"] = principal
+                else:
+                    scope.setdefault("state", {})["principal"] = LOCAL
             elif isinstance(access, AccessPolicy):
+                if self._gate.throttled(address, time.monotonic()):
+                    await reject("unauthorized", 401)
+                    return
                 try:
                     principal = access.authenticate(headers.get("authorization", ""))
                 except ServiceError:
+                    self._gate.record(address, time.monotonic())
                     await reject("unauthorized", 401)
                     return
                 scope.setdefault("state", {})["principal"] = principal
             else:
                 scope.setdefault("state", {})["principal"] = LOCAL
-        # Read the complete request once; byte volume is not a product quota.
-        # Authentication/origin checks precede body reads, and JSON structure is
-        # validated before replaying a single stream to the application.
+        # Public GET/HEAD routes (/healthz, /ui/*) never accept request bodies;
+        # skipping body reads prevents unauthenticated memory exhaustion.
         body = bytearray()
-        while True:
-            part = await receive()
-            if part["type"] == "http.disconnect":
-                return
-            body.extend(part.get("body", b""))
-            if not part.get("more_body", False):
-                break
-        if body:
-            try:
-                parse_json(body.decode("utf-8"))
-            except (UnicodeError, ValueError, RecursionError):
-                await reject("invalid_json", 422)
-                return
+        if not public:
+            while True:
+                part = await receive()
+                if part["type"] == "http.disconnect":
+                    return
+                chunk = part.get("body", b"")
+                if len(body) + len(chunk) > self.max_body_bytes:
+                    await reject("payload_too_large", 413)
+                    return
+                body.extend(chunk)
+                if not part.get("more_body", False):
+                    break
+            if body:
+                try:
+                    parse_json(body.decode("utf-8"))
+                except (UnicodeError, ValueError, RecursionError):
+                    await reject("invalid_json", 422)
+                    return
         delivered = False
         started = False
 
@@ -182,8 +213,23 @@ class LocalBoundary:
             await send(message)
 
         try:
-            await self.app(scope, replay, tracked)
-        except Exception:
-            # 最外层不让原始异常/私有 payload 进入服务器 traceback 日志。
+            await self.app(scope, receive if public else replay, tracked)
+        except Exception as exc:
+            # 最外层不让原始异常/私有 payload 进入服务器日志，仅记录脱敏类型与位置。
+            tb = exc.__traceback__
+            while tb is not None and tb.tb_next is not None:
+                tb = tb.tb_next
+            location = (
+                f"{Path(tb.tb_frame.f_code.co_filename).name}:{tb.tb_lineno}"
+                if tb is not None
+                else "unknown"
+            )
+            logger.error(
+                "Unhandled API exception: method=%s path=%s type=%s at=%s",
+                scope.get("method", ""),
+                scope.get("path", ""),
+                type(exc).__name__,
+                location,
+            )
             if not started:
                 await reject("execution_error", 500)

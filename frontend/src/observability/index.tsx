@@ -1,4 +1,5 @@
 import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
+import { ErrorBoundary } from "../components/ErrorBoundary";
 import type { Actor } from "../lib/session-contracts";
 import type { WorkbenchView } from "../lib/workbench-route";
 import type { DisplayTheme } from "../lib/use-display-theme";
@@ -168,15 +169,17 @@ export function ObservabilityModule({ active = true, apiKey, workspace, identity
     {onSession && state.session && <div className="obs-return-bar"><button type="button" className="obs-button" onClick={() => onSession(state.session)}>← 返回对话原轮次</button></div>}
     <div className="obs-content">
       <div className="obs-page-body" key={state.page}>
-        <Suspense fallback={<ObsEmpty title="正在加载页面…"/>}>
-          {state.page === "overview" && <OverviewView {...viewProps}/>}
-          {state.page === "runs" && <RunsView {...viewProps}/>}
-          {state.page === "session" && <SessionView {...viewProps}/>}
-          {state.page === "context" && <ContextView {...viewProps}/>}
-          {state.page === "eval" && <EvaluationsView {...viewProps}/>}
-          {state.page === "review" && <ReviewView {...viewProps}/>}
-          {state.page === "status" && <StatusView {...viewProps}/>}
-        </Suspense>
+        <ErrorBoundary title="观测页面渲染异常" resetKey={routeKey}>
+          <Suspense fallback={<ObsEmpty title="正在加载页面…"/>}>
+            {state.page === "overview" && <OverviewView {...viewProps}/>}
+            {state.page === "runs" && <RunsView {...viewProps}/>}
+            {state.page === "session" && <SessionView {...viewProps}/>}
+            {state.page === "context" && <ContextView {...viewProps}/>}
+            {state.page === "eval" && <EvaluationsView {...viewProps}/>}
+            {state.page === "review" && <ReviewView {...viewProps}/>}
+            {state.page === "status" && <StatusView {...viewProps}/>}
+          </Suspense>
+        </ErrorBoundary>
       </div>
     </div>
   </div>;

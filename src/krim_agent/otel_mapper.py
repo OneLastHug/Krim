@@ -61,6 +61,9 @@ _KNOWN_SECRET_RE = re.compile(
     r"|xox[baprs]-[A-Za-z0-9-]{10,}"
     r")\b"
 )
+_JWT_RE = re.compile(
+    r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"
+)
 _URL_CRED_RE = re.compile(r"(https?://)([^/\s:@]+):([^/\s@]+)@")
 _INLINE_SECRET_RE = re.compile(
     r"(?i)\b(password|passwd|secret|api_key|apikey|access_token|auth_token|token)"
@@ -74,12 +77,14 @@ def _is_sensitive_key(key: str) -> bool:
 
 
 def _scrub_string(text: str, *, redact: bool, max_chars: int) -> str:
-    cleaned = text
+    # 即使在 full_debug 下也始终清洗高危凭据（私钥、Bearer/Basic、已知 API Key、URL 凭据、JWT），
+    # 防止调试模式误配导致真实密钥外泄；redacted_io 额外清洗内联 key=value 密钥字段。
+    cleaned = _PEM_KEY_RE.sub("[REDACTED_PRIVATE_KEY]", text)
+    cleaned = _URL_CRED_RE.sub(r"\1[REDACTED]@", cleaned)
+    cleaned = _AUTH_HEADER_RE.sub(r"\1 [REDACTED]", cleaned)
+    cleaned = _KNOWN_SECRET_RE.sub("[REDACTED_SECRET]", cleaned)
+    cleaned = _JWT_RE.sub("[REDACTED_JWT]", cleaned)
     if redact:
-        cleaned = _PEM_KEY_RE.sub("[REDACTED_PRIVATE_KEY]", cleaned)
-        cleaned = _URL_CRED_RE.sub(r"\1[REDACTED]@", cleaned)
-        cleaned = _AUTH_HEADER_RE.sub(r"\1 [REDACTED]", cleaned)
-        cleaned = _KNOWN_SECRET_RE.sub("[REDACTED_SECRET]", cleaned)
         cleaned = _INLINE_SECRET_RE.sub(r"\1\2[REDACTED]", cleaned)
     if len(cleaned) > max_chars:
         cleaned = cleaned[:max_chars] + "... [truncated]"
@@ -123,10 +128,12 @@ def redact_value(
     return _scrub_string(str(value), redact=redact, max_chars=limit)
 
 
-def _serialize_io(value: Any, *, level: RedactionLevel) -> str | None:
+def _serialize_io(
+    value: Any, *, level: RedactionLevel, already_redacted: bool = False
+) -> str | None:
     if level == "metadata_only" or value is None:
         return None
-    cleaned = redact_value(value, level=level)
+    cleaned = value if already_redacted else redact_value(value, level=level)
     if cleaned is None:
         return None
     if isinstance(cleaned, str):
@@ -448,11 +455,13 @@ def observation_to_otel_spans(
     session_key = workflow_id or observation.session_id
 
     resolved_io: Mapping[str, Any] | None = None
+    io_pre_redacted = False
     if redaction_level != "metadata_only":
         if debug_payloads is not None:
             resolved_io = debug_payloads
         elif snapshot is not None:
             resolved_io = extract_snapshot_io(snapshot, level=redaction_level)
+            io_pre_redacted = resolved_io is not None
 
     root_attrs: dict[str, Any] = {
         "gen_ai.conversation.id": session_key,
@@ -502,13 +511,17 @@ def observation_to_otel_spans(
         )
     if redaction_level != "metadata_only" and resolved_io is not None:
         if "input" in resolved_io:
-            encoded_input = _serialize_io(resolved_io["input"], level=redaction_level)
+            encoded_input = _serialize_io(
+                resolved_io["input"], level=redaction_level, already_redacted=io_pre_redacted
+            )
             if encoded_input is not None:
                 root_attrs["langfuse.observation.input"] = encoded_input
                 if parent_span_id is None:
                     root_attrs["langfuse.trace.input"] = encoded_input
         if "output" in resolved_io:
-            encoded_output = _serialize_io(resolved_io["output"], level=redaction_level)
+            encoded_output = _serialize_io(
+                resolved_io["output"], level=redaction_level, already_redacted=io_pre_redacted
+            )
             if encoded_output is not None:
                 root_attrs["langfuse.observation.output"] = encoded_output
                 if parent_span_id is None:
@@ -565,11 +578,11 @@ def observation_to_otel_spans(
         if redaction_level != "metadata_only" and isinstance(req_io, Mapping):
             if "input" in req_io:
                 model_attrs["langfuse.observation.input"] = _serialize_io(
-                    req_io["input"], level=redaction_level
+                    req_io["input"], level=redaction_level, already_redacted=io_pre_redacted
                 )
             if "output" in req_io:
                 model_attrs["langfuse.observation.output"] = _serialize_io(
-                    req_io["output"], level=redaction_level
+                    req_io["output"], level=redaction_level, already_redacted=io_pre_redacted
                 )
         spans.append(
             {
@@ -615,11 +628,11 @@ def observation_to_otel_spans(
         if redaction_level != "metadata_only" and isinstance(tool_io, Mapping):
             if "input" in tool_io:
                 tool_attrs["langfuse.observation.input"] = _serialize_io(
-                    tool_io["input"], level=redaction_level
+                    tool_io["input"], level=redaction_level, already_redacted=io_pre_redacted
                 )
             if "output" in tool_io:
                 tool_attrs["langfuse.observation.output"] = _serialize_io(
-                    tool_io["output"], level=redaction_level
+                    tool_io["output"], level=redaction_level, already_redacted=io_pre_redacted
                 )
         spans.append(
             {

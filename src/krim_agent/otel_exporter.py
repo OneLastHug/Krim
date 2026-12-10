@@ -7,9 +7,11 @@ OTLP/HTTP JSON；凭证仅使用 `SecretStr`，不落日志、不暴露在状态
 from __future__ import annotations
 
 import asyncio
+import json
+import logging
 import time
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
@@ -30,6 +32,8 @@ if TYPE_CHECKING:
     from krim_agent.observation_diagnostics import PricingTable
     from krim_agent.runtime.contracts import RunSnapshot
 
+logger = logging.getLogger(__name__)
+
 
 class LangfuseOtlpConfig(StrictModel):
     enabled: bool = False
@@ -49,6 +53,8 @@ class LangfuseOtlpConfig(StrictModel):
     retry_backoff_seconds: float = Field(default=0.25, ge=0.0, le=10.0)
     flush_interval_seconds: float = Field(default=2.0, gt=0.0, le=60.0)
     max_queue_size: int = Field(default=256, ge=1, le=4096)
+    max_batch_size: int = Field(default=16, ge=1, le=256)
+    max_batch_bytes: int = Field(default=1024 * 1024, ge=4096, le=16 * 1024 * 1024)
 
     def resolved_web_base_url(self) -> str:
         if self.web_base_url:
@@ -113,6 +119,7 @@ class LangfuseOtlpExporter:
         self._client = client
         self._owns_client = client is None
         self._queue: deque[dict[str, Any]] = deque()
+        self._pending_builders: deque[Callable[[], Awaitable[bool]]] = deque()
         self._wakeup: asyncio.Event | None = None
         self._task: asyncio.Task[None] | None = None
         self._closed = False
@@ -120,6 +127,7 @@ class LangfuseOtlpExporter:
         self.sent_spans = 0
         self.failed_batches = 0
         self.dropped_items = 0
+        self.enqueue_errors = 0
         self.last_error_code: str | None = None
         self.last_sent_at: float | None = None
 
@@ -135,7 +143,7 @@ class LangfuseOtlpExporter:
             endpoint_host=host,
             redaction_level=self.config.redaction_level,
             project_id=self.config.project_id,
-            queued_items=len(self._queue),
+            queued_items=len(self._queue) + len(self._pending_builders),
             sent_batches=self.sent_batches,
             sent_spans=self.sent_spans,
             failed_batches=self.failed_batches,
@@ -161,10 +169,22 @@ class LangfuseOtlpExporter:
         """非阻塞入队；队列满时安全丢弃并计数，绝不抛出异常。"""
         if not self.config.enabled or self._closed:
             return False
-        if len(self._queue) >= self.config.max_queue_size:
+        if len(self._queue) + len(self._pending_builders) >= self.config.max_queue_size:
             self.dropped_items += 1
             return False
         self._queue.append(payload)
+        if self._wakeup is not None:
+            self._wakeup.set()
+        return True
+
+    def enqueue_deferred(self, builder: Callable[[], Awaitable[bool]]) -> bool:
+        """非阻塞入队延迟投影任务，由后台循环或 flush() 异步解析并推送。"""
+        if not self.config.enabled or self._closed:
+            return False
+        if len(self._queue) + len(self._pending_builders) >= self.config.max_queue_size:
+            self.dropped_items += 1
+            return False
+        self._pending_builders.append(builder)
         if self._wakeup is not None:
             self._wakeup.set()
         return True
@@ -258,16 +278,43 @@ class LangfuseOtlpExporter:
         self.failed_batches += 1
         return False
 
+    async def _drain_deferred(self) -> None:
+        while self._pending_builders:
+            builder = self._pending_builders.popleft()
+            try:
+                await builder()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self.enqueue_errors += 1
+                self.last_error_code = f"enqueue:{type(exc).__name__}"
+                logger.warning(
+                    "OTLP deferred observation enqueue failed: type=%s",
+                    type(exc).__name__,
+                )
+
     async def flush(self) -> int:
-        """排空当前内存队列并合并发送，返回成功发送的批次数量。"""
+        """排空延迟投影与内存队列并按上限分批发送，返回成功发送的批次数量。"""
+        await self._drain_deferred()
         if not self._queue:
             return 0
-        batch: list[dict[str, Any]] = []
+        succeeded = 0
+        max_items = self.config.max_batch_size
+        max_bytes = self.config.max_batch_bytes
         while self._queue:
-            batch.append(self._queue.popleft())
-        merged = _merge_payloads(batch)
-        ok = await self.export_payload_now(merged)
-        return 1 if ok else 0
+            batch: list[dict[str, Any]] = []
+            batch_bytes = 0
+            while self._queue and len(batch) < max_items:
+                candidate = self._queue[0]
+                size = len(json.dumps(candidate, ensure_ascii=False).encode("utf-8"))
+                if batch and batch_bytes + size > max_bytes:
+                    break
+                batch.append(self._queue.popleft())
+                batch_bytes += size
+            merged = _merge_payloads(batch)
+            if await self.export_payload_now(merged):
+                succeeded += 1
+        return succeeded
 
     def start(self) -> None:
         if not self.config.enabled or self._closed or self._task is not None:
@@ -286,7 +333,7 @@ class LangfuseOtlpExporter:
             except TimeoutError:
                 pass
             self._wakeup.clear()
-            if self._queue:
+            if self._queue or self._pending_builders:
                 await self.flush()
 
     async def close(self) -> None:
@@ -301,7 +348,7 @@ class LangfuseOtlpExporter:
             except asyncio.CancelledError:
                 pass
             self._task = None
-        if self._queue:
+        if self._queue or self._pending_builders:
             await self.flush()
         if self._client is not None and self._owns_client:
             await self._client.aclose()
@@ -331,13 +378,8 @@ class OtlpLifecycleObserver:
         del status, code
         if not self.exporter.config.enabled:
             return
-        try:
-            await self._enqueue_settled_run(run_id)
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            # 外部观测绝不允许影响已落库的 Run 终态
-            return
+        # 仅投递轻量延迟任务，不在 Run 结案关键路径同步执行数据库快照与脱敏映射。
+        self.exporter.enqueue_deferred(lambda: self._enqueue_settled_run(run_id))
 
     async def on_cancelled(self, run_id: str) -> None:
         del run_id

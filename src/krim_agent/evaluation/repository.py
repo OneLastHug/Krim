@@ -239,9 +239,18 @@ class Repository:
         self.engine = create_async_engine(
             url,
             poolclass=NullPool,
+            connect_args={"timeout": 5},
             json_serializer=neutral_encoded,
             json_deserializer=neutral_parse,
         )
+
+        @event.listens_for(self.engine.sync_engine, "connect")
+        def _configure_connection(connection: Any, _record: Any) -> None:
+            cursor = connection.cursor()
+            try:
+                cursor.execute("PRAGMA busy_timeout=5000")
+            finally:
+                cursor.close()
         for kind in ["connect", "checkout", "reset", "checkin", "close"]:
 
             def record(*args: Any, kind: str = kind) -> None:
@@ -252,6 +261,8 @@ class Repository:
                         "time": time.monotonic(),
                     }
                 )
+                if len(self.resources) >= 1024:
+                    del self.resources[:-512]
 
             event.listen(self.engine.sync_engine, kind, record)
 
@@ -343,6 +354,16 @@ class Repository:
                         await conn.exec_driver_sql("PRAGMA user_version=3")
                 repo.healthy = not marker.get("cleanup_unknown", False)
             if not readonly:
+                def _enable_wal(sync_conn: Any) -> None:
+                    cursor = sync_conn.connection.cursor()
+                    try:
+                        cursor.execute("PRAGMA journal_mode=WAL")
+                        cursor.execute("PRAGMA synchronous=NORMAL")
+                    finally:
+                        cursor.close()
+
+                async with repo.engine.connect() as wal_conn:
+                    await wal_conn.run_sync(_enable_wal)
                 await repo._recover()
             return repo
         except BaseException:

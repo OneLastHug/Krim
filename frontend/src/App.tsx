@@ -17,6 +17,7 @@ import { EvaluationWorkbench } from "./components/EvaluationWorkbench";
 import { EvaluationProductWorkbench } from "./components/EvaluationProductWorkbench";
 import { EvaluationAutomationPanel } from "./components/EvaluationAutomationPanel";
 import { Button } from "./components/ui/button";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { KrimSelect } from "./components/ui/krim-select";
 import { WorkbenchLayout } from "./components/WorkbenchLayout";
 import { WorkbenchInspector } from "./components/WorkbenchInspector";
@@ -471,9 +472,11 @@ export function App() {
             : <div className="workbench"><RunComposer run={run} onConnect={() => setKeyOpen(true)}/><RunWorkspace key={run.id} run={run} onCandidate={id => { if (productEnabled) evaluateRun(productWorkspace, id); else { setSourceRun(id); choose("eval"); } }}/></div>)}
       </section>
       <section className="page-view" hidden={mode !== "trace"} aria-label="Trace 页面">
-        {!loggedOut && <Suspense fallback={<UnavailablePage title="正在加载观测">正在载入观测模块。</UnavailablePage>}>
-          <ObservabilityModule key={`observability-${chatMount}`} active={mode === "trace"} apiKey={key} workspace={productWorkspace} identity={identity} identityLoading={identityLoading} theme={theme} page={obsPage} onPageChange={setObsPage} onNavigate={choose} onSession={returnToTraceSession} onEvaluate={productEnabled && productCanWrite ? runId => evaluateRun(productWorkspace, runId) : undefined}/>
-        </Suspense>}
+        {!loggedOut && <ErrorBoundary title="观测模块加载异常" resetKey={`${chatMount}:${mode}:${obsPage}`}>
+          <Suspense fallback={<UnavailablePage title="正在加载观测">正在载入观测模块。</UnavailablePage>}>
+            <ObservabilityModule key={`observability-${chatMount}`} active={mode === "trace"} apiKey={key} workspace={productWorkspace} identity={identity} identityLoading={identityLoading} theme={theme} page={obsPage} onPageChange={setObsPage} onNavigate={choose} onSession={returnToTraceSession} onEvaluate={productEnabled && productCanWrite ? runId => evaluateRun(productWorkspace, runId) : undefined}/>
+          </Suspense>
+        </ErrorBoundary>}
       </section>
       {productEnabled && (mode === "datasets" || mode === "eval" && !legacyEvaluation) && (identityLoading || !identity) && <UnavailablePage title={identityLoading ? "正在读取工作区" : "请连接工作区"}>{identityError || "正在确认当前身份与工作区能力。"}</UnavailablePage>}
       {productEnabled && automationEnabled && mode === "eval" && !legacyEvaluation && <nav className="product-eval-actions" aria-label="评测功能"><Button variant={automationOpen ? "ghost" : "secondary"} aria-pressed={!automationOpen} onClick={() => setAutomationOpen(false)}>评测任务</Button><Button variant={automationOpen ? "secondary" : "ghost"} aria-pressed={automationOpen} onClick={() => setAutomationOpen(true)}>持续回归</Button></nav>}

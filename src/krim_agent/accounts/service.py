@@ -606,7 +606,9 @@ class IdentityService:
             await conn.execute(insert(account_meta).values(id=AVATARS_META_ID, body=avatars))
         else:
             await conn.execute(
-                update(account_meta).where(account_meta.c.id == AVATARS_META_ID).values(body=avatars)
+                update(account_meta)
+                .where(account_meta.c.id == AVATARS_META_ID)
+                .values(body=avatars)
             )
         return True
 

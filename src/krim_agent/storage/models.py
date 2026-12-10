@@ -7,6 +7,7 @@ from sqlalchemy import (
     Float,
     ForeignKey,
     ForeignKeyConstraint,
+    Index,
     Integer,
     MetaData,
     String,
@@ -30,6 +31,8 @@ runs = Table(
     Column("finished_at", Float),
     Column("code", String(64)),
     Column("stop_requested", Boolean, nullable=False),
+    Index("ix_runs_status", "status"),
+    Index("ix_runs_created_at_id", "created_at", "id"),
 )
 run_events = Table(
     "run_events",
@@ -116,6 +119,8 @@ sessions = Table(
     Column("created_at", Float, nullable=False),
     Column("closed_at", Float),
     UniqueConstraint("workspace_id", "owner_id", "create_key"),
+    Index("ix_sessions_owner_status", "owner_id", "status"),
+    Index("ix_sessions_workspace_owner_created", "workspace_id", "owner_id", "created_at"),
 )
 turns = Table(
     "turns",
@@ -141,6 +146,8 @@ turns = Table(
     Column("finished_at", Float),
     UniqueConstraint("session_id", "ordinal"),
     UniqueConstraint("session_id", "request_key"),
+    Index("ix_turns_session_status", "session_id", "status"),
+    Index("ix_turns_workspace_owner", "workspace_id", "owner_id"),
 )
 session_controls = Table(
     "session_controls",
@@ -158,6 +165,7 @@ session_controls = Table(
     Column("created_at", Float, nullable=False),
     Column("finished_at", Float),
     UniqueConstraint("session_id", "request_key"),
+    Index("ix_session_controls_session_kind_status", "session_id", "kind", "status"),
 )
 
 # ADR-0015：审批停靠恢复点——一次 awaiting 的跨进程恢复事实（对话快照、

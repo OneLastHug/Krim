@@ -6,6 +6,7 @@ import {
   mkdtemp,
   readFile,
   readdir,
+  rm,
   unlink,
   writeFile,
 } from "node:fs/promises";
@@ -203,6 +204,7 @@ async function existingScriptManifestNames() {
   return value.scripts.map(item => item.path);
 }
 
+const sourceSnapshot = await sourceHashes();
 await build({
   configFile: resolve(root, "vite.config.ts"),
   root,
@@ -265,7 +267,6 @@ if (!index.includes("/ui/assets/app.js") || !index.includes("/ui/assets/styles.c
   || /https?:\/\//.test(index)) {
   throw new Error("入口资源引用不符");
 }
-const sourceSnapshot = await sourceHashes();
 if (JSON.stringify(sourceSnapshot) !== JSON.stringify(await sourceHashes())) {
   throw new Error("构建期间前端源码发生变化；生成物未复制，请重新构建");
 }
@@ -363,6 +364,25 @@ await writeFile(resolve(out, ".vite/proof.json"), JSON.stringify({
   hashes,
   imports: modules.filter(id => relative(root, id).startsWith("src/")),
 }, null, 2));
+try {
+  const entries = (await readdir(cache, { withFileTypes: true }))
+    .filter(entry => entry.isDirectory() && entry.name.startsWith("build-"));
+  const dated = await Promise.all(
+    entries.map(async entry => {
+      const full = resolve(cache, entry.name);
+      const info = await lstat(full);
+      return { full, mtimeMs: info.mtimeMs };
+    }),
+  );
+  dated.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  for (const stale of dated.slice(2)) {
+    if (stale.full !== out) {
+      await rm(stale.full, { recursive: true, force: true });
+    }
+  }
+} catch {
+  // Best-effort cache cleanup; build artifacts are already published.
+}
 console.log(JSON.stringify({
   out,
   products: [...product, ...scriptFiles, ...fontFiles, packagedFontManifest, packagedScriptManifest, "THIRD-PARTY-NOTICES.txt"],

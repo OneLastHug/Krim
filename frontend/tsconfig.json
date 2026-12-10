@@ -49,7 +49,6 @@
     "contracts/account-identity-ui.test.tsx",
     "contracts/agent-core.test.ts",
     "contracts/evaluation.test.ts",
-    "contracts/agent-core.test.ts",
     "contracts/agent-workspace.test.ts",
     "contracts/run-ui.test.tsx",
     "contracts/eval-ui.test.tsx",

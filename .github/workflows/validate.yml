@@ -28,9 +28,29 @@ jobs:
           enable-cache: true
       - name: Install Python development dependencies
         run: uv sync --locked --python 3.12 --group dev --extra personal-mcp
-      - name: Check model gateway credential errors
+      - name: Lint Python source with ruff
+        run: uv run --locked ruff check src/krim_agent tests/core/test_hardening_fixes.py
+      - name: Type-check hardened core modules with mypy
+        run: >-
+          uv run --locked mypy
+          src/krim_agent/api/boundary.py
+          src/krim_agent/api/server.py
+          src/krim_agent/api/web.py
+          src/krim_agent/collaboration/channel_runtime.py
+          src/krim_agent/evaluation/repository.py
+          src/krim_agent/model_gateway/runtime.py
+          src/krim_agent/observation_diagnostics.py
+          src/krim_agent/otel_exporter.py
+          src/krim_agent/otel_mapper.py
+          src/krim_agent/source_fingerprints.py
+          src/krim_agent/storage/account_models.py
+          src/krim_agent/storage/models.py
+          src/krim_agent/storage/observation_outbox.py
+          src/krim_agent/storage/sqlite.py
+      - name: Check model gateway and hardening regressions
         run: >-
           uv run --locked python -m pytest -q
+          tests/core/test_hardening_fixes.py
           tests/core/test_model_gateway_settings.py
           tests/core/test_model_gateway_api.py::test_missing_vault_returns_specific_service_error_without_saving
           tests/core/test_model_gateway_api.py::test_settings_api_persists_without_configured_model_and_hides_secrets
