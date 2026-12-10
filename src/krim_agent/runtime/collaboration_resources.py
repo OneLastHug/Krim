@@ -280,7 +280,9 @@ class DurableResourceCoordinator:
         async def confirm() -> dict[str, Any] | None:
             return await self._row(token, missing=True)
 
-        return await self.store.work_write(operation, confirm)
+        result = await self.store.work_write(operation, confirm)
+        self.changed.set()
+        return result
 
     async def _row(self, identity: str, *, missing: bool = False) -> dict[str, Any] | None:
         async def read(conn: AsyncConnection) -> dict[str, Any] | None:

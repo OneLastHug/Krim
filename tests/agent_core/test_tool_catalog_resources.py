@@ -68,7 +68,9 @@ def test_catalog_beyond_old_limit_pagination_activation_and_snapshot():
     names = [item["name"] for item in first["tools"]]
     cursor = first["next_cursor"]
     while cursor:
-        page = service.search(owner, ToolSearchInput(query="document", limit=11, cursor=cursor))
+        page = service.search(
+            owner, ToolSearchInput(query="document", limit=11, cursor=cursor, activate=True)
+        )
         names.extend(item["name"] for item in page["tools"])
         cursor = page["next_cursor"]
     assert len(set(names)) == 70

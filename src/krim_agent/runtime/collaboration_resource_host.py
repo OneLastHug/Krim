@@ -71,6 +71,7 @@ type BeforeEffect = Callable[
     [AsyncConnection, SessionToolScope, Invocation, ToolSpec], Awaitable[None],
 ]
 type DevelopmentStop = Callable[[ProcessRecord], Awaitable[RuntimeStatus | None]]
+DevelopmentInspect = Callable[[ProcessRecord], Awaitable[Any]]
 
 _CONTROL = frozenset({
     "dependency_capabilities", "dependency_status",
@@ -142,6 +143,7 @@ class CollaborationResourceHost:
         before_effect: BeforeEffect | None = None,
         canonicalize: ResourceCanonicalizer | None = None,
         development_stop: DevelopmentStop | None = None,
+        development_inspect: DevelopmentInspect | None = None,
         lease_seconds: float = 120.0, poll_seconds: float = 0.05,
         clock: Callable[[], float] = time.time,
     ) -> None:
@@ -149,6 +151,7 @@ class CollaborationResourceHost:
         self.resolve_principal, self.authority = resolve_principal, authority
         self.before_effect = before_effect
         self.registration, self.development_stop = canonicalize, development_stop
+        self.development_inspect = development_inspect
         self.clock, self.closed = clock, False
         self._generation_lock = asyncio.Lock()
         self._generations: dict[str, tuple[Any, int]] = {}
@@ -448,48 +451,76 @@ class CollaborationResourceHost:
                 await self._before_effect(effect)
                 yield
                 return
-            claim = ResourceClaim(
-                request_key="effect-" + fingerprint({
-                    "run": invocation.run_id, "call": invocation.call_id,
-                }), owner_run_id=invocation.run_id, producer_epoch=generation,
-                locks=(ResourceLock(resource=ResourceKey(
-                    namespace="project", resource_id=scope.project_id,
-                ), mode=mode),),
-            )
+            locks = (ResourceLock(resource=ResourceKey(
+                namespace="project", resource_id=scope.project_id,
+            ), mode=mode),)
             timeout = context.timeout
             rejected: BaseException | None = None
-            async with self.coordinator.acquire(claim, timeout=timeout) as lease:
-                effect.lease = lease
+            attempt = 0
+            while True:
+                key_payload: dict[str, Any] = {
+                    "run": invocation.run_id,
+                    "call": invocation.call_id,
+                }
+                if attempt > 0:
+                    key_payload["retry"] = attempt
+                claim = ResourceClaim(
+                    request_key="effect-" + fingerprint(key_payload),
+                    owner_run_id=invocation.run_id,
+                    producer_epoch=generation,
+                    locks=locks,
+                )
+                acquire_cm = self.coordinator.acquire(claim, timeout=timeout)
                 try:
-                    await self.coordinator.check(lease)
-                    await self._sandbox_predispatch(effect, parameters, context)
-                    await self._before_effect(effect)
-                except BaseException as error:
-                    # The host has not yielded to ToolExecutor: no executor was
-                    # dispatched. Exit the coordinator normally, then propagate
-                    # the rejection outside it. An exception after our yield
-                    # remains unknown even if no job was transferred.
-                    rejected = error
-                else:
+                    lease = await acquire_cm.__aenter__()
+                except ServiceError as error:
+                    if error.code == "self_wait" and attempt == 0:
+                        released = await self.reconcile_run(invocation.run_id, probe=True)
+                        if released > 0:
+                            attempt += 1
+                            continue
+                    raise
+                try:
+                    effect.lease = lease
                     try:
-                        yield
+                        await self.coordinator.check(lease)
+                        await self._sandbox_predispatch(effect, parameters, context)
+                        await self._before_effect(effect)
                     except BaseException as error:
-                        native_read = (spec.source is None and mode == "shared"
-                                       and LEGACY_PROJECT_NAMES.get(spec.name, spec.name) in _READS
-                                       and spec.risk == "read")
-                        if (native_read and isinstance(error, ServiceError)
-                                and effect.lease is not None and effect.lease.job_id is None):
-                            # A completed native read's ServiceError cannot hide
-                            # a surviving writer. Release its read lease normally,
-                            # then propagate the unchanged failure to the executor.
-                            # Cancellation, external tools and all writers retain
-                            # the original quarantine semantics.
-                            await settled(self.coordinator.complete_read(effect.lease))
-                            rejected = error
-                        else:
-                            if effect.lease is not None and effect.lease.job_id is not None:
-                                await settled(self._quarantine(effect.lease))
-                            raise
+                        # The host has not yielded to ToolExecutor: no executor was
+                        # dispatched. Exit the coordinator normally, then propagate
+                        # the rejection outside it. An exception after our yield
+                        # remains unknown even if no job was transferred.
+                        rejected = error
+                    else:
+                        try:
+                            yield
+                        except BaseException as error:
+                            native_read = (
+                                spec.source is None
+                                and mode == "shared"
+                                and LEGACY_PROJECT_NAMES.get(spec.name, spec.name) in _READS
+                                and spec.risk == "read"
+                            )
+                            if (native_read and isinstance(error, ServiceError)
+                                    and effect.lease is not None and effect.lease.job_id is None):
+                                # A completed native read's ServiceError cannot hide
+                                # a surviving writer. Release its read lease normally,
+                                # then propagate the unchanged failure to the executor.
+                                # Cancellation, external tools and all writers retain
+                                # the original quarantine semantics.
+                                await settled(self.coordinator.complete_read(effect.lease))
+                                rejected = error
+                            else:
+                                if effect.lease is not None and effect.lease.job_id is not None:
+                                    await settled(self._quarantine(effect.lease))
+                                raise
+                except BaseException as exc:
+                    if not await acquire_cm.__aexit__(type(exc), exc, exc.__traceback__):
+                        raise
+                else:
+                    await acquire_cm.__aexit__(None, None, None)
+                break
             if rejected is not None:
                 raise rejected
         finally:
@@ -905,6 +936,16 @@ class CollaborationResourceHost:
                     ) -> ProcessRecord:
                         return await self._development(conn, operation_id)
                     record = await self.store.work_read(read)
+                    if (
+                        probe
+                        and record.handle.state in {"accepted", "running"}
+                        and self.development_inspect is not None
+                    ):
+                        await self.development_inspect(record)
+                        record = await self.store.work_read(read)
+                        if not await self._jobs(job=_job("development", operation_id)):
+                            completed += 1
+                            continue
                     completed += await self.reconcile_development(record, probe=probe)
                 elif kind == "sandbox":
                     completed += await self.reconcile_sandbox(operation_id)

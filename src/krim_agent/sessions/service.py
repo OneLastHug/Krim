@@ -418,23 +418,38 @@ class SessionService:
         capacity = binding.settings.request_capacity(binding.loop.provider)
         configured_bytes = self.settings.context_max_bytes
         default_policy = ContextPolicy()
-        output_headroom = default_policy.max_tokens - default_policy.compaction_trigger_tokens
+        configured_trigger = getattr(self.settings, "context_compaction_trigger_tokens", None)
+        trigger_tokens = (
+            configured_trigger
+            if isinstance(configured_trigger, int) and not isinstance(configured_trigger, bool)
+            else default_policy.compaction_trigger_tokens
+        )
+        output_headroom = max(1, default_policy.max_tokens - trigger_tokens)
         inherited = ContextPolicy(
             max_bytes=minimum_limit(capacity, configured_bytes),
             max_messages=self.settings.context_max_messages,
+            compaction_trigger_tokens=trigger_tokens,
             reserved_output_tokens=max(
                 self.settings.context_reserved_output_tokens or 0,
                 min(output or default_policy.reserved_output_tokens, output_headroom),
             ),
         )
         policy = upgrade_to_token_window(body.context_policy) if body.context_policy else inherited
+        if (
+            body.context_policy is not None
+            and policy.compaction_trigger_tokens == default_policy.compaction_trigger_tokens
+            and inherited.compaction_trigger_tokens < default_policy.compaction_trigger_tokens
+        ):
+            policy = policy.model_copy(
+                update={"compaction_trigger_tokens": inherited.compaction_trigger_tokens}
+            )
         if policy.max_bytes is None and inherited.max_bytes is not None:
             policy = policy.model_copy(update={"max_bytes": inherited.max_bytes})
         if (
             inherited.max_bytes is not None and policy.max_bytes is not None
             and policy.max_bytes > inherited.max_bytes
             or policy.max_tokens != inherited.max_tokens
-            or policy.compaction_trigger_tokens != inherited.compaction_trigger_tokens
+            or policy.compaction_trigger_tokens > inherited.compaction_trigger_tokens
             or (inherited.max_messages is not None and (
                 policy.max_messages is None or policy.max_messages > inherited.max_messages
             ))

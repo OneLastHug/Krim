@@ -20,6 +20,11 @@ from pydantic import JsonValue, PrivateAttr
 
 from krim_agent.context.builder import check_budget
 from krim_agent.context.manifest import ItemMetadata, session_message_metadata
+from krim_agent.context.pruning import (
+    DEFAULT_PRUNE_KEEP_STEPS,
+    DEFAULT_PRUNE_MIN_BYTES,
+    prune_tool_exchanges,
+)
 from krim_agent.context.types import ContextPolicy, HistorySource
 from krim_agent.contracts import (
     Message,
@@ -195,6 +200,9 @@ class HostModelProvider(ai.Provider):
     ) = PrivateAttr(default=None)
     _media_ack: Callable[[], Awaitable[None]] | None = PrivateAttr(default=None)
     _media_pending: dict[str, Any] | None = PrivateAttr(default=None)
+    _pruning_enabled: bool = PrivateAttr(default=True)
+    _pruning_keep_steps: int = PrivateAttr(default=DEFAULT_PRUNE_KEEP_STEPS)
+    _pruning_min_bytes: int = PrivateAttr(default=DEFAULT_PRUNE_MIN_BYTES)
 
     def __init__(self, stepper: ModelStep, registry: ToolRegistry, *,
                  max_group: int | None, max_calls: int | None,
@@ -203,7 +211,10 @@ class HostModelProvider(ai.Provider):
                  session_sources: Sequence[HistorySource] | None = None,
                  history: CompactorHistory | None = None,
                  host_media: HostMediaCallback | None = None,
-                 run_tools: RunToolsPort | None = None):
+                 run_tools: RunToolsPort | None = None,
+                 pruning_enabled: bool = True,
+                 pruning_keep_steps: int = DEFAULT_PRUNE_KEEP_STEPS,
+                 pruning_min_bytes: int = DEFAULT_PRUNE_MIN_BYTES):
         super().__init__()
         if max_group is not None and (type(max_group) is not int or max_group < 1):
             raise ValueError("invalid per-request tool group")
@@ -228,6 +239,9 @@ class HostModelProvider(ai.Provider):
         self._history = history
         self._host_media = host_media
         self._run_tools = run_tools
+        self._pruning_enabled = pruning_enabled
+        self._pruning_keep_steps = pruning_keep_steps
+        self._pruning_min_bytes = pruning_min_bytes
         # A plain callback keeps the legacy behavior. A media run object adds a
         # synchronous refs-only checkpoint, an authorization restore (the run's
         # own binding save, or the async projection reconstruction stashed for
@@ -391,6 +405,12 @@ class HostModelProvider(ai.Provider):
         prepared = self._stepper.with_budget_prompt(history, budget)
         if self._history is None and self._session_sources is not None:
             metadata = tuple(session_message_metadata(prepared, self._session_sources))
+        if self._pruning_enabled:
+            prepared, _pruning_stats = prune_tool_exchanges(
+                prepared,
+                keep_recent_steps=self._pruning_keep_steps,
+                min_bytes=self._pruning_min_bytes,
+            )
         tools = (
             schemas if budget.max_tool_calls_this_step is None
             or budget.max_tool_calls_this_step > 0 else []

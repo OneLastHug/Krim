@@ -29,6 +29,7 @@ from krim_agent.tools.session import SessionToolScope
 
 from . import model_step
 from .contracts import ExecutionBudget, RunStore
+from .event_throttle import TransientEventThrottle
 from .recovery import SDKResume
 from .sdk_execution import (
     ApprovalRequest,
@@ -152,8 +153,14 @@ class AgentLoop:
             scope = await self.sandbox.scope(run_id, check, execution_budget)
         policy = SDKExecutionPolicy.from_settings(self.settings)
         compressor: compaction.Compactor | None = None
+        event_throttle = TransientEventThrottle()
 
         async def emit(kind: str, data: dict[str, JsonValue]) -> RunEvent:
+            if not event_throttle.should_persist(kind, data):
+                check_stream()
+                return RunEvent(
+                    run_id=run_id, seq=0, event_id="throttled", kind=kind, data=data,
+                )
             if kind == "model_start" and ordinary_source is not None:
                 await cast(SQLiteStore, self.store).work_read(
                     lambda conn: ordinary_source.verify(conn, run_id)

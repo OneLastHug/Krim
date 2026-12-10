@@ -46,6 +46,7 @@ from krim_agent.tools.session import SessionToolScope
 
 from .contracts import ExecutionBudget
 from .engine import AgentLoop, ApprovalRequest, _no_inprocess_wait
+from .event_throttle import TransientEventThrottle
 from .recovery import BootstrapResume
 from .recovery import SDKResume as SDKResume
 from .sdk_execution import SDKExecutionPlan, SDKExecutionPolicy, SDKHistory, execute_sdk
@@ -295,10 +296,16 @@ class DevelopmentSDKLoop(AgentLoop):
                 )
             assert_target_current()
 
+        event_throttle = TransientEventThrottle()
+
         async def emit(kind: str, data: dict[str, JsonValue]) -> RunEvent:
             (check_stream if kind in {"text", "summary_text", "model_activity",
                                           "file_change_preview"}
              else assert_target_current)()
+            if not event_throttle.should_persist(kind, data):
+                return RunEvent(
+                    run_id=run_id, seq=0, event_id="throttled", kind=kind, data=data,
+                )
             if kind == "model_start":
                 await verify_source()
             event = await self.store.append(run_id, kind, data)

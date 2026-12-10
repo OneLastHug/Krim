@@ -58,7 +58,7 @@ class CommandRequest(StrictModel):
     pty: bool = False
     lifecycle: Lifecycle = "run"
     timeout_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
-    wait_seconds: float = Field(default=1.0, ge=0, le=30)
+    wait_seconds: float = Field(default=15.0, ge=0, le=60)
 
     @field_validator("command")
     @classmethod

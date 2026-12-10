@@ -58,6 +58,10 @@ class Settings(BaseModel):
     context_max_bytes: int | None = Field(default=None, ge=256)
     context_max_messages: int | None = Field(default=None, ge=2)
     context_reserved_output_tokens: int | None = Field(default=None, ge=1)
+    context_compaction_trigger_tokens: int | None = Field(default=None, ge=1)
+    context_pruning_enabled: bool = True
+    context_pruning_keep_steps: int = Field(default=4, ge=0, le=32)
+    context_pruning_min_bytes: int = Field(default=2048, ge=256)
     context_counter: Literal["approx-utf8/1"] = "approx-utf8/1"
     history_compaction: bool = True
     development_history_compaction: bool = True
@@ -97,6 +101,10 @@ SESSION_FIELDS = frozenset(
         "context_max_bytes",
         "context_max_messages",
         "context_reserved_output_tokens",
+        "context_compaction_trigger_tokens",
+        "context_pruning_enabled",
+        "context_pruning_keep_steps",
+        "context_pruning_min_bytes",
         "context_counter",
         "history_compaction",
         "development_history_compaction",

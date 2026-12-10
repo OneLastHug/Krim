@@ -323,7 +323,7 @@ async def test_development_tool_search_then_write_succeeds_without_execution_err
                 yield ModelToolCall(
                     id="call-search-1",
                     name="tool_search",
-                    arguments={"query": "", "limit": 100},
+                    arguments={"query": "", "limit": 25, "activate": True},
                 )
             elif self.calls == 2:
                 assert any(item["name"] == "write" for item in tools)
@@ -510,9 +510,9 @@ async def test_development_tool_search_then_write_succeeds_without_execution_err
             assert model.calls == 3
             facts = await app.service.result(run.id)
             assert [tool.name for tool in facts.tools] == ["tool_search", "write"]
-            assert isinstance(facts.tools[1].value, dict)
-            assert facts.tools[1].value["ok"] is True
-            assert facts.tools[1].value["exit_code"] == 0
+            assert isinstance(facts.tools[1].value, dict), facts.tools[1]
+            assert facts.tools[1].value.get("ok") is True, facts.tools[1]
+            assert facts.tools[1].value.get("exit_code") == 0, facts.tools[1]
     finally:
         await app.close()
         broker.files.close()

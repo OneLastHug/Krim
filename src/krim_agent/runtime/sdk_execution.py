@@ -185,6 +185,9 @@ async def execute_sdk(plan: SDKExecutionPlan) -> ProbeResult:
         session_sources=history.session_sources,
         run_tools=plan.run_tools,
         host_media=plan.host_media,
+        pruning_enabled=getattr(plan.settings, "context_pruning_enabled", True),
+        pruning_keep_steps=getattr(plan.settings, "context_pruning_keep_steps", 4),
+        pruning_min_bytes=getattr(plan.settings, "context_pruning_min_bytes", 2048),
     )
     host = HostExecution(
         plan.tool_context,

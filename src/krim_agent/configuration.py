@@ -98,6 +98,10 @@ class ExecutionConfiguration(StrictModel):
     context_max_bytes: int | None = Field(default=None, ge=256)
     context_max_messages: int | None = Field(default=None, ge=2)
     context_reserved_output_tokens: int | None = Field(default=None, ge=1)
+    context_compaction_trigger_tokens: int | None = Field(default=120_000, ge=1)
+    context_pruning_enabled: bool = True
+    context_pruning_keep_steps: int = Field(default=4, ge=0, le=32)
+    context_pruning_min_bytes: int = Field(default=2048, ge=256)
     context_counter: str = "approx-utf8/1"
     history_compaction: bool = True
     goal_continuation: GoalContinuationConfiguration = Field(
@@ -657,6 +661,10 @@ def load_configuration(
             context_max_bytes=execution.context_max_bytes,
             context_max_messages=execution.context_max_messages,
             context_reserved_output_tokens=execution.context_reserved_output_tokens,
+            context_compaction_trigger_tokens=execution.context_compaction_trigger_tokens,
+            context_pruning_enabled=execution.context_pruning_enabled,
+            context_pruning_keep_steps=execution.context_pruning_keep_steps,
+            context_pruning_min_bytes=execution.context_pruning_min_bytes,
             context_counter=execution.context_counter,
             history_compaction=execution.history_compaction,
             development_history_compaction=execution.history_compaction,

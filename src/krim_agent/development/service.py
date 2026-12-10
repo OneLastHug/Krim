@@ -35,6 +35,7 @@ from krim_agent.contracts import (
 from krim_agent.dev_environment.backend import DevelopmentBackend
 from krim_agent.dev_environment.execution import ContainerExecutions
 from krim_agent.dev_environment.locking import ProjectLocks
+from krim_agent.dev_environment.model import EnvironmentError as DevEnvironmentError
 from krim_agent.dev_environment.model import RuntimeSpec
 from krim_agent.dev_environment.preview import DockerPreviewRoutes
 from krim_agent.dev_network.manager import DownloadNetworks
@@ -71,6 +72,7 @@ from krim_agent.development.file_tools import (
     implementation_digest,
     mutation_chunks,
     mutation_command,
+    mutation_payload_and_digest,
     read_text_page,
     worker_source,
 )
@@ -184,9 +186,12 @@ class ShellInput(StrictModel):
                      "require a finite lifetime. This is not the startup wait."),
     )
     wait_seconds: float = Field(
-        default=1.0, ge=0, le=20,
-        description=("How long this tool call waits for initial output/status before returning. "
-                     "A running process continues afterward; this does not limit its lifetime."),
+        default=15.0, ge=0, le=60,
+        description=(
+            "How long this tool call waits for initial output/status before returning "
+            "(default 15s for run commands, 3s when omitted for project_service; max 60s). "
+            "A running process continues afterward; this does not limit its lifetime."
+        ),
     )
     download_policy: str | None = Field(
         default=None, min_length=1, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
@@ -219,6 +224,16 @@ class ShellInput(StrictModel):
 
 class ProcessInput(StrictModel):
     process_id: str = Field(min_length=1, max_length=128)
+
+
+class ProcessStatusInput(ProcessInput):
+    wait_seconds: float = Field(
+        default=0.0, ge=0, le=30,
+        description=(
+            "Optional bounded wait (0-30s) for a running process to reach a terminal state "
+            "before returning status."
+        ),
+    )
 
 
 class OutputInput(ProcessInput):
@@ -1098,12 +1113,15 @@ class DevelopmentService:
             network_policy_ref=policy_ref,
             secret_refs=tuple(values.secret_refs),
         )
+        dump = values.model_dump(exclude={"download_policy", "secret_refs", "network"})
+        if values.lifecycle == "project_service" and "wait_seconds" not in values.model_fields_set:
+            dump["wait_seconds"] = 3.0
         request = CommandRequest(
             operation_id=identity.operation_id,
             environment=scope.environment,
             ownership=scope.ownership,
             authorization=ref,
-            **values.model_dump(exclude={"download_policy", "secret_refs", "network"}),
+            **dump,
         )
         if activate:
             request = request.model_copy(update={
@@ -1366,6 +1384,59 @@ class DevelopmentService:
                 if request.lifecycle == "project_service":
                     receipt["service_lifetime"] = service_lifetime(request)
                 return receipt
+            # Fast path: execute the fixed file worker inside the already-running
+            # verified project environment container (gVisor/runsc, non-root, offline)
+            # to avoid per-file container cold-boot/destroy latency (~6.5s -> ~0.15s).
+            fast_exec = (
+                getattr(self.environments, "execute_file_worker", None)
+                if isinstance(self.terminal, TerminalBackend)
+                else None
+            )
+            if callable(fast_exec):
+                stdin_bytes, payload_digest = mutation_payload_and_digest(parameters)
+                try:
+                    fast_reply = await fast_exec(
+                        scope.environment,
+                        self._file_worker_source,
+                        payload_digest,
+                        stdin_bytes,
+                        timeout_seconds=20.0,
+                    )
+                except OSError:
+                    fast_reply = None
+                except DevEnvironmentError as error:
+                    if error.code in {
+                        "environment_binding_drift",
+                        "environment_configuration_drift",
+                    }:
+                        raise
+                    fast_reply = None
+                except ServiceError as error:
+                    if error.code in {
+                        "permission_denied",
+                        "environment_binding_drift",
+                        "environment_configuration_drift",
+                    }:
+                        raise
+                    fast_reply = None
+                if fast_reply is not None:
+                    scope.check()
+                    fast_code, fast_stdout, _fast_stderr = fast_reply
+                    try:
+                        fast_result = parse_json(fast_stdout.strip())
+                        if (
+                            isinstance(fast_result, dict)
+                            and type(fast_result.get("ok")) is bool
+                            and fast_result["ok"] == (fast_code == 0)
+                        ):
+                            return {
+                                **fast_result,
+                                "process_id": "exec-" + identity.operation_id,
+                                "exit_code": fast_code,
+                            }
+                    except (ValueError, RecursionError):
+                        pass
+            # Fallback: durable per-command execution container.
             # Terminal admission owns the once-only stdin send. An existing or
             # uncertain process is inspected, never given the body a second time.
             command_handle = await self.terminal.submit(
@@ -1587,7 +1658,12 @@ class DevelopmentService:
                 raise ServiceError("permission_denied")
             result: BaseModel
             if isinstance(parameters, OutputInput):
-                result = await self.terminal.read_output(record.handle, parameters.cursor)
+                page = await self.terminal.read_output(record.handle, parameters.cursor)
+                status = await self.terminal.inspect(record.handle)
+                payload = page.model_dump(mode="json")
+                payload["state"] = status.state
+                payload["exit_code"] = status.exit_code
+                return cast(JsonValue, payload)
             elif isinstance(parameters, StdinInput):
                 await self._grant(scope)
                 await self.terminal.write_stdin(
@@ -1598,6 +1674,16 @@ class DevelopmentService:
                 result = await self.terminal.cancel(record.handle)
             else:
                 result = await self.terminal.inspect(record.handle)
+                if isinstance(parameters, ProcessStatusInput) and parameters.wait_seconds > 0:
+                    loop = asyncio.get_running_loop()
+                    deadline = loop.time() + parameters.wait_seconds
+                    while result.state in {"accepted", "running"}:
+                        remaining = deadline - loop.time()
+                        if remaining <= 0:
+                            break
+                        scope.check()
+                        await asyncio.sleep(min(0.2, remaining))
+                        result = await self.terminal.inspect(record.handle)
             return cast(JsonValue, result.model_dump(mode="json"))
         if isinstance(parameters, FindInput):
             return cast(JsonValue, await self.sandbox.find_files(
@@ -1905,14 +1991,15 @@ class DevelopmentService:
                 "shell",
                 ShellInput,
                 "command",
-                "Run project Shell commands (wait_seconds <= 20; cwd is project-relative, "
-                "'.' for root). Inspect exit_code and use "
+                "Run project Shell commands (wait_seconds default 15s, max 60s; cwd is "
+                "project-relative, '.' for root). Inspect exit_code and use "
                 "dependency_capabilities/prepare_dependencies for package installation. "
                 "Approved project downloads are bound by the host; use network=offline to opt out. "
-                "read_output to read logs. Use write/edit for file changes; project_service "
+                "read_output to read logs (also returns current state and exit_code). "
+                "Use write/edit for file changes; project_service "
                 "retains explicitly requested services and their project resource lease. "
                 "For a persistent preview use lifecycle=project_service and omit timeout_seconds "
-                "(null); use wait_seconds for startup waiting. An explicit timeout_seconds is "
+                "(null); use wait_seconds=3..5 for startup waiting. An explicit timeout_seconds is "
                 "a hard service lifetime and kills it even after preview registration. "
                 "Secret references require an explicit finite lifetime; never remove that bound. "
                 "Finish file changes and workspace checks before starting a persistent service. "
@@ -1920,8 +2007,11 @@ class DevelopmentService:
                 "before conflicting file or shell operations. Each command has its own container: "
                 "localhost in a new shell is not another service's localhost.",
             ),
-            ("process_status", ProcessInput, "read", "Read process status without restarting it."),
-            ("read_output", OutputInput, "read", "Read process output using a byte cursor."),
+            ("process_status", ProcessStatusInput, "read",
+             "Read process status without restarting it; optionally wait_seconds (0-30s) "
+             "for completion."),
+            ("read_output", OutputInput, "read",
+             "Read process output using a byte cursor; also returns current state and exit_code."),
             ("write_stdin", StdinInput, "write", "Send terminal input or close stdin."),
             ("stop_process", ProcessInput, "write", "Stop the complete execution unit."),
             ("read", ReadInput, "read", "Read UTF-8 text with byte offset/limit and sha256. "
@@ -1934,9 +2024,10 @@ class DevelopmentService:
             ("find", FindInput, "read", "Find project files by glob, with bounded pagination."),
             ("search", SearchInput, "read", "Search a project file or directory, "
              "returning bounded matches with line numbers and up to 3 context lines."),
-            ("write", WriteInput, "write", "Create a UTF-8 file. "
+            ("write", WriteInput, "write", "Create or update a UTF-8 file. "
              "Existing files require expected_sha256 from read; null means create-only. "
-             "Parent directories must exist. Returns ok, size and sha256. "
+             "create_parents=true by default automatically creates missing parent directories. "
+             "Returns ok, size and sha256. "
              "If state=pending/unknown, "
              "use process_status/read_output and inspect the target; never repeat blindly."),
             ("remove", RemoveInput, "write",
@@ -2004,6 +2095,7 @@ class DevelopmentService:
                     else "read",
                     scoped_executor=self.execute,
                     capability=capability,
+                    concurrency="parallel" if capability == "read" else "exclusive",
                     description=description,
                 )
                 for name, model, capability, description in specs

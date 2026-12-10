@@ -616,6 +616,11 @@ async def attach_collaboration_resources(
             return None
         return await development.executions.inspect(TerminalBackend._execution(record))
 
+    async def inspect_development_process(record: ProcessRecord) -> Any:
+        if development is None:
+            return None
+        return await development.terminal.inspect(record.handle)
+
     resource_host = CollaborationResourceHost(
         store,
         service,
@@ -623,6 +628,7 @@ async def attach_collaboration_resources(
         authority=resource_authority,
         before_effect=before_peer_effect,
         development_stop=observe_development,
+        development_inspect=inspect_development_process,
     )
     stack.push_async_callback(settled_close, resource_host.close)
 
