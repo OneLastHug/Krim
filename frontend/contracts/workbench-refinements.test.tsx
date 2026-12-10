@@ -1,7 +1,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { toolKind, toolSummary, formatToolValue } from "../src/lib/tool-display";
+import { toolActionLabel, toolKind, toolSummary, formatToolValue } from "../src/lib/tool-display";
 import { useScrollbars } from "../src/hooks/use-scrollbars";
 import { ContextSummary, contextCount } from "../src/components/ContextSummary";
 import type { SessionContextState } from "../src/hooks/use-session-context";
@@ -39,11 +39,26 @@ test("工具图标类别和摘要使用实际工具名及参数", () => {
   expect(toolSummary({ command: "npm\n  run check" })).toBe("npm run check");
   expect(toolSummary(null)).toBe(""); expect(toolSummary({ path: "a".repeat(250) })).toHaveLength(180);
 });
-test("常见工具文本格式化；未知结构保留 JSON", () => {
+test("常见工具文本格式化；预览与进程摘要精简隐藏内部ID，未知结构保留 JSON", () => {
   expect(formatToolValue("line1\nline2")).toBe("line1\nline2");
   expect(formatToolValue({ stdout: "ok", stderr: "warning" })).toBe("ok\nwarning");
   expect(formatToolValue({ content: [{ type: "text", text: "first" }, { type: "text", text: "second" }] })).toBe("first\nsecond");
   expect(formatToolValue({ exit_code: 2 })).toContain('"exit_code": 2');
+  expect(toolActionLabel("preview_status")).toBe("检查预览");
+  expect(toolActionLabel("stop_process")).toBe("停止进程");
+  expect(toolActionLabel("custom_mcp_tool")).toBe("custom_mcp_tool");
+  const preview = formatToolValue({
+    access_path: "/api/development/previews/preview-abc/open",
+    environment: { environment_id: "dev-secret-uuid", owner_id: "local", project_id: "proj-uuid", state: "ready" },
+    port: 8000,
+    preview_id: "preview-abc",
+    state: "ready",
+  }, "preview_status");
+  expect(preview).toContain("监听端口：8000");
+  expect(preview).toContain("服务状态：就绪");
+  expect(preview).not.toContain("dev-secret-uuid");
+  expect(preview).not.toContain("owner_id");
+  expect(toolSummary({ preview_id: "preview-abc" }, { port: 8000, state: "ready" })).toBe(":8000 · 就绪");
 });
 function actionChat(status: Turn["status"] = "running", overrides: Partial<SessionState> = {}): SessionState {
   const turn: Turn = { id: "turn-1", session_id: "session-1", workspace_id: "workspace-1", owner_id: "owner-1",

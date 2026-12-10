@@ -9,8 +9,16 @@ from krim_agent.contracts import ServiceError
 # 项目根下保留给宿主簿记的命名空间；基线与补丁清单一律跳过，避免把任务
 # 输入或他人工作区当作用户文件。敏感目录沿用沙箱面已有的过滤语义。
 MANAGEMENT_ROOT = ".krim"
-SKIP_DIRECTORIES = frozenset({".git", ".krim", "node_modules", ".venv"})
+SKIP_DIRECTORIES = frozenset({
+    ".git", ".krim", "node_modules", ".venv", "__pycache__", ".pytest_cache",
+})
+SKIP_FILE_SUFFIXES = (".pyc", ".pyo")
 AGENT_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+
+
+def is_skipped_baseline_entry(name: str) -> bool:
+    """Return True if a directory/file entry is excluded from workspace baselines."""
+    return name in SKIP_DIRECTORIES or name.endswith(SKIP_FILE_SUFFIXES)
 
 
 def workspace_directory(agent_id: str) -> str:
@@ -49,7 +57,7 @@ def is_valid_managed_path(path: str) -> bool:
         or any(part in {"", ".", ".."} for part in path.split("/"))
     ):
         return False
-    return not any(part in SKIP_DIRECTORIES for part in path.split("/"))
+    return not any(is_skipped_baseline_entry(part) for part in path.split("/"))
 
 
 def validate_managed_path(path: str) -> None:
@@ -64,5 +72,5 @@ def validate_managed_path(path: str) -> None:
         or any(part in {"", ".", ".."} for part in path.split("/"))
     ):
         raise ValueError("action paths must be canonical project-relative paths")
-    if any(part in SKIP_DIRECTORIES for part in path.split("/")):
+    if any(is_skipped_baseline_entry(part) for part in path.split("/")):
         raise ValueError("action paths must stay outside managed namespaces")

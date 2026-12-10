@@ -9,7 +9,7 @@ never replays any resource read or external action.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
@@ -210,6 +210,7 @@ def assemble_run_catalog(
     guard: ModeGuard | None = None,
     media_sink: ResourceMediaSink | None = None,
     effect_scope: EffectScope | None = None,
+    initial_filter: Callable[[ToolSpec], bool] | None = None,
 ) -> tuple[ToolExecutor, ToolCatalogService, MCPResourceService]:
     """The shared, side-effect-free catalog assembly for execution and views.
 
@@ -249,7 +250,14 @@ def assemble_run_catalog(
     selected.append(resources.bundle(resolve))
     ordinary = compose_executor(base, selected)
     ordinary_specs = tuple(spec for spec, _ in ordinary.registry._frozen)
-    catalog = ToolCatalogService(ordinary_specs, owner_scope=owner_scope)
+    initial = (
+        tuple(spec.name for spec in ordinary_specs if spec.source is None and initial_filter(spec))
+        if initial_filter is not None
+        else None
+    )
+    catalog = ToolCatalogService(
+        ordinary_specs, initial_names=initial, owner_scope=owner_scope,
+    )
     executor = compose_executor(
         ordinary, (catalog.bundle(resolve),), guard=guard,
         guard_confirms=(guard is not None and owner_scope is not None
@@ -272,6 +280,7 @@ async def open_run_tools(
     visible: frozenset[str] | None = None,
     deny: Iterable[str] = (),
     effect_scope: EffectScope | None = None,
+    initial_filter: Callable[[ToolSpec], bool] | None = None,
 ) -> RunTools:
     """Open account connections, then compose the same catalog used by views.
 
@@ -304,6 +313,7 @@ async def open_run_tools(
             account_bundle=account.bundle if account is not None else None,
             resource_bindings=bindings, owner_scope=scope, guard=guard,
             media_sink=media_sink, effect_scope=effect_scope,
+            initial_filter=initial_filter,
         )
         return RunTools(
             executor, scope, catalog, resources, account=account,

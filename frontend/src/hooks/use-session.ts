@@ -119,10 +119,13 @@ export function useSession(apiKey: string, active: boolean, fence: { current: nu
       setDraft(readDraft(localStorage, scope(sid || null, ws))); refreshPending(); setNotice(null);
     }).catch(error => {
       if (!current()) return;
+      const wasAuthenticated = actorRef.current !== null;
       if (error instanceof RequestError && (error.status === 401 || error.status === 403)) {
         actorRef.current = null; setActor(null); setList([]); setSession(null); setHistory([]); setDetails({}); setTurnEvents({}); setTurnFacts({}); setApprovals([]); setEvents([]); setDraft("");
       }
-      setNotice(chatReason(error));
+      setNotice(error instanceof RequestError && error.status === 401 && !key && !wasAuthenticated
+        ? "请连接 Krim 服务，输入访问密钥开始使用"
+        : chatReason(error));
     });
     return () => controller.abort();
   }, [apiKey, active, identityVersion, fenceGeneration]);

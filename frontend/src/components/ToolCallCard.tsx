@@ -6,7 +6,7 @@ import { displayToolName } from "../lib/tool-names";
 import type { ToolPresentation, ToolState } from "../lib/session-presentation";
 import { ToolProvenance } from "./ToolProvenance";
 import { Button } from "./ui/button";
-import { toolKind, toolSummary, formatToolValue } from "../lib/tool-display";
+import { toolActionLabel, toolKind, toolSummary, formatToolValue } from "../lib/tool-display";
 
 const labels: Record<ToolState, string> = {
   preparing: "准备调用", approval: "等待审批", running: "等待结果", ok: "已完成",
@@ -65,8 +65,9 @@ export function ToolCallCard({ tool, canApprove, canAllowSession = false, busy, 
 }) {
   // 显示用名称：旧 dev_* 名映射为新名；事件与审批记录中的原始 name 不变。
   const toolName = displayToolName(tool.name);
+  const actionLabel = toolActionLabel(toolName);
   const Icon = ({ file: FileText, terminal: Terminal, search: Search, mcp: Plug, other: Wrench })[toolKind(tool.name)];
-  const summary = toolSummary(tool.arguments);
+  const summary = toolSummary(tool.arguments, tool.resultAvailable ? tool.result : undefined);
   const result = tool.result && typeof tool.result === "object" && !Array.isArray(tool.result) ? tool.result as Record<string, unknown> : null;
   const value = result?.value && typeof result.value === "object" && !Array.isArray(result.value) ? result.value as Record<string, unknown> : result;
   const agentId = tool.name === "spawn_agent" && tool.state === "ok" && typeof value?.agent_id === "string" ? value.agent_id : null;
@@ -96,12 +97,12 @@ export function ToolCallCard({ tool, canApprove, canAllowSession = false, busy, 
   </section>;
 
   return <details className="chat-tool" data-state={tool.state} data-call-id={tool.callId ?? tool.providerCallId}>
-    <summary onClick={event => { if (!(event.currentTarget.parentElement as HTMLDetailsElement).open) onInspect(); }}><ChevronRight className="chat-tool-chevron" aria-hidden="true" />{tool.state === "running" ? <LoaderCircle className="chat-tool-spinner" aria-hidden="true" /> : <Icon aria-hidden="true" />}<span className="chat-tool-name" data-ui-data>{toolName}</span>{summary && <span className="chat-tool-target" title={summary}>{summary}</span>}<span className="chat-tool-meta">{tool.code === "approval_expired" ? "审批已过期" : labels[tool.state]}</span></summary>
+    <summary onClick={event => { if (!(event.currentTarget.parentElement as HTMLDetailsElement).open) onInspect(); }}><ChevronRight className="chat-tool-chevron" aria-hidden="true" />{tool.state === "running" ? <LoaderCircle className="chat-tool-spinner" aria-hidden="true" /> : <Icon aria-hidden="true" />}<span className="chat-tool-name" title={toolName} data-ui-data>{actionLabel}</span>{summary && <span className="chat-tool-target" title={summary}>{summary}</span>}<span className="chat-tool-meta">{tool.code === "approval_expired" ? "审批已过期" : labels[tool.state]}</span></summary>
     <div className="chat-tool-body">
       <AutomaticReview value={tool.automaticReview}/>
       <PolicyDecision tool={tool}/>
-      <div className="chat-tool-bar"><span>{tool.source || tool.risk ? <ToolProvenance value={{ source: tool.source, risk: tool.risk }} /> : "来源未提供"}</span><Button variant="ghost" size="sm" className="g-info-link" aria-pressed={raw} onClick={() => setRaw(value => !value)}>{raw ? "查看格式化摘要" : "查看原始 JSON"}</Button></div>
-      {raw ? <pre className="chat-tool-output" data-ui-data tabIndex={0}>{valueText({ name: tool.name, arguments: tool.arguments, output: tool.resultAvailable ? tool.result : undefined })}</pre> : tool.resultAvailable ? <pre className="chat-tool-output" data-ui-data tabIndex={0}>{formatToolValue(tool.result)}</pre> : <p className="detail-empty">{missingResult(tool)}</p>}
+      <div className="chat-tool-bar"><span>{tool.source || tool.risk ? <ToolProvenance value={{ source: tool.source, risk: tool.risk }} /> : (raw ? "原始 JSON" : "结果摘要")}</span><Button variant="ghost" size="sm" className="g-info-link" aria-pressed={raw} onClick={() => setRaw(value => !value)}>{raw ? "查看格式化摘要" : "查看原始 JSON"}</Button></div>
+      {raw ? <pre className="chat-tool-output" data-ui-data tabIndex={0}>{valueText({ name: tool.name, arguments: tool.arguments, output: tool.resultAvailable ? tool.result : undefined })}</pre> : tool.resultAvailable ? <pre className="chat-tool-output" data-ui-data tabIndex={0}>{formatToolValue(tool.result, toolName)}</pre> : <p className="detail-empty">{missingResult(tool)}</p>}
       {agentId && onOpenSubagent && <Button variant="ghost" size="sm" className="sa-open-agent" onClick={() => onOpenSubagent(agentId)}>查看子代理<ArrowUpRight aria-hidden="true"/></Button>}
       {tool.code && <p className="chat-tool-error" data-ui-data>{tool.code === "invalid_input" ? "工具参数无效" : runReason(tool.code)} <code>{tool.code}</code></p>}
     </div>

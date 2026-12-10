@@ -212,11 +212,13 @@ class SessionService:
         goals: GoalService | None = None,
         dispatch_ready: asyncio.Event | None = None,
         environments: ExecutionEnvironmentResolver | None = None,
+        development: Any | None = None,
     ) -> None:
         self.store, self.runs, self.settings = store, runs, settings
         # 统一执行环境解析：未显式指定目标的会话由它按项目与授权决定。
         # 缺少解析器的宿主只接受显式目标，不猜测环境。
         self.environments = environments
+        self.development = development
         # 稳定身份服务引用；托管模式由composition注入，legacy保持None。
         self.identities = identities
         self.account_mcp = account_mcp
@@ -381,12 +383,59 @@ class SessionService:
             if self.environments is None:
                 raise ServiceError("environment_not_configured", 503)
             if decision is None:
-                decision = await self.environments.decide_for_session(
-                    principal=principal, workspace=workspace, requested_project=body.project_id,
-                    use_default_project=use_default_project,
-                    requested=(body.environment if body.environment is not None
-                               else "development" if explicit_development else None),
+                requested_env = (
+                    body.environment if body.environment is not None
+                    else "development" if explicit_development else None
                 )
+                try:
+                    decision = await self.environments.decide_for_session(
+                        principal=principal, workspace=workspace,
+                        requested_project=body.project_id,
+                        use_default_project=use_default_project,
+                        requested=requested_env,
+                    )
+                except ServiceError as error:
+                    development = self.development
+                    can_auto_prepare = (
+                        self.settings.auto_prepare_development
+                        and development is not None
+                        and (
+                            error.code in {"environment_not_prepared", "environment_not_ready"}
+                            or (
+                                error.code == "environment_project_not_ready"
+                                and requested_env == "development"
+                            )
+                        )
+                    )
+                    if not can_auto_prepare or development is None:
+                        raise
+                    target_project = body.project_id
+                    if target_project is None and use_default_project:
+                        from krim_agent.storage.project_sessions import effective_project
+
+                        target_project = await sql.read(
+                            self.store,
+                            lambda conn: effective_project(
+                                conn, principal.principal_id, workspace, None,
+                                use_default_project=True, materialize_default=False,
+                            ),
+                        )
+                    if target_project is None:
+                        raise
+                    prepare_key = "auto-prepare-" + fingerprint({
+                        "actor": principal.principal_id,
+                        "project": target_project,
+                        "request_key": body.request_key,
+                    })[:48]
+                    await development.prepare_project(
+                        principal, target_project, request_key=prepare_key,
+                    )
+                    decision = await self.environments.decide_for_session(
+                        principal=principal, workspace=workspace,
+                        requested_project=body.project_id,
+                        use_default_project=use_default_project,
+                        requested=requested_env,
+                    )
             target_key: str = decision.target_key
         else:
             if body.environment is not None or decision is not None:
@@ -399,10 +448,13 @@ class SessionService:
             # 每会话模型选择：显式选择或账号默认冻结进descriptor；无默认且
             # 无选择时保持宿主绑定，错误语义与直连bindings完全一致。
             binding = await gateway.for_create(
-                principal.principal_id, target_key, body.model_selection
+                principal.principal_id,
+                target_key,
+                body.model_selection,
+                reasoning_effort=body.reasoning_effort,
             )
         else:
-            if body.model_selection is not None:
+            if body.model_selection is not None or body.reasoning_effort is not None:
                 raise ServiceError("provider_not_configured", 503)
             binding = self.runs.bindings.get(target_key)
             if binding is None:

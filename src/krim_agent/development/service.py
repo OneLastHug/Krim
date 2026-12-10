@@ -342,7 +342,9 @@ class DevelopmentService:
         identities: IdentityService,
         sandbox: SandboxService,
         configuration: DevelopmentConfiguration,
-        *, vault: SecretVault | None = None,
+        *,
+        vault: SecretVault | None = None,
+        default_standard_dependencies: bool = False,
     ) -> None:
         self.store, self.identities, self.sandbox, self.configuration = (
             store,
@@ -350,6 +352,7 @@ class DevelopmentService:
             sandbox,
             configuration,
         )
+        self.default_standard_dependencies = default_standard_dependencies
         self.repositories = DevelopmentStore(store)
         self.dependency_settings = DependencySettings(self)
         self.dependencies = Dependencies(self)
@@ -835,6 +838,57 @@ class DevelopmentService:
         with _preview_errors():
             return await self.preview_app.issue_bootstrap(preview_id, actor)
 
+    async def latest_ready_preview(
+        self, actor: PrincipalContext, project_id: str,
+    ) -> PreviewHandle:
+        """Resolve the newest currently-ready authorized preview for a project."""
+        from krim_agent.storage.preview_models import preview_records
+
+        selected = self.require_previews()
+        await self.sandbox.project(actor, project_id)
+        async with self.store.lock, self.store.engine.connect() as conn:
+            preview_ids = list(
+                await conn.scalars(
+                    select(preview_records.c.preview_id)
+                    .where(
+                        preview_records.c.project_id == project_id,
+                        preview_records.c.owner_id == actor.principal_id,
+                        preview_records.c.state.in_(("ready", "starting", "registered")),
+                    )
+                    .order_by(
+                        preview_records.c.created_at.desc(),
+                        preview_records.c.updated_at.desc(),
+                    )
+                    .limit(20)
+                )
+            )
+        for preview_id in preview_ids:
+            try:
+                with _preview_errors():
+                    record = await selected.check(str(preview_id), actor, action="open")
+            except ServiceError as error:
+                if error.code in {
+                    "not_found",
+                    "preview_inactive",
+                    "preview_not_ready",
+                    "preview_unavailable",
+                    "preview_route_invalidated",
+                    "preview_route_unavailable",
+                }:
+                    continue
+                raise
+            if record.handle.state == "ready":
+                return record.handle
+        raise ServiceError("not_found", 404)
+
+    async def open_latest_preview(
+        self, actor: PrincipalContext, project_id: str,
+    ) -> tuple[PreviewHandle, Bootstrap]:
+        """Issue a fresh one-time bootstrap ticket for the project's latest ready preview."""
+        handle = await self.latest_ready_preview(actor, project_id)
+        bootstrap = await self.open_preview(actor, handle.preview_id)
+        return handle, bootstrap
+
     async def stop_preview(self, actor: PrincipalContext, preview_id: str) -> PreviewHandle:
         selected = self.require_previews()
         with _preview_errors():
@@ -934,8 +988,12 @@ class DevelopmentService:
             registered = await self.repositories.environments.register(record)
         if (self.configuration.resource_policy == "unlimited"
                 and registered.resource_policy != "unlimited"):
-            return await self.environments.migrate_to_unlimited(registered.environment)
-        return await self.environments.start(registered.environment)
+            result = await self.environments.migrate_to_unlimited(registered.environment)
+        else:
+            result = await self.environments.start(registered.environment)
+        if self.default_standard_dependencies:
+            await self.dependency_settings.ensure_default_standard(actor, project_id)
+        return result
 
     async def grant_project(
         self,
@@ -2034,9 +2092,11 @@ class DevelopmentService:
              "Host artifact-action removal with an exact file hash. "
              "Reserved for a verified workspace action; unavailable to ordinary model calls."),
             ("edit", EditInput, "write", "Replace exact text in a UTF-8 file using expected_sha256 "
-             "from read. old_string must match once unless replace_all=true. "
-             "Returns ok and new sha256. For pending/unknown, read the original process output "
-             "and target before retrying. Version conflicts do not overwrite the file."),
+             "from read. Provide either (old_string + new_string) for one edit, or edits=[...] "
+             "to apply multiple ordered replacements atomically in a single call. For whole-file "
+             "commenting or major rewrites, prefer one write(expected_sha256=...) instead of many "
+             "tiny edits. Returns ok and new sha256. For pending/unknown, read the original "
+             "process output and target before retrying. Version conflicts never overwrite."),
         ]
         if self.previews is not None:
             specs.extend([

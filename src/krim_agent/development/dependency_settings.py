@@ -52,7 +52,45 @@ class DependencySettings:
         self.service = service
         self._updates: dict[str, asyncio.Lock] = {}
 
-    async def read(self, actor: PrincipalContext, project_id: str) -> dict[str, Any]:
+    async def ensure_default_standard(
+        self, actor: PrincipalContext, project_id: str,
+    ) -> bool:
+        """Enable standard read-only package sources (PyPI/npm) once for unconfigured projects."""
+        service = self.service
+        if not getattr(service, "default_standard_dependencies", False) or service.store.readonly:
+            return False
+        service.identities.validate(actor)
+        try:
+            project = await service.sandbox.project(actor, project_id, write=True)
+            actor.owns(project["workspace_id"], project["principal_id"], write=True, approve=True)
+        except ServiceError:
+            return False
+        async with service.store.lock, service.store.engine.connect() as conn:
+            existing = await conn.scalar(select(settings.c.revision).where(
+                settings.c.project_id == project_id,
+            ))
+        if existing is not None:
+            return False
+        try:
+            await self.configure(
+                actor,
+                project_id,
+                DependencySettingsInput(
+                    request_key=f"standalone-default-{project_id[:64]}",
+                    expected_revision=0,
+                    mode="standard",
+                    duration_days=7,
+                ),
+            )
+            return True
+        except ServiceError as error:
+            if error.code in {"revision_conflict", "key_conflict"}:
+                return True
+            raise
+
+    async def read(
+        self, actor: PrincipalContext, project_id: str, *, _allow_default: bool = True,
+    ) -> dict[str, Any]:
         service = self.service
         service.identities.validate(actor)
         project = await service.sandbox.project(actor, project_id)
@@ -67,6 +105,21 @@ class DependencySettings:
                 records.c.project_id == project_id, records.c.kind == "network",
                 records.c.resource_id == (document or {}).get("policy_id", POLICY_ID),
             ))
+        can_manage = False
+        try:
+            actor.owns(access.workspace_id, access.owner_id, write=True, approve=True)
+            can_manage = access.access == "write"
+        except ServiceError:
+            pass
+        if (
+            _allow_default
+            and document is None
+            and can_manage
+            and getattr(service, "default_standard_dependencies", False)
+            and not service.store.readonly
+        ):
+            if await self.ensure_default_standard(actor, project_id):
+                return await self.read(actor, project_id, _allow_default=False)
         value = document or {"mode": "unconfigured", "revision": 0, "hosts": [],
                              "expires_at": None, "policy_id": None}
         status = value["mode"]
@@ -80,12 +133,6 @@ class DependencySettings:
                 status = "changed"
             else:
                 status = "ready"
-        can_manage = False
-        try:
-            actor.owns(access.workspace_id, access.owner_id, write=True, approve=True)
-            can_manage = access.access == "write"
-        except ServiceError:
-            pass
         service.identities.validate(actor)
         return {**value, "project_id": project_id, "status": status,
                 "actor_id": actor.principal_id, "actor_generation": actor.generation,

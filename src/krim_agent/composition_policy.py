@@ -12,6 +12,7 @@ from krim_agent.contracts import ServiceError
 from krim_agent.execution_environments.resolver import ExecutionEnvironmentResolver, project_tool
 from krim_agent.interaction import InteractionService
 from krim_agent.project_access.auto_review import AutoReviewer
+from krim_agent.providers.openai_compatible import OpenAICompatibleProvider
 from krim_agent.runtime.collaboration_resource_host import CollaborationResourceHost
 from krim_agent.runtime.run_tools import RunTools, open_run_tools
 from krim_agent.runtime.service import RunBinding, RunService
@@ -155,6 +156,32 @@ async def evaluate_execution_policy(
     )
 
 
+# Low-frequency tools deferred to on-demand ``tool_search`` activation when
+# ``Settings.slim_core_tools`` is enabled for standalone code sessions.
+_STANDALONE_DEFERRED_TOOLS = frozenset({
+    "spawn_agent",
+    "send_message",
+    "wait_agent",
+    "list_agents",
+    "interrupt_agent",
+    "close_agent",
+    "plan_read",
+    "plan_update",
+    "enter_plan_mode",
+    "exit_plan_mode",
+    "goal_status",
+    "goal_update",
+    "compact_context",
+})
+_STANDALONE_DEFERRED_PREFIXES = ("memory_", "git_", "team_", "mcp_", "collab_")
+
+
+def _is_standalone_core_tool(spec: ToolSpec) -> bool:
+    if spec.name == "remove" or spec.name in _STANDALONE_DEFERRED_TOOLS:
+        return False
+    return not spec.name.startswith(_STANDALONE_DEFERRED_PREFIXES)
+
+
 def build_run_tool_factory(
     *,
     store: SQLiteStore,
@@ -239,6 +266,27 @@ def build_run_tool_factory(
                 allow_projectless_decision=True,
             )
 
+        application = get_application()
+        slim_code_session = False
+        if (
+            application is not None
+            and application.settings.slim_core_tools
+            and child_profile is None
+        ):
+            from krim_agent.storage.models import sessions
+            from krim_agent.storage.session_origins import code_sessions
+
+            async def _is_code_session(conn: Any) -> bool:
+                found = await conn.scalar(
+                    select(sessions.c.id).where(
+                        sessions.c.id == scope.session_id,
+                        code_sessions(store.schema_version),
+                    )
+                )
+                return found is not None
+
+            slim_code_session = await store.work_read(_is_code_session)
+
         runtime = await open_run_tools(
             base,
             scope=scope,
@@ -249,6 +297,7 @@ def build_run_tool_factory(
             media_sink=media.media_sink,
             deny=excluded,
             effect_scope=resources.effect_scope if resources is not None else None,
+            initial_filter=_is_standalone_core_tool if slim_code_session else None,
         )
         state["runtime"] = runtime
         runtime.visible = frozenset(
@@ -258,9 +307,29 @@ def build_run_tool_factory(
             runtime.visible = frozenset(
                 spec.name
                 for spec, _ in runtime.executor.registry._frozen
-                if not project_tool(spec)
+                if spec.name != "remove" and not project_tool(spec)
             )
-        application = get_application()
+        if slim_code_session:
+            runtime.visible = frozenset(
+                name for name in runtime.visible if not name.startswith("collab_")
+            )
+        # Never advertise view_image when the active model/development config cannot accept images.
+        snapshot = await store.snapshot(scope.run_id)
+        active_binding = await service._binding_for_run(snapshot)
+        active_provider = active_binding.loop.provider if active_binding is not None else None
+        if (
+            isinstance(active_provider, OpenAICompatibleProvider)
+            and not active_provider.config.allow_images
+        ) or (
+            application is not None
+            and application.development is not None
+            and not application.development.configuration.model_images
+            and not (
+                isinstance(active_provider, OpenAICompatibleProvider)
+                and active_provider.config.allow_images
+            )
+        ):
+            runtime.visible = runtime.visible - {"view_image"}
         collaboration = application.collaboration if application is not None else None
         if collaboration is not None and collaboration.execution is not None:
             ceiling = await collaboration.execution.visible_tool_names(

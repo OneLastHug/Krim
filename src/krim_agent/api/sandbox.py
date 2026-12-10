@@ -102,10 +102,32 @@ def mount_sandbox(app: FastAPI) -> None:
         path: str = Query(default=".", max_length=512),
         limit: int = Query(default=100, ge=1, le=100),
         offset: int = Query(default=0, ge=0),
+        include_internal: bool = Query(default=False),
     ) -> Any:
-        return await _service(request).directory(
+        result = await _service(request).directory(
             principal(request), project_id, path=path, limit=limit, offset=offset
         )
+        if not include_internal and not path.startswith(".krim"):
+            from krim_agent.workspace_isolation.paths import is_skipped_baseline_entry
+
+            entries = result.get("entries")
+            if isinstance(entries, list):
+                filtered = [
+                    entry for entry in entries
+                    if not (
+                        isinstance(entry, dict)
+                        and isinstance(entry.get("name"), str)
+                        and is_skipped_baseline_entry(entry["name"])
+                    )
+                ]
+                removed = len(entries) - len(filtered)
+                if removed:
+                    result = {
+                        **result,
+                        "entries": filtered,
+                        "total": max(0, int(result.get("total", len(filtered))) - removed),
+                    }
+        return result
 
     @router.get("/v2/me/sandbox/projects/{project_id}/search")
     async def search_files(

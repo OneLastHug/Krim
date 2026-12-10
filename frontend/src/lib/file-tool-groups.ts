@@ -43,6 +43,10 @@ export function fileChangeCount(tool: ToolPresentation): FileChangeCount | null 
 export function groupFileTools(items: TurnPresentation[]): GroupedPresentation[] {
   const grouped: GroupedPresentation[] = [];
   for (const item of items) {
+    // 忽略纯空白的中间文本占位，避免同一文件的连续修改被拆成多行。
+    if (item.type === "assistant" && !item.partial && item.text.trim().length === 0) {
+      continue;
+    }
     const path = item.type === "tool" ? fileToolPath(item) : null;
     const pendingTarget = item.type === "tool" && isFileChangeToolName(item.name) &&
       item.preview?.path === null && !item.approval;

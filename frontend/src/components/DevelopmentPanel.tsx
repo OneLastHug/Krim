@@ -12,7 +12,7 @@ import {
 import { fetchDirectory, fetchFileBytes, fetchProjectsPage, useDevelopment, type DevelopmentState } from "../hooks/use-development.ts";
 import type { SessionState } from "../hooks/use-session.ts";
 import { useSessionCompaction } from "../hooks/use-session-compaction";
-import { request } from "../api.ts";
+import { request, RequestError } from "../api.ts";
 import { parsePreviewBootstrap, PREVIEW_FRAME_SANDBOX, previewTargetName, registeredPreviews } from "../lib/development-previews";
 import { displayToolName } from "../lib/tool-names";
 import { modeLabels } from "../lib/execution-policy";
@@ -305,9 +305,14 @@ export function DevelopmentPanel({ chat, apiKey, active, fence, development, dar
           <EnvRow icon={Terminal} label="Linux 容器" value={projectId ? environmentRowLabel(environmentState) : "未准备"}
             state={projectId ? environmentState : null} onClick={() => setDialog({ kind: "environment" })} />
           <EnvRow icon={Folder} label="项目" value={dev.project?.title ?? "选择项目"} title={dev.project?.title} onClick={() => setDialog({ kind: "project" })} />
-          <EnvRow icon={Shield} label="执行策略" value={chat.execution?.policy ? `${chat.execution.policy.project_access === "read" ? "只读 · " : ""}${modeLabels[chat.execution.policy.mode]}` : chat.execution?.loading ? "读取中" : "未提供"} onClick={() => void chat.execution?.openProject()} />
-          <EnvRow icon={KeyRound} label="Secrets 密钥" value={!projectId ? "未绑定" : Array.isArray(dev.secretRefs) ? `${dev.secretRefs.length} 项已配置` : "读取中"} onClick={() => setDialog(projectId ? { kind: "secrets" } : { kind: "project" })} />
-          <EnvRow icon={Cpu} label="MCP 连接" value={dev.connections === null ? "未提供" : `${dev.connections.length} 个连接`} onClick={() => setDialog({ kind: "connections" })} />
+          <details className="g-detail">
+            <summary><ChevronRight aria-hidden="true" />更多配置</summary>
+            <div className="g-environment-body">
+              <EnvRow icon={Shield} label="执行策略" value={chat.execution?.policy ? `${chat.execution.policy.project_access === "read" ? "只读 · " : ""}${modeLabels[chat.execution.policy.mode]}` : chat.execution?.loading ? "读取中" : "未提供"} onClick={() => void chat.execution?.openProject()} />
+              <EnvRow icon={KeyRound} label="Secrets 密钥" value={!projectId ? "未绑定" : Array.isArray(dev.secretRefs) ? `${dev.secretRefs.length} 项已配置` : "读取中"} onClick={() => setDialog(projectId ? { kind: "secrets" } : { kind: "project" })} />
+              <EnvRow icon={Cpu} label="MCP 连接" value={dev.connections === null ? "未提供" : `${dev.connections.length} 个连接`} onClick={() => setDialog({ kind: "connections" })} />
+            </div>
+          </details>
         </div>
       </section>
       <section className="g-info-section context">
@@ -519,12 +524,39 @@ function BrowserView({ chat, apiKey, projectId, environmentState, onOpenEnvironm
     if (tab) tab.opener = null;
     setBusy(true); setError("");
     try {
-      const bootstrap = parsePreviewBootstrap(await request(`/api/development/previews/${encodeURIComponent(id)}/open`, apiKey, {}));
+      let raw: unknown;
+      try {
+        raw = await request(`/api/development/previews/${encodeURIComponent(id)}/open`, apiKey, {});
+      } catch (firstError) {
+        if (projectId && firstError instanceof RequestError && (firstError.status === 410 || firstError.status === 404)) {
+          raw = await request(`/api/development/projects/${encodeURIComponent(projectId)}/preview/latest/open`, apiKey, {});
+        } else {
+          throw firstError;
+        }
+      }
+      const bootstrap = parsePreviewBootstrap(raw);
       if (!alive.current) { tab?.close(); return; }
       if (mode === "auto" && bootstrap.allow_embedding) { tab?.close(); setLoadingFrame(name); setFrame({ name, action: bootstrap.action, ticket: bootstrap.ticket }); }
       else if (tab) submitBootstrap(bootstrap, windowName);
       else setError("请允许打开项目预览窗口");
     } catch { tab?.close(); if (alive.current) setError("预览打开未完成，请检查环境、授权或预览状态"); }
+    finally { if (alive.current) setBusy(false); }
+  }
+  async function openLatestPreview(mode: "auto" | "window") {
+    if (busy || !chat.ready || !projectId) return;
+    const name = previewTargetName(), windowName = name + "-window", tab = window.open("about:blank", windowName);
+    if (!tab && mode === "window") { setError("请允许打开项目预览窗口"); return; }
+    if (tab) tab.opener = null;
+    setBusy(true); setError("");
+    try {
+      const bootstrap = parsePreviewBootstrap(
+        await request(`/api/development/projects/${encodeURIComponent(projectId)}/preview/latest/open`, apiKey, {}),
+      );
+      if (!alive.current) { tab?.close(); return; }
+      if (mode === "auto" && bootstrap.allow_embedding) { tab?.close(); setLoadingFrame(name); setFrame({ name, action: bootstrap.action, ticket: bootstrap.ticket }); }
+      else if (tab) submitBootstrap(bootstrap, windowName);
+      else setError("请允许打开项目预览窗口");
+    } catch { tab?.close(); if (alive.current) setError("当前没有就绪的预览服务，请先在对话中启动预览"); }
     finally { if (alive.current) setBusy(false); }
   }
   // A one-use ticket travels only in the POST body to the authenticated API's
@@ -546,7 +578,12 @@ function BrowserView({ chat, apiKey, projectId, environmentState, onOpenEnvironm
     </span></div>)}
     {error && <p role="status">{error}</p>}
     {loadingFrame && <p role="status">正在加载预览…</p>}
-    <div className="g-inline-actions"><Button variant="outline" size="sm" onClick={onOpenEnvironment}>项目环境</Button></div>
+    <div className="g-inline-actions">
+      {!previews.length && projectId && environmentState === "ready" && (
+        <Button variant="outline" size="sm" disabled={busy} onClick={() => void openLatestPreview("auto")}>打开预览</Button>
+      )}
+      <Button variant="outline" size="sm" onClick={onOpenEnvironment}>项目环境</Button>
+    </div>
     {frame && <iframe key={frame.name} name={frame.name} title="浏览器预览" sandbox={PREVIEW_FRAME_SANDBOX} onLoad={event => frameLoaded(event.currentTarget)} />}
   </div>;
 }

@@ -65,6 +65,10 @@ class Settings(BaseModel):
     context_counter: Literal["approx-utf8/1"] = "approx-utf8/1"
     history_compaction: bool = True
     development_history_compaction: bool = True
+    deployment_mode: Literal["standalone", "multi_tenant"] = "multi_tenant"
+    auto_prepare_development: bool = False
+    default_standard_dependencies: bool = False
+    slim_core_tools: bool = False
 
     @field_validator("gateway_display_name")
     @classmethod
@@ -108,5 +112,9 @@ SESSION_FIELDS = frozenset(
         "context_counter",
         "history_compaction",
         "development_history_compaction",
+        "deployment_mode",
+        "auto_prepare_development",
+        "default_standard_dependencies",
+        "slim_core_tools",
     }
 )

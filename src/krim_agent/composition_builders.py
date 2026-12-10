@@ -77,20 +77,47 @@ if TYPE_CHECKING:
 DEVELOPMENT_SYSTEM_PROMPT = (
     "你是Krim开发Agent。在已授权项目中使用Shell和文件工具完成任务。"
     "自行计划、开发、运行测试并根据失败修复。"
+    "读写与检索项目文件优先使用read/list/find/search/write/edit，无需先跑rg或mkdir。"
+    "同一文件有多处修改时，优先在单次edit中传edits列表批量原子替换；"
+    "若需为整文件补注释或大面积改写，直接用单次write(expected_sha256=...)整文件写入，避免拆成多次零碎edit。"
     "检查实际退出码、日志与测试；只有用户明确要求的服务使用project_service。"
     "需要安装依赖时先查询dependency_capabilities，再用prepare_dependencies准备，"
     "通过dependency_status核实后继续构建和测试。项目已批准的下载由宿主自动绑定，"
-    "不需要用户输入download_policy；不得猜测或扩大授权。Python使用项目.venv解释器。"
+    "不需要用户输入download_policy；不得猜测或扩大授权。"
+    "仅在安装或运行第三方Python依赖时使用项目.venv解释器；纯标准库脚本可直接用python3运行。"
     "启动用户要求持续使用的预览服务时，使用project_service，"
     "省略timeout_seconds或设为null；wait_seconds仅控制等待启动返回，"
     "timeout_seconds是到期终止整个服务的总寿命，不可混用。"
     "用户明确要求限时服务或使用secret_refs时保留所需的有限寿命，不能擅自移除。"
-    "项目服务启动后注册预览并核实preview_status就绪，使用浏览器工具验证实际交互；"
-    "预览失败时检查原进程和日志，根据返回事实恢复，不能把结果未知当成可用。"
-    "让用户通过产品的打开预览按钮访问；access_path是POST接口，不能当公开链接。"
-    "截图工具返回的是产物引用，只有宿主附加图片后才能声称看到了图片。"
     "用户要求Git提交或推送时，只操作明确授权的仓库和ref。"
 )
+
+
+def build_development_system_prompt(
+    *,
+    has_browser: bool,
+    has_previews: bool,
+    slim_core_tools: bool,
+) -> str:
+    """Assemble the development system prompt dynamically from real host capabilities."""
+    parts = [DEVELOPMENT_SYSTEM_PROMPT]
+    if has_previews:
+        parts.append(
+            "项目服务启动后注册预览并核实preview_status就绪；"
+            "预览失败时检查原进程和日志，根据返回事实恢复，不能把结果未知当成可用。"
+            "让用户通过产品的打开预览按钮访问；access_path是POST接口，不能当公开链接。"
+        )
+    if has_browser:
+        parts.append(
+            "可使用浏览器工具验证实际交互；"
+            "截图工具返回的是产物引用，只有宿主附加图片后才能声称看到了图片。"
+        )
+    if slim_core_tools:
+        parts.append(
+            "需要子代理协作、计划/目标管理、记忆或Git等进阶工具时，"
+            "可通过tool_search按需检索并激活。"
+        )
+    return "".join(parts)
 
 
 async def settled_close(close_fn: Callable[[], Awaitable[Any]]) -> None:
@@ -288,7 +315,12 @@ async def build_development_runtime(
         raise ServiceError("sandbox_config_invalid", 422)
     await asyncio.to_thread(DevelopmentService.prepare_private, development_configuration)
     development = DevelopmentService(
-        store, identities, sandbox_service, development_configuration, vault=personal_mcp_vault,
+        store,
+        identities,
+        sandbox_service,
+        development_configuration,
+        vault=personal_mcp_vault,
+        default_standard_dependencies=config.default_standard_dependencies,
     )
     stack.push_async_callback(settled_close, development.close)
     if (
@@ -305,7 +337,11 @@ async def build_development_runtime(
             "target_version": "development/1",
             "run_timeout": config.run_timeout,
             "tool_timeout": config.tool_timeout,
-            "system_prompt": DEVELOPMENT_SYSTEM_PROMPT,
+            "system_prompt": build_development_system_prompt(
+                has_browser=development.browsers is not None,
+                has_previews=development.previews is not None,
+                slim_core_tools=config.slim_core_tools,
+            ),
         }
     )
 

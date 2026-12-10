@@ -1,10 +1,21 @@
 schema_version: 1
+# Deployment preset:
+# - standalone: local-first coding agent preset (auto-prepares dev environments,
+#   enables read-only PyPI/npm standard dependency sources by default, and slims
+#   the default code-session tool catalog while keeping all isolation boundaries).
+# - multi_tenant: strict multi-tenant preset (requires explicit prepare & network
+#   configuration per project; zero kernel changes needed to switch).
+deployment_mode: standalone
 model: null
 collaboration:
   enabled: true
   channels_enabled: false
 execution:
   parallelism: 8
+  # Optional overrides for deployment_mode preset (null inherits preset default):
+  # auto_prepare_development: null
+  # default_standard_dependencies: null
+  # slim_core_tools: null
   goal_continuation:
     version: goal-continuation-policy/1
     identical_no_progress_limit: 2
@@ -12,6 +23,8 @@ execution:
     repeated_failure_limit: 2
 environment:
   sandbox: null
+  # Recommended standalone development container sizing when enabled:
+  # cpu_cores: 2, memory_bytes: 2147483648 (2 GiB), pids_limit: 256
   development: null
 tools:
   personal_mcp_key_file: null

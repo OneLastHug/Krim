@@ -26,6 +26,7 @@ CHUNK = 65536
 STAGING = ".krim-file-staging"
 STAT_TEXT_LIMIT = 1 << 20
 STAT_WORK_LIMIT = 5_000_000
+MULTI_EDIT_MAX_BYTES = 16 * 1024 * 1024
 
 
 def _lines(text: str) -> list[str]:
@@ -131,6 +132,48 @@ def transformed(
         raise FileRejected("text_not_unique")
 
 
+def transformed_batch(
+    source: BinaryIO, edits: list[dict[str, Any]], original_hash: Digest,
+) -> tuple[bytes, int]:
+    """Apply an ordered list of exact UTF-8 replacements atomically."""
+    if not edits or len(edits) > 64:
+        raise FileRejected("invalid_input")
+    decoder = codecs.getincrementaldecoder("utf-8")("strict")
+    chunks: list[bytes] = []
+    total_bytes = 0
+    while True:
+        chunk = source.read(CHUNK)
+        original_hash.update(chunk)
+        decoder.decode(chunk, final=not chunk)
+        if not chunk:
+            break
+        total_bytes += len(chunk)
+        if total_bytes > MULTI_EDIT_MAX_BYTES:
+            raise FileRejected("invalid_input")
+        chunks.append(chunk)
+    content = b"".join(chunks)
+    total_replacements = 0
+    for hunk in edits:
+        if not isinstance(hunk, dict):
+            raise FileRejected("invalid_input")
+        old_raw = hunk.get("old_string")
+        new_raw = hunk.get("new_string")
+        if not isinstance(old_raw, str) or not isinstance(new_raw, str):
+            raise FileRejected("invalid_input")
+        old = old_raw.encode("utf-8")
+        new = new_raw.encode("utf-8")
+        if not old or old == new:
+            raise FileRejected("invalid_input")
+        occurrences = content.count(old)
+        if not occurrences:
+            raise FileRejected("text_not_found")
+        if occurrences != 1 and not bool(hunk.get("replace_all", False)):
+            raise FileRejected("text_not_unique")
+        content = content.replace(old, new)
+        total_replacements += occurrences
+    return content, total_replacements
+
+
 def mutate(root: str, request: dict[str, Any]) -> dict[str, str | int | bool | None]:
     names = parts(request["path"])
     if request["operation"] not in {"write", "edit", "remove"}:
@@ -222,7 +265,7 @@ def mutate(root: str, request: dict[str, Any]) -> dict[str, str | int | bool | N
         # Line statistics compare the exact bytes this mutation swaps, read
         # under the same lock; None means the comparison itself is unbounded.
         before_text = "" if original is None else None
-        if original is not None and original.st_size <= STAT_TEXT_LIMIT:
+        if original is not None and original_fd is not None and original.st_size <= STAT_TEXT_LIMIT:
             try:
                 with os.fdopen(os.dup(original_fd), "rb") as reader:
                     before_text = reader.read(STAT_TEXT_LIMIT).decode("utf-8")
@@ -245,16 +288,29 @@ def mutate(root: str, request: dict[str, Any]) -> dict[str, str | int | bool | N
                 if request["operation"] == "edit":
                     if original_fd is None:
                         raise FileRejected("source_changed")
+                    batch_edits = request.get("edits")
                     with os.fdopen(os.dup(original_fd), "rb") as source:
-                        for data, replacements in transformed(source, request, original_hash):
-                            stream.write(data)
-                            updated_hash.update(data)
-                            size += len(data)
-                            count += replacements
-                            if compare is not None:
-                                compare.append(data)
-                                if size > STAT_TEXT_LIMIT:
-                                    compare = None  # expansion beyond budget: stop retaining
+                        if isinstance(batch_edits, list) and batch_edits:
+                            updated, count = transformed_batch(source, batch_edits, original_hash)
+                            for start in range(0, len(updated), CHUNK):
+                                piece = updated[start:start + CHUNK]
+                                stream.write(piece)
+                                updated_hash.update(piece)
+                                size += len(piece)
+                                if compare is not None:
+                                    compare.append(piece)
+                                    if size > STAT_TEXT_LIMIT:
+                                        compare = None
+                        else:
+                            for data, replacements in transformed(source, request, original_hash):
+                                stream.write(data)
+                                updated_hash.update(data)
+                                size += len(data)
+                                count += replacements
+                                if compare is not None:
+                                    compare.append(data)
+                                    if size > STAT_TEXT_LIMIT:
+                                        compare = None  # expansion beyond budget: stop retaining
                 else:
                     if original_fd is not None:
                         with os.fdopen(os.dup(original_fd), "rb") as source:
@@ -276,12 +332,13 @@ def mutate(root: str, request: dict[str, Any]) -> dict[str, str | int | bool | N
             os.fsync(fd)
         finally:
             os.close(fd)
+        latest: os.stat_result | None
         try:
-            current = os.stat(names[-1], dir_fd=parent, follow_symlinks=False)
+            latest = os.stat(names[-1], dir_fd=parent, follow_symlinks=False)
         except FileNotFoundError:
-            current = None
-        if (original is None) != (current is None) or (
-            original is not None and current is not None and identity(original) != identity(current)
+            latest = None
+        if (original is None) != (latest is None) or (
+            original is not None and latest is not None and identity(original) != identity(latest)
         ):
             raise FileRejected("source_changed")
         if original is None:
@@ -296,11 +353,13 @@ def mutate(root: str, request: dict[str, Any]) -> dict[str, str | int | bool | N
         # Statistics never affect the committed mutation outcome: any failure
         # to compare leaves the fields unset instead of estimating.
         added = removed = None
-        if before_text is not None and size <= STAT_TEXT_LIMIT:
+        if before_text is not None and size <= STAT_TEXT_LIMIT and (
+            request["operation"] == "write" or compare is not None
+        ):
             try:
                 after_text = (
                     request["content"] if request["operation"] == "write"
-                    else b"".join(compare).decode("utf-8")
+                    else b"".join(compare or ()).decode("utf-8")
                 )
                 delta = line_delta(before_text, after_text)
             except (UnicodeDecodeError, MemoryError, RecursionError):

@@ -104,6 +104,9 @@ class ExecutionConfiguration(StrictModel):
     context_pruning_min_bytes: int = Field(default=2048, ge=256)
     context_counter: str = "approx-utf8/1"
     history_compaction: bool = True
+    auto_prepare_development: bool | None = None
+    default_standard_dependencies: bool | None = None
+    slim_core_tools: bool | None = None
     goal_continuation: GoalContinuationConfiguration = Field(
         default_factory=GoalContinuationConfiguration
     )
@@ -262,6 +265,7 @@ class ConfigurationError(ServiceError):
 
 class _RootConfiguration(StrictModel):
     schema_version: int = Field(default=1, ge=1, le=1)
+    deployment_mode: Literal["standalone", "multi_tenant"] = "standalone"
     model: ModelConfiguration | None = None
     execution: ExecutionConfiguration = Field(default_factory=ExecutionConfiguration)
     environment: EnvironmentConfiguration = Field(default_factory=EnvironmentConfiguration)
@@ -630,6 +634,22 @@ def load_configuration(
         access_key = _resolve_secret(root.access.api_key, environment) or SecretStr("")
         tools = _parse_tools(root.tools, environment)
         execution = root.execution
+        standalone_preset = root.deployment_mode == "standalone"
+        auto_prepare_development = (
+            execution.auto_prepare_development
+            if execution.auto_prepare_development is not None
+            else standalone_preset
+        )
+        default_standard_dependencies = (
+            execution.default_standard_dependencies
+            if execution.default_standard_dependencies is not None
+            else standalone_preset
+        )
+        slim_core_tools = (
+            execution.slim_core_tools
+            if execution.slim_core_tools is not None
+            else standalone_preset
+        )
         settings = Settings(
             database=root.storage.database,
             provider="http",
@@ -668,6 +688,10 @@ def load_configuration(
             context_counter=execution.context_counter,
             history_compaction=execution.history_compaction,
             development_history_compaction=execution.history_compaction,
+            deployment_mode=root.deployment_mode,
+            auto_prepare_development=auto_prepare_development,
+            default_standard_dependencies=default_standard_dependencies,
+            slim_core_tools=slim_core_tools,
         )
 
         observability_pricing: PricingTable | None = None
@@ -702,6 +726,7 @@ def load_configuration(
         # also preserves exactly the explicit references used by the snapshot.
         snapshot = {
             "schema_version": root.schema_version,
+            "deployment_mode": root.deployment_mode,
             "model": root.model.model_dump(mode="json") if root.model is not None else None,
             "models": {name: route.model_dump(mode="json") for name, route in root.models.items()},
             "subagents": root.subagents.model_dump(mode="json"),

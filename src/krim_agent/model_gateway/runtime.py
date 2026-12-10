@@ -30,6 +30,7 @@ from .service import ModelGatewayService
 
 _MARKER_KEY = "model_gateway"
 DEFAULT_MAX_CACHED_BINDINGS = 64
+ALLOWED_REASONING_EFFORTS = frozenset({"low", "medium", "high", "xhigh"})
 
 # 自定义模型不得绕过宿主对 base provider 的传输/安全上限：这些字段按
 # "更严者生效"继承 base 配置（None 表示该维不设应用层硬限，不放大）。
@@ -97,26 +98,52 @@ def frozen_gateway_marker(
     return dict(marker) if isinstance(marker, Mapping) else None
 
 
+def _validate_reasoning_effort(value: str | None) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or value not in ALLOWED_REASONING_EFFORTS:
+        raise ServiceError("invalid_input", 422)
+    return value
+
+
 def _marker_value(
-    principal_id: str, revision: int, selection: GatewaySelection
+    principal_id: str,
+    revision: int,
+    selection: GatewaySelection,
+    *,
+    reasoning_effort: str | None = None,
 ) -> dict[str, JsonValue]:
     """深冻结成纯 JSON 值，保证 descriptor 与 identity 逐字节稳定。"""
+    payload: dict[str, Any] = {
+        "principal_id": principal_id,
+        "revision": revision,
+        "selection": selection.model_dump(mode="json"),
+    }
+    if reasoning_effort is not None:
+        payload["reasoning_effort"] = reasoning_effort
+    return cast(dict[str, JsonValue], parse_json(encoded(payload)))
+
+
+def _host_override_marker(
+    principal_id: str, reasoning_effort: str,
+) -> dict[str, JsonValue]:
     return cast(
         dict[str, JsonValue],
         parse_json(encoded({
+            "kind": "host_override",
             "principal_id": principal_id,
-            "revision": revision,
-            "selection": selection.model_dump(mode="json"),
+            "reasoning_effort": reasoning_effort,
         })),
     )
 
 
 def _marker_parts(
     marker: Mapping[str, Any],
-) -> tuple[str, int, GatewaySelection]:
+) -> tuple[str, int, GatewaySelection, str | None]:
     principal_id = marker.get("principal_id")
     revision = marker.get("revision")
     raw = marker.get("selection")
+    effort = marker.get("reasoning_effort")
     if (
         not isinstance(principal_id, str)
         or not principal_id
@@ -125,13 +152,16 @@ def _marker_parts(
         or type(revision) is not int
         or revision < 1
         or not isinstance(raw, Mapping)
+        or (effort is not None and (
+            not isinstance(effort, str) or effort not in ALLOWED_REASONING_EFFORTS
+        ))
     ):
         raise ServiceError("facts_corrupt")
     try:
         selection = GatewaySelection.model_validate(dict(raw))
     except ValueError:
         raise ServiceError("facts_corrupt") from None
-    return principal_id, revision, selection
+    return principal_id, revision, selection, effort
 
 
 class GatewayRuntime:
@@ -208,6 +238,8 @@ class GatewayRuntime:
         principal_id: str,
         target_key: str,
         selection: GatewaySelection | Mapping[str, Any] | None,
+        *,
+        reasoning_effort: str | None = None,
     ) -> RunBinding:
         """会话创建选 binding：显式选择或账号默认走网关；无默认保持宿主目标。
 
@@ -215,6 +247,7 @@ class GatewayRuntime:
         只是模板：显式或默认网关选择照常按模板装配自定义绑定；两者皆无时
         维持 provider_not_configured（管理-only 旧行为）。
         """
+        effort = _validate_reasoning_effort(reasoning_effort)
         base = self._template(target_key)
         explicit = selection is not None
         if base is None:
@@ -232,7 +265,19 @@ class GatewayRuntime:
                     if unconfigured_host:
                         # model:null模板且无默认网关：维持宿主未配置语义。
                         raise
-                    return base  # 无默认选择：保留原有宿主绑定（不限provider类型）
+                    if effort is None:
+                        return base  # 无默认选择：保留原有宿主绑定（不限provider类型）
+                    if not isinstance(base.loop.provider, OpenAICompatibleProvider):
+                        raise ServiceError("provider_not_configured", 503) from None
+                    override_config = base.loop.provider.config.model_copy(
+                        update={"reasoning_effort": effort}
+                    )
+                    return await self._binding_with_marker(
+                        target_key,
+                        base,
+                        _host_override_marker(principal_id, effort),
+                        override_config,
+                    )
                 raise  # provider_config 等配置错误原样上报，不吞掉
         else:
             config, chosen, revision = await self.gateways.resolve(
@@ -242,7 +287,11 @@ class GatewayRuntime:
         # （无宿主上限，自定义配置独立生效）；其余非OpenAI宿主保持原拒绝边界。
         if not isinstance(base.loop.provider, OpenAICompatibleProvider) and not unconfigured_host:
             raise ServiceError("provider_not_configured", 503)
-        return await self._binding(target_key, base, principal_id, revision, chosen, config)
+        if effort is not None:
+            config = config.model_copy(update={"reasoning_effort": effort})
+        return await self._binding(
+            target_key, base, principal_id, revision, chosen, config, reasoning_effort=effort,
+        )
 
     async def for_target(
         self,
@@ -260,7 +309,41 @@ class GatewayRuntime:
             if binding is None:
                 raise ServiceError("provider_not_configured", 503)
             return binding
-        principal_id, revision, selection = _marker_parts(marker)
+        if marker.get("kind") == "host_override":
+            principal_id = marker.get("principal_id")
+            effort = marker.get("reasoning_effort")
+            if (
+                not isinstance(principal_id, str)
+                or not principal_id
+                or len(principal_id) > 64
+                or not principal_id.isascii()
+                or not isinstance(effort, str)
+                or effort not in ALLOWED_REASONING_EFFORTS
+            ):
+                raise ServiceError("facts_corrupt")
+            if owner_id is not None and owner_id != principal_id:
+                raise ServiceError("permission_denied", 403)
+            expected = fingerprint(frozen_target)
+            cached_entry = self._by_descriptor.get(expected)
+            if cached_entry is not None:
+                marker_key, cached = cached_entry
+                if marker_key in self._by_marker:
+                    self._by_marker.move_to_end(marker_key)
+                return cached
+            base = self._template(target_key)
+            if base is None or not isinstance(base.loop.provider, OpenAICompatibleProvider):
+                raise ServiceError("provider_not_configured", 503)
+            override_config = base.loop.provider.config.model_copy(
+                update={"reasoning_effort": effort}
+            )
+            return await self._binding_with_marker(
+                target_key,
+                base,
+                _host_override_marker(principal_id, effort),
+                override_config,
+                expected=expected,
+            )
+        principal_id, revision, selection, effort = _marker_parts(marker)
         if owner_id is not None and owner_id != principal_id:
             raise ServiceError("permission_denied", 403)
         expected = fingerprint(frozen_target)
@@ -279,8 +362,17 @@ class GatewayRuntime:
         )
         if resolved_revision != revision or chosen != selection:
             raise ServiceError("facts_corrupt")
+        if effort is not None:
+            config = config.model_copy(update={"reasoning_effort": effort})
         return await self._binding(
-            target_key, base, principal_id, revision, chosen, config, expected=expected,
+            target_key,
+            base,
+            principal_id,
+            revision,
+            chosen,
+            config,
+            reasoning_effort=effort,
+            expected=expected,
         )
 
     async def _binding(
@@ -292,13 +384,29 @@ class GatewayRuntime:
         selection: GatewaySelection,
         config: OpenAICompatibleConfig,
         *,
+        reasoning_effort: str | None = None,
         expected: str | None = None,
     ) -> RunBinding:
         """构造带标记的 provider 与 binding；按 marker/descriptor 指纹缓存。"""
+        marker = _marker_value(
+            principal_id, revision, selection, reasoning_effort=reasoning_effort,
+        )
+        return await self._binding_with_marker(
+            target_key, base, marker, config, expected=expected,
+        )
+
+    async def _binding_with_marker(
+        self,
+        target_key: str,
+        base: RunBinding,
+        marker: dict[str, JsonValue],
+        config: OpenAICompatibleConfig,
+        *,
+        expected: str | None = None,
+    ) -> RunBinding:
         # model:null 模板的宿主 provider 无传输上限可继承：自定义配置独立生效。
         if isinstance(base.loop.provider, OpenAICompatibleProvider):
             config = _bounded_config(config, base.loop.provider.config)
-        marker = _marker_value(principal_id, revision, selection)
         marker_key = fingerprint({"target_key": target_key, "marker": marker})
         cached_entry = self._by_marker.get(marker_key)
         if cached_entry is not None:

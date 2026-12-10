@@ -59,8 +59,9 @@ export function AppSidebar({ collaboration, onAgent, onCode, active, apiKey = ""
   const [accountOpen, setAccountOpen] = useState(false), [settingsOpen, setSettingsOpen] = useState(false), [navigationOpen, setNavigationOpen] = useState(false), [future, setFuture] = useState("");
   const accountRef = useRef<HTMLButtonElement>(null), settingsRef = useRef<HTMLButtonElement>(null);
   const chatMode = active === "chat";
-  const identityLabel = identity ? accountName || "账号" : identityLoading ? "正在读取账号" : identityError ? "登录失效" : "未登录";
-  const connection = identity ? gatewayName || "正在读取接入" : identityLoading ? "读取账号" : identityError ? "请重新登录" : "未登录";
+  const invalidKey = Boolean(identityError && apiKey);
+  const identityLabel = identity ? accountName || "账号" : identityLoading ? "正在读取账号" : invalidKey ? "登录失效" : "未登录";
+  const connection = identity ? gatewayName || "正在读取接入" : identityLoading ? "读取账号" : invalidKey ? "请重新登录" : "未登录";
   const canCreate = !!chat?.ready && chat.canWrite;
 
   return <aside className={`app-sidebar ${className}`} aria-label="Krim Agent 工作区侧栏">

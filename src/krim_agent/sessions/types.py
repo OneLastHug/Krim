@@ -19,6 +19,7 @@ TargetKey = Literal[
     "demo", "target-v1", "target-v2", "target-bad", "target-http", "target-workspace",
     "target-development"
 ]
+ReasoningEffort = Literal["low", "medium", "high", "xhigh"]
 Key = str
 
 
@@ -38,6 +39,8 @@ class SessionCreate(StrictModel):
     # None 时使用账号默认选择，仍无默认则保持宿主目标。字段用 dict 入口，
     # 避免 sessions 与 model_gateway 包互相导入；形状由配置域解析时校验。
     model_selection: dict[str, JsonValue] | None = None
+    # 可选会话级推理深度覆盖（白名单 low/medium/high/xhigh）；None 沿用宿主或网关默认。
+    reasoning_effort: ReasoningEffort | None = None
 
     @field_validator("model_selection", mode="before")
     @classmethod
@@ -52,7 +55,7 @@ class SessionCreate(StrictModel):
         只是这次请求本身，环境变化不会改变同一请求键的含义。
         """
         document = super().model_dump(*args, **kwargs)
-        for optional in ("model_selection", "target_key", "environment"):
+        for optional in ("model_selection", "target_key", "environment", "reasoning_effort"):
             if document.get(optional) is None:
                 document.pop(optional, None)
         return document

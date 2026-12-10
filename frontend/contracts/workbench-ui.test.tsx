@@ -93,7 +93,7 @@ test("窄屏未登录时连接弹窗独立于侧栏挂载，跨断点保留输�
       : json({ error: { code: "unauthorized" } }, 401);
   };
   await mount();
-  await until(() => expect(host.textContent).toContain("密钥无效，请重新连接"));
+  await until(() => expect(host.textContent).toContain("请连接 Krim 服务"));
   expect(host.querySelector(".desktop-sidebar")).toBeNull();
   const connect = [...host.querySelectorAll<HTMLButtonElement>("button")].find(item => item.textContent?.trim() === "连接");
   expect(connect).toBeTruthy();

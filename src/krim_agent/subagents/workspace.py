@@ -43,6 +43,7 @@ from krim_agent.workspace_isolation.paths import (
     AGENT_ID_PATTERN,
     MANAGEMENT_ROOT,
     SKIP_DIRECTORIES,
+    is_skipped_baseline_entry,
     is_valid_managed_path,
     workspace_directory,
 )
@@ -234,8 +235,9 @@ async def _walk(
                     continue
                 name = str(entry.get("name", ""))
                 path = f"{child_prefix}{name}"
-                if name in SKIP_DIRECTORIES:
-                    # A linked worktree's .git is a file, not a directory.
+                if is_skipped_baseline_entry(name):
+                    # A linked worktree's .git is a file, not a directory;
+                    # skip managed namespaces and Python bytecode caches too.
                     continue
                 if entry.get("type") == "directory":
                     if path.count("/") >= limits.max_depth:

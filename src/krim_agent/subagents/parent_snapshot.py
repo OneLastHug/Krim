@@ -103,7 +103,8 @@ if target_fd is not None:
         raise ValueError("parent snapshot identity changed")
     print(json.dumps({**prepared, "reused": True, "copied": 0}))
     sys.exit(0)
-skip = {".git", ".krim", "node_modules", ".venv"}
+skip = {".git", ".krim", "node_modules", ".venv", "__pycache__", ".pytest_cache"}
+skip_suffixes = (".pyc", ".pyo")
 def regular(fd, name):
     handle = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
     info = os.fstat(handle)
@@ -118,7 +119,7 @@ def manifest(root):
         if depth > 256:
             raise ValueError("parent snapshot depth bound")
         for name in sorted(os.listdir(fd)):
-            if name in skip:
+            if name in skip or name.endswith(skip_suffixes):
                 continue
             if (any(ord(c)<32 for c in name) or "\\" in name or ":" in name
                     or name in {"", ".", ".."}):
