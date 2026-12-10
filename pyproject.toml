@@ -122,6 +122,8 @@ only-include = [
   "src/krim_agent/cli.py",
   "src/krim_agent/client.py",
   "src/krim_agent/composition.py",
+  "src/krim_agent/composition_builders.py",
+  "src/krim_agent/composition_policy.py",
   "src/krim_agent/config.py",
   "src/krim_agent/configuration.py",
   "src/krim_agent/config_migration.py",

@@ -29,7 +29,7 @@ jobs:
       - name: Install Python development dependencies
         run: uv sync --locked --python 3.12 --group dev --extra personal-mcp
       - name: Lint Python source with ruff
-        run: uv run --locked ruff check src/krim_agent tests/core/test_hardening_fixes.py tests/core/test_phase2_optimizations.py tests/core/test_observability_o0_and_eval_e0.py
+        run: uv run --locked ruff check src/krim_agent tests/core/test_hardening_fixes.py tests/core/test_phase2_optimizations.py tests/core/test_composition_refactor.py tests/core/test_observability_o0_and_eval_e0.py
       - name: Type-check hardened core modules with mypy
         run: >-
           uv run --locked mypy
@@ -43,6 +43,8 @@ jobs:
           src/krim_agent/api/web.py
           src/krim_agent/collaboration/channel_runtime.py
           src/krim_agent/composition.py
+          src/krim_agent/composition_builders.py
+          src/krim_agent/composition_policy.py
           src/krim_agent/dev_browser/host_bridge.py
           src/krim_agent/development/browser_worker.py
           src/krim_agent/development/configuration.py
@@ -70,6 +72,7 @@ jobs:
           uv run --locked python -m pytest -q
           tests/core/test_hardening_fixes.py
           tests/core/test_phase2_optimizations.py
+          tests/core/test_composition_refactor.py
           tests/core/test_observability_o0_and_eval_e0.py
           tests/core/test_model_gateway_settings.py
           tests/core/test_model_gateway_api.py::test_missing_vault_returns_specific_service_error_without_saving

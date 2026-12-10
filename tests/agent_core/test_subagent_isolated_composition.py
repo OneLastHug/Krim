@@ -211,6 +211,7 @@ async def _composed_run(
             invocation: Invocation,
             *,
             trusted_readonly_names: Any = frozenset(),
+            **_kwargs: Any,
         ) -> str:
             actual_scope.check()
             decisions.append((spec, invocation))
