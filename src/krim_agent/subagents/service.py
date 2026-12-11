@@ -757,6 +757,17 @@ class SubagentService:
         job.add_done_callback(finished)
         return job
 
+    async def _session_target(self, session_id: str) -> dict[str, JsonValue] | None:
+        from krim_agent.storage.models import sessions
+
+        async def read(conn: Any) -> dict[str, JsonValue] | None:
+            row = await conn.scalar(
+                select(sessions.c.target).where(sessions.c.id == session_id)
+            )
+            return cast(dict[str, JsonValue], row) if isinstance(row, dict) else None
+
+        return await self.store.work_read(read)
+
     async def _start(
         self,
         agent_id: str,
@@ -765,9 +776,35 @@ class SubagentService:
         registration: ProviderRegistration,
         tree: dict[str, Any],
     ) -> Any:
+        from krim_agent.contracts import parse_json
+
+        from .providers.sdk import SdkSessionProvider
+
         text = task["input"].get("text")
         if not isinstance(text, str) or not text.strip():
             raise ServiceError("facts_corrupt")
+        target = registration.provider.descriptor
+        gateway = getattr(self.runtime, "model_gateway", None)
+        owner_id = tree.get("owner_id")
+        session_id = tree.get("session_id")
+        if (
+            isinstance(registration.provider, SdkSessionProvider)
+            and gateway is not None
+            and isinstance(owner_id, str)
+            and isinstance(target.get("key"), str)
+        ):
+            parent_target = (
+                await self._session_target(session_id)
+                if isinstance(session_id, str)
+                else None
+            )
+            override = await gateway.for_subagent(
+                target["key"], owner_id=owner_id, parent_target=parent_target,
+            )
+            if override is not None:
+                parsed = parse_json(override.descriptor_json)
+                if isinstance(parsed, dict):
+                    target = cast(dict[str, JsonValue], parsed)
         return await registration.provider.start(
             StartTask(
                 agent_id=agent_id,
@@ -776,7 +813,7 @@ class SubagentService:
                 request=RunRequest(
                     text=text, request_key="ac-child." + task["task_id"], target="target-http"
                 ),
-                target=registration.provider.descriptor,
+                target=target,
                 owner_turn_id=tree["root_turn_id"],
             )
         )

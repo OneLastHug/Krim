@@ -52,7 +52,19 @@ class SdkSessionProvider:
 
     async def start(self, specification: StartTask) -> RunView:
         if encoded(specification.target) != self._descriptor_json:
-            raise ServiceError("target_binding_changed")
+            provider = (
+                specification.target.get("provider")
+                if isinstance(specification.target, dict)
+                else None
+            )
+            config = provider.get("config") if isinstance(provider, dict) else None
+            if not (
+                isinstance(specification.target, dict)
+                and specification.target.get("key") == self.descriptor.get("key")
+                and isinstance(config, dict)
+                and "model_gateway" in config
+            ):
+                raise ServiceError("target_binding_changed")
         if self.runtime is None:
             raise ServiceError("closed", 503)
         return await self.runtime.start_delegate(specification)

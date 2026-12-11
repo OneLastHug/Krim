@@ -18,16 +18,24 @@ from pydantic import SecretStr
 
 from krim_agent.config import Settings
 from krim_agent.configuration import ExecutionConfiguration, ModelConfiguration
-from krim_agent.contracts import Message, ServiceError
+from krim_agent.contracts import Message, ServiceError, parse_json
 from krim_agent.development.file_worker import _run_payload, mutate
 from krim_agent.development.service import PreviewInput, PreviewStatusInput
-from krim_agent.model_gateway.contracts import GatewayModel, GatewayTestRequest
+from krim_agent.model_gateway.contracts import (
+    Gateway,
+    GatewayModel,
+    GatewaySelection,
+    GatewayTestRequest,
+    GatewayUpdate,
+)
 from krim_agent.model_gateway.discovery import (
     discover_models,
 )
 from krim_agent.model_gateway.discovery import (
     test_gateway_connection as probe_gateway_connection,
 )
+from krim_agent.model_gateway.runtime import GatewayRuntime
+from krim_agent.model_gateway.service import ModelGatewayService
 from krim_agent.providers.anthropic_protocol import (
     anthropic_endpoint,
     build_anthropic_payload,
@@ -37,7 +45,12 @@ from krim_agent.providers.openai_compatible import (
     OpenAICompatibleProvider,
 )
 from krim_agent.providers.types import ModelText, ModelToolCall, ModelUsage
+from krim_agent.runtime.engine import AgentLoop
+from krim_agent.runtime.service import RunBinding
 from krim_agent.sessions.service import resolve_session_context_policy
+from krim_agent.storage.sqlite import SQLiteStore
+from krim_agent.tools.executor import ToolExecutor
+from krim_agent.tools.registry import ToolRegistry
 
 
 def _sse_bytes(events: list[str]) -> bytes:
@@ -409,3 +422,143 @@ async def test_anthropic_discovery_and_connection_test() -> None:
     assert req.wire_api == "anthropic"
     assert _run_payload({"operation": "invalid", "path": "x"})[0] == 1
     assert mutate is not None
+
+
+@pytest.mark.asyncio
+async def test_subagent_model_policy_host_custom_and_follow_parent(tmp_path: Path) -> None:
+    # Contract validation: custom requires selection; host/follow_parent forbid selection.
+    gw = Gateway(
+        gateway_id="ant",
+        name="Anthropic",
+        base_url="https://api.anthropic.com/v1",
+        wire_api="anthropic",
+        models=(
+            GatewayModel(id="claude-haiku-4-5", display_name="Claude Haiku 4.5"),
+            GatewayModel(id="claude-sonnet-4-5", display_name="Claude Sonnet 4.5"),
+        ),
+    )
+    with pytest.raises(ValueError):
+        GatewayUpdate(
+            expected_revision=0, request_key="k1", gateways=(gw,), subagent_mode="custom",
+        )
+    with pytest.raises(ValueError):
+        GatewayUpdate(
+            expected_revision=0,
+            request_key="k2",
+            gateways=(gw,),
+            subagent_mode="follow_parent",
+            subagent_selection=GatewaySelection(gateway_id="ant", model_id="claude-haiku-4-5"),
+        )
+
+    store = await SQLiteStore.open(tmp_path / "subagent-gw.sqlite")
+    main_provider = OpenAICompatibleProvider(
+        OpenAICompatibleConfig(base_url="https://host.example/v1", model="host-main")
+    )
+    sub_provider = OpenAICompatibleProvider(
+        OpenAICompatibleConfig(base_url="https://host.example/v1", model="host-sub")
+    )
+    try:
+        settings = Settings(context_window_tokens=272_000)
+        executor = ToolExecutor(ToolRegistry(()), lambda _i: "allow")
+        main_binding = RunBinding.freeze(
+            "target-http", AgentLoop(store, main_provider, executor, settings), settings
+        )
+        delegate_key = "subagent:target-http:default"
+        sub_binding = RunBinding.freeze(
+            delegate_key, AgentLoop(store, sub_provider, executor, settings), settings
+        )
+        runs_stub: Any = SimpleNamespace(
+            bindings={"target-http": main_binding},
+            delegates={delegate_key: sub_binding},
+            tasks={},
+        )
+        service = ModelGatewayService(store)
+        runtime = GatewayRuntime(service, runs_stub)
+        try:
+            # 1. Default (no document): host mode returns None.
+            assert await runtime.for_subagent(delegate_key, owner_id="alice") is None
+
+            # 2. Custom subagent model: overrides delegate provider and rebuilds via for_target.
+            saved = await service.update(
+                "alice",
+                GatewayUpdate(
+                    expected_revision=0,
+                    request_key="req-custom",
+                    gateways=(gw,),
+                    default_selection=GatewaySelection(
+                        gateway_id="ant", model_id="claude-sonnet-4-5"
+                    ),
+                    subagent_mode="custom",
+                    subagent_selection=GatewaySelection(
+                        gateway_id="ant", model_id="claude-haiku-4-5"
+                    ),
+                ),
+            )
+            assert saved.subagent_mode == "custom"
+            assert saved.subagent_selection is not None
+            assert saved.subagent_selection.model_id == "claude-haiku-4-5"
+
+            custom_binding = await runtime.for_subagent(delegate_key, owner_id="alice")
+            assert custom_binding is not None
+            assert isinstance(custom_binding.loop.provider, OpenAICompatibleProvider)
+            assert custom_binding.loop.provider.config.model == "claude-haiku-4-5"
+            assert custom_binding.loop.provider.config.wire_api == "anthropic"
+            frozen_custom = parse_json(custom_binding.descriptor_json)
+            assert isinstance(frozen_custom, dict)
+            rebuilt_custom = await runtime.for_target(
+                delegate_key, frozen_custom, owner_id="alice"
+            )
+            assert rebuilt_custom.descriptor_json == custom_binding.descriptor_json
+
+            # 3. Follow parent (gateway parent + host parent): inherits parent's model cleanly.
+            saved_follow = await service.update(
+                "alice",
+                GatewayUpdate(
+                    expected_revision=1,
+                    request_key="req-follow",
+                    gateways=(gw,),
+                    default_selection=GatewaySelection(
+                        gateway_id="ant", model_id="claude-sonnet-4-5"
+                    ),
+                    subagent_mode="follow_parent",
+                ),
+            )
+            assert saved_follow.subagent_mode == "follow_parent"
+            assert saved_follow.subagent_selection is None
+
+            parent_gw_binding = await runtime.for_create("alice", "target-http", None)
+            parent_gw_target = parse_json(parent_gw_binding.descriptor_json)
+            assert isinstance(parent_gw_target, dict)
+            follow_gw = await runtime.for_subagent(
+                delegate_key, owner_id="alice", parent_target=parent_gw_target
+            )
+            assert follow_gw is not None
+            assert isinstance(follow_gw.loop.provider, OpenAICompatibleProvider)
+            assert follow_gw.loop.provider.config.model == "claude-sonnet-4-5"
+            frozen_follow_gw = parse_json(follow_gw.descriptor_json)
+            assert isinstance(frozen_follow_gw, dict)
+            rebuilt_follow_gw = await runtime.for_target(
+                delegate_key, frozen_follow_gw, owner_id="alice"
+            )
+            assert rebuilt_follow_gw.descriptor_json == follow_gw.descriptor_json
+
+            parent_host_target = parse_json(main_binding.descriptor_json)
+            assert isinstance(parent_host_target, dict)
+            follow_host = await runtime.for_subagent(
+                delegate_key, owner_id="alice", parent_target=parent_host_target
+            )
+            assert follow_host is not None
+            assert isinstance(follow_host.loop.provider, OpenAICompatibleProvider)
+            assert follow_host.loop.provider.config.model == "host-main"
+            frozen_follow_host = parse_json(follow_host.descriptor_json)
+            assert isinstance(frozen_follow_host, dict)
+            rebuilt_follow_host = await runtime.for_target(
+                delegate_key, frozen_follow_host, owner_id="alice"
+            )
+            assert rebuilt_follow_host.descriptor_json == follow_host.descriptor_json
+        finally:
+            await runtime.close()
+    finally:
+        await main_provider.close()
+        await sub_provider.close()
+        await store.close()

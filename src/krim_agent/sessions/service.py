@@ -617,6 +617,12 @@ class SessionService:
 
         async def accept() -> TurnView:
             async with self._input_lock:
+                upgrade_target = await self._boundary_target_upgrade(
+                    session_id,
+                    accepted_session.target_key,
+                    accepted_session.owner_id,
+                    selected_binding,
+                )
                 result = await sql.submit(
                     self.store,
                     session_id,
@@ -633,7 +639,8 @@ class SessionService:
                         else None,
                     ),
                     account_mcp_service=getattr(self, "account_mcp", None),
-                    upgrade_target=self._boundary_target_upgrade(selected_binding),
+                    upgrade_target=upgrade_target,
+                    environment_resolver=self.environments,
                 )
                 await self._supersede_inputs(principal, workspace, result)
                 await self._supersede_goal_turns(principal, workspace, result)
@@ -644,29 +651,53 @@ class SessionService:
         # input fence; finish admission/cleanup first and then propagate cancel.
         return await settled(accept())
 
-    async def _gateway_frozen_target(self, session_id: str) -> bool:
-        """会话冻结目标是否带网关标记；公共binding缺失时submit的豁免判据。"""
-        from krim_agent.model_gateway.runtime import frozen_gateway_marker
-
+    async def _read_frozen_target(self, session_id: str) -> dict[str, JsonValue] | None:
         async def read(conn: Any) -> Any:
             row = await sql.session_row(conn, session_id)
             target = row["target"]
             return target if isinstance(target, dict) else None
 
         target = await self.store.work_read(read)
+        return cast(dict[str, JsonValue], target) if isinstance(target, dict) else None
+
+    async def _gateway_frozen_target(self, session_id: str) -> bool:
+        """会话冻结目标是否带网关标记；公共binding缺失时submit的豁免判据。"""
+        from krim_agent.model_gateway.runtime import frozen_gateway_marker
+
+        target = await self._read_frozen_target(session_id)
         return target is not None and frozen_gateway_marker(target) is not None
 
-    def _boundary_target_upgrade(self, binding: RunBinding | None) -> dict[str, JsonValue] | None:
-        """binding当前一致时返回现行目标描述符；否则None保持冻结target。
+    async def _boundary_target_upgrade(
+        self,
+        session_id: str,
+        target_key: str,
+        owner_id: str,
+        binding: RunBinding | None,
+    ) -> dict[str, JsonValue] | None:
+        """新用户消息空闲边界的现行目标描述符；保留每会话自定义模型标记。
 
-        显式新用户消息才到达此处；内部续接走enqueue，不经过本方法。
-        assert_current失败（含工具/绑定身份漂移）即返回None。冻结行与现行
-        描述符的同异、白名单（仅实现摘要漂移）与busy栅栏全部由storage在
-        升级事务内按实时冻结行核对，service不读快照对比，避免读取后漂移。
-        每会话自定义模型的冻结target带网关标记，provider身份与base绑定必然
-        不同，storage按implementation_only_upgrade拒绝候选，冻结行不会
-        被换回base（见tests/core/test_model_gateway_runtime.py冻结测试）。
+        显式新用户消息才到达此处；内部续接走 enqueue，不经过本方法。
+        - 若冻结目标带每会话 model_gateway 标记，按原标记在现行服务端 base 上
+          重建绑定（保留所选模型与版本，同步新工具/提示词/镜像）；重建失败则
+          返回 None，绝不静默退回宿主默认。
+        - 若冻结目标无网关标记，采用当前 target_key 的宿主 binding 描述符。
+        - 事务内再经 boundary_target_upgrade_allowed + busy 栅栏核对。
         """
+        from krim_agent.model_gateway.runtime import frozen_gateway_marker
+
+        frozen = await self._read_frozen_target(session_id)
+        if frozen is not None and frozen_gateway_marker(frozen) is not None:
+            gateway = getattr(self.runs, "model_gateway", None)
+            if gateway is None:
+                return None
+            try:
+                rebuilt = await gateway.for_target(
+                    target_key, frozen, owner_id=owner_id, allow_base_upgrade=True,
+                )
+                rebuilt.assert_current()
+            except ServiceError:
+                return None
+            return cast(dict[str, JsonValue], parse_json(rebuilt.descriptor_json))
         if binding is None:
             return None
         try:

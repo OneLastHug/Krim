@@ -620,7 +620,17 @@ class RunService:
         if isinstance(declared, str) and declared.startswith("subagent:"):
             if snapshot.request.target in RETIRED_TARGETS:
                 return None
-            return self.delegates.get(declared)
+            frozen = {
+                key: value for key, value in snapshot.target.items() if key != "context"
+            }
+            if _custom_model_marker(frozen) is None:
+                return self.delegates.get(declared)
+            if self.model_gateway is None:
+                return None
+            try:
+                return await self.model_gateway.for_target(declared, frozen)
+            except ServiceError:
+                return None
         frozen = {
             key: value for key, value in snapshot.target.items() if key != "context"
         }
@@ -695,7 +705,14 @@ class RunService:
             # 子代理路由按宿主持久化描述符key选内部binding；模型可填的
             # RunRequest.target不参与选择，完整descriptor必须逐字节一致。
             route = delegate.target.get("key") if isinstance(delegate.target, dict) else None
-            binding = self.delegates.get(route) if isinstance(route, str) else None
+            if (
+                isinstance(route, str)
+                and self.model_gateway is not None
+                and _custom_model_marker(delegate.target) is not None
+            ):
+                binding = await self.model_gateway.for_target(route, delegate.target)
+            else:
+                binding = self.delegates.get(route) if isinstance(route, str) else None
             if binding is None:
                 raise ServiceError("provider_not_configured", 503)
         else:

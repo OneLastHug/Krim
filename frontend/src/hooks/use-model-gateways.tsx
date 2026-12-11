@@ -1,7 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { request, RequestError } from "../api";
 import type { Actor } from "../lib/session-contracts";
-import { EMPTY_SELECTION, gatewayDiscoveryBody, gatewayError, gatewayTestBody, gatewayUpdate, modelKey, parseDiscoveredModels, parseGatewayDocument, parseGatewayTestResult, toWireSelection, type Gateway, type GatewayDiscoveryDraft, type GatewayDocument, type GatewayModel, type GatewaySelection, type GatewayTestDraft, type GatewayTestResult } from "../lib/model-gateways";
+import { EMPTY_SELECTION, gatewayDiscoveryBody, gatewayError, gatewayTestBody, gatewayUpdate, modelKey, parseDiscoveredModels, parseGatewayDocument, parseGatewayTestResult, toWireSelection, type Gateway, type GatewayDiscoveryDraft, type GatewayDocument, type GatewayModel, type GatewaySelection, type GatewayTestDraft, type GatewayTestResult, type SubagentModelMode } from "../lib/model-gateways";
 
 export interface ModelGatewayContext extends GatewayDocument {
   loading: boolean;
@@ -14,10 +14,11 @@ export interface ModelGatewayContext extends GatewayDocument {
   saveProvider: (gateway: Gateway, models: GatewayModel[], keyDraft?: string | null) => Promise<void>;
   removeProvider: (id: string) => Promise<void>;
   setDefaultSelection: (selection: GatewaySelection) => Promise<void>;
+  setSubagentPolicy: (mode: SubagentModelMode, selection: GatewaySelection) => Promise<void>;
   wireSelection: (selection: GatewaySelection) => ReturnType<typeof toWireSelection>;
 }
 const Context = createContext<ModelGatewayContext | null>(null);
-const EMPTY: GatewayDocument = { revision: 0, gateways: [], models: [], selection: EMPTY_SELECTION };
+const EMPTY: GatewayDocument = { revision: 0, gateways: [], models: [], selection: EMPTY_SELECTION, subagentMode: "host", subagentSelection: EMPTY_SELECTION };
 export function ModelGatewaysProvider({ apiKey, identity, children }: { apiKey: string; identity: Actor | null; children: ReactNode }) {
   const scope = JSON.stringify([apiKey, identity?.principal_id, identity?.generation]);
   const scopeRef = useRef(scope); scopeRef.current = scope;
@@ -106,14 +107,43 @@ export function ModelGatewaysProvider({ apiKey, identity, children }: { apiKey: 
         const replacement = normalized[index];
         selection = replacement ? { modelId: replacement.id, levelId: replacement.levels.some(l => l.id === selection.levelId) ? selection.levelId : null } : { ...EMPTY_SELECTION };
       }
-      await save({ ...document, gateways, models: allModels, selection }, { id: gateway.id, value: keyDraft });
+      let subagentMode = document.subagentMode;
+      let subagentSelection = document.subagentSelection;
+      const selectedSub = subagentMode === "custom" ? document.models.find(m => m.id === subagentSelection.modelId) : undefined;
+      if (selectedSub?.gatewayId === gateway.id) {
+        const index = models.findIndex(m => m.id === selectedSub.id);
+        const replacement = normalized[index];
+        if (replacement) {
+          subagentSelection = { modelId: replacement.id, levelId: replacement.levels.some(l => l.id === subagentSelection.levelId) ? subagentSelection.levelId : null };
+        } else {
+          subagentMode = "host";
+          subagentSelection = { ...EMPTY_SELECTION };
+        }
+      }
+      await save({ ...document, gateways, models: allModels, selection, subagentMode, subagentSelection }, { id: gateway.id, value: keyDraft });
     },
     removeProvider: async id => {
       const document = stateRef.current.document;
       const model = document.models.find(m => m.id === document.selection.modelId);
-      await save({ ...document, gateways: document.gateways.filter(g => g.id !== id), models: document.models.filter(m => m.gatewayId !== id), selection: model?.gatewayId === id ? { ...EMPTY_SELECTION } : document.selection });
+      const subModel = document.subagentMode === "custom" ? document.models.find(m => m.id === document.subagentSelection.modelId) : undefined;
+      const resetSub = subModel?.gatewayId === id;
+      await save({
+        ...document,
+        gateways: document.gateways.filter(g => g.id !== id),
+        models: document.models.filter(m => m.gatewayId !== id),
+        selection: model?.gatewayId === id ? { ...EMPTY_SELECTION } : document.selection,
+        subagentMode: resetSub ? "host" : document.subagentMode,
+        subagentSelection: resetSub ? { ...EMPTY_SELECTION } : document.subagentSelection,
+      });
     },
     setDefaultSelection: async selection => { await save({ ...stateRef.current.document, selection }); },
+    setSubagentPolicy: async (subagentMode, subagentSelection) => {
+      await save({
+        ...stateRef.current.document,
+        subagentMode,
+        subagentSelection: subagentMode === "custom" ? subagentSelection : { ...EMPTY_SELECTION },
+      });
+    },
     wireSelection: selection => toWireSelection(selection, view.document.models),
   };
   return <Context.Provider value={api}>{children}</Context.Provider>;

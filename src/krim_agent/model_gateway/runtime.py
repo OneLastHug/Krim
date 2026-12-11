@@ -137,6 +137,21 @@ def _host_override_marker(
     )
 
 
+def _subagent_follow_host_marker(
+    principal_id: str,
+    parent_family: str,
+    reasoning_effort: str | None = None,
+) -> dict[str, JsonValue]:
+    payload: dict[str, Any] = {
+        "kind": "subagent_follow_host",
+        "principal_id": principal_id,
+        "parent_family": parent_family,
+    }
+    if reasoning_effort is not None:
+        payload["reasoning_effort"] = reasoning_effort
+    return cast(dict[str, JsonValue], parse_json(encoded(payload)))
+
+
 def _marker_parts(
     marker: Mapping[str, Any],
 ) -> tuple[str, int, GatewaySelection, str | None]:
@@ -199,7 +214,9 @@ class GatewayRuntime:
         return [entry[2] for entry in self._by_marker.values()]
 
     def _template(self, target_key: str) -> RunBinding | None:
-        """装配底座：model:null模板优先，其次公共bindings；都没有返回None。"""
+        """装配底座：子代理键走 delegates，其余按 model:null 模板优先、其次公共 bindings。"""
+        if target_key.startswith("subagent:"):
+            return self.runs.delegates.get(target_key)
         return self.templates.get(target_key) or self.runs.bindings.get(target_key)
 
     def _has_active_runs(self) -> bool:
@@ -318,14 +335,110 @@ class GatewayRuntime:
             override_config,
         )
 
+    async def for_subagent(
+        self,
+        delegate_key: str,
+        *,
+        owner_id: str,
+        parent_target: Mapping[str, JsonValue] | None = None,
+    ) -> RunBinding | None:
+        """按账号子代理策略解析动态绑定。
+
+        host 返回 None 沿用静态配置；follow_parent 跟随主会话；custom 走指定网关模型。
+        """
+        if self.closed:
+            raise ServiceError("closed", 503)
+        base = self.runs.delegates.get(delegate_key)
+        if base is None:
+            return None
+        if not isinstance(
+            base.loop.provider, (OpenAICompatibleProvider, UnconfiguredProvider)
+        ):
+            return None
+        mode, config, selection, revision = await self.gateways.resolve_subagent(owner_id)
+        if mode == "host":
+            return None
+        if mode == "custom":
+            if config is None or selection is None or revision is None:
+                raise ServiceError("facts_corrupt")
+            return await self._binding(
+                delegate_key, base, owner_id, revision, selection, config,
+            )
+        if parent_target is None:
+            return None
+        marker = frozen_gateway_marker(parent_target)
+        parent_family = parent_target.get("key")
+        if marker is not None:
+            if marker.get("kind") == "host_override":
+                if not isinstance(parent_family, str):
+                    return None
+                parent_base = self.runs.bindings.get(parent_family)
+                if parent_base is None or not isinstance(
+                    parent_base.loop.provider, OpenAICompatibleProvider
+                ):
+                    return None
+                effort = marker.get("reasoning_effort")
+                validated_effort = _validate_reasoning_effort(
+                    effort if isinstance(effort, str) else None
+                )
+                follow_cfg = (
+                    parent_base.loop.provider.config.model_copy(
+                        update={"reasoning_effort": validated_effort}
+                    )
+                    if validated_effort is not None
+                    else parent_base.loop.provider.config
+                )
+                return await self._binding_with_marker(
+                    delegate_key,
+                    base,
+                    _subagent_follow_host_marker(owner_id, parent_family, validated_effort),
+                    follow_cfg,
+                )
+            p_owner, p_rev, p_sel, p_effort = _marker_parts(marker)
+            p_cfg, p_chosen, resolved_rev = await self.gateways.resolve(
+                p_owner, p_sel, p_rev
+            )
+            if resolved_rev != p_rev or p_chosen != p_sel:
+                raise ServiceError("facts_corrupt")
+            if p_effort is not None:
+                p_cfg = p_cfg.model_copy(update={"reasoning_effort": p_effort})
+            return await self._binding(
+                delegate_key,
+                base,
+                p_owner,
+                p_rev,
+                p_chosen,
+                p_cfg,
+                reasoning_effort=p_effort,
+            )
+        if not isinstance(parent_family, str):
+            return None
+        parent_base = self.runs.bindings.get(parent_family)
+        if parent_base is None or not isinstance(
+            parent_base.loop.provider, OpenAICompatibleProvider
+        ):
+            return None
+        return await self._binding_with_marker(
+            delegate_key,
+            base,
+            _subagent_follow_host_marker(owner_id, parent_family, None),
+            parent_base.loop.provider.config,
+        )
+
     async def for_target(
         self,
         target_key: str,
         frozen_target: dict[str, JsonValue],
         *,
         owner_id: str | None = None,
+        allow_base_upgrade: bool = False,
     ) -> RunBinding:
-        """按冻结目标重建绑定：非自定义返回宿主绑定，自定义按 revision 解析。"""
+        """按冻结目标重建绑定：非自定义返回宿主绑定，自定义按 revision 解析。
+
+        默认严格校验完整 descriptor 指纹（停靠恢复与运行准入不变）；仅新用户空闲
+        turn 边界允许传入 ``allow_base_upgrade=True``，在保留同一模型网关标记的
+        前提下以服务端现行 base（工具/提示词/镜像）重建绑定。
+        """
         if self.closed:
             raise ServiceError("closed", 503)
         marker = frozen_gateway_marker(frozen_target)
@@ -348,13 +461,14 @@ class GatewayRuntime:
                 raise ServiceError("facts_corrupt")
             if owner_id is not None and owner_id != principal_id:
                 raise ServiceError("permission_denied", 403)
-            expected = fingerprint(frozen_target)
-            cached_entry = self._by_descriptor.get(expected)
-            if cached_entry is not None:
-                marker_key, cached = cached_entry
-                if marker_key in self._by_marker:
-                    self._by_marker.move_to_end(marker_key)
-                return cached
+            expected: str | None = None if allow_base_upgrade else fingerprint(frozen_target)
+            if expected is not None:
+                cached_entry = self._by_descriptor.get(expected)
+                if cached_entry is not None:
+                    marker_key, cached = cached_entry
+                    if marker_key in self._by_marker:
+                        self._by_marker.move_to_end(marker_key)
+                    return cached
             base = self._template(target_key)
             if base is None or not isinstance(base.loop.provider, OpenAICompatibleProvider):
                 raise ServiceError("provider_not_configured", 503)
@@ -368,16 +482,65 @@ class GatewayRuntime:
                 override_config,
                 expected=expected,
             )
+        if marker.get("kind") == "subagent_follow_host":
+            principal_id = marker.get("principal_id")
+            parent_family = marker.get("parent_family")
+            effort = marker.get("reasoning_effort")
+            if (
+                not isinstance(principal_id, str)
+                or not principal_id
+                or len(principal_id) > 64
+                or not principal_id.isascii()
+                or not isinstance(parent_family, str)
+                or not parent_family
+                or (
+                    effort is not None
+                    and (not isinstance(effort, str) or effort not in ALLOWED_REASONING_EFFORTS)
+                )
+            ):
+                raise ServiceError("facts_corrupt")
+            if owner_id is not None and owner_id != principal_id:
+                raise ServiceError("permission_denied", 403)
+            expected = fingerprint(frozen_target)
+            cached_entry = self._by_descriptor.get(expected)
+            if cached_entry is not None:
+                marker_key, cached = cached_entry
+                if marker_key in self._by_marker:
+                    self._by_marker.move_to_end(marker_key)
+                return cached
+            base = self._template(target_key)
+            parent_base = self.runs.bindings.get(parent_family)
+            if (
+                base is None
+                or parent_base is None
+                or not isinstance(parent_base.loop.provider, OpenAICompatibleProvider)
+            ):
+                raise ServiceError("provider_not_configured", 503)
+            follow_cfg = (
+                parent_base.loop.provider.config.model_copy(
+                    update={"reasoning_effort": effort}
+                )
+                if effort is not None
+                else parent_base.loop.provider.config
+            )
+            return await self._binding_with_marker(
+                target_key,
+                base,
+                _subagent_follow_host_marker(principal_id, parent_family, effort),
+                follow_cfg,
+                expected=expected,
+            )
         principal_id, revision, selection, effort = _marker_parts(marker)
         if owner_id is not None and owner_id != principal_id:
             raise ServiceError("permission_denied", 403)
-        expected = fingerprint(frozen_target)
-        cached_entry = self._by_descriptor.get(expected)
-        if cached_entry is not None:
-            marker_key, cached = cached_entry
-            if marker_key in self._by_marker:
-                self._by_marker.move_to_end(marker_key)
-            return cached
+        expected = None if allow_base_upgrade else fingerprint(frozen_target)
+        if expected is not None:
+            cached_entry = self._by_descriptor.get(expected)
+            if cached_entry is not None:
+                marker_key, cached = cached_entry
+                if marker_key in self._by_marker:
+                    self._by_marker.move_to_end(marker_key)
+                return cached
         base = self._template(target_key)
         if base is None:
             # 无宿主模板binding：非自定义目标无处可回，自定义目标无处可装配。

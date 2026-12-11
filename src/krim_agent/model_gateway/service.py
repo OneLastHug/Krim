@@ -32,6 +32,7 @@ from .contracts import (
     GatewaySettingsView,
     GatewayUpdate,
     GatewayView,
+    SubagentModelMode,
 )
 
 if TYPE_CHECKING:
@@ -128,12 +129,27 @@ def _view(revision: int, document: object, secret: object) -> GatewaySettingsVie
         if len(rendered) != len(gateways):
             raise TypeError
         default = document.get("default_selection")
+        subagent_mode = document.get("subagent_mode", "host")
+        if subagent_mode not in {"host", "follow_parent", "custom"}:
+            raise TypeError
+        subagent_raw = document.get("subagent_selection")
+        subagent_selection = (
+            GatewaySelection.model_validate(subagent_raw)
+            if subagent_raw is not None
+            else None
+        )
+        if subagent_mode == "custom" and subagent_selection is None:
+            raise TypeError
+        if subagent_mode != "custom" and subagent_selection is not None:
+            raise TypeError
         return GatewaySettingsView(
             revision=revision,
             gateways=tuple(rendered),
             default_selection=(
                 GatewaySelection.model_validate(default) if default is not None else None
             ),
+            subagent_mode=subagent_mode,
+            subagent_selection=subagent_selection,
         )
     except (TypeError, ValueError, KeyError):
         raise ServiceError("facts_corrupt") from None
@@ -284,6 +300,65 @@ class ModelGatewayService:
                 compaction_trigger_tokens=model.get("compaction_trigger_tokens"),
             )
             return config, chosen, row["revision"]
+
+        return await read(self.store, operation)
+
+    async def resolve_subagent(
+        self, principal_id: str,
+    ) -> tuple[
+        SubagentModelMode, OpenAICompatibleConfig | None, GatewaySelection | None, int | None
+    ]:
+        """读取账号级子代理模型策略；custom 时同步解析出传输配置与文档版本。"""
+        principal = _principal(principal_id)
+
+        async def operation(
+            conn: AsyncConnection,
+        ) -> tuple[
+            SubagentModelMode,
+            OpenAICompatibleConfig | None,
+            GatewaySelection | None,
+            int | None,
+        ]:
+            row = await self._current(conn, principal)
+            if row is None:
+                return "host", None, None, None
+            document = row["document"]
+            if not isinstance(document, dict) or document.get("version") != _DOCUMENT_VERSION:
+                raise ServiceError("facts_corrupt")
+            mode = document.get("subagent_mode", "host")
+            if mode == "host":
+                return "host", None, None, None
+            if mode == "follow_parent":
+                return "follow_parent", None, None, row["revision"]
+            if mode != "custom":
+                raise ServiceError("facts_corrupt")
+            raw_selection = document.get("subagent_selection")
+            if raw_selection is None:
+                raise ServiceError("facts_corrupt")
+            try:
+                chosen = GatewaySelection.model_validate(raw_selection)
+            except ValidationError:
+                raise ServiceError("facts_corrupt") from None
+            gateway = _gateway_entry(document, chosen.gateway_id)
+            if gateway is None:
+                raise ServiceError("provider_config", 422)
+            model = _model_entry(gateway, chosen.model_id)
+            if model is None:
+                raise ServiceError("provider_config", 422)
+            effort, thinking = self._reasoning(model, chosen.reasoning_level)
+            config = self._config(
+                principal,
+                gateway,
+                row["secret"],
+                chosen.model_id,
+                effort,
+                thinking,
+                max_output_tokens=model.get("max_output_tokens"),
+                allow_images=model.get("allow_images", False),
+                context_window_tokens=model.get("context_window_tokens"),
+                compaction_trigger_tokens=model.get("compaction_trigger_tokens"),
+            )
+            return "custom", config, chosen, row["revision"]
 
         return await read(self.store, operation)
 
@@ -611,6 +686,12 @@ class ModelGatewayService:
                 if request.default_selection is None
                 else request.default_selection.model_dump(mode="json")
             ),
+            "subagent_mode": request.subagent_mode,
+            "subagent_selection": (
+                None
+                if request.subagent_selection is None
+                else request.subagent_selection.model_dump(mode="json")
+            ),
         }
         secret: dict[str, object] = {"version": _SECRET_VERSION, "gateways": stored}
         return document, secret
@@ -619,33 +700,39 @@ class ModelGatewayService:
         # 台账只落 SHA-256 摘要；库里的密钥是保险库密文，且 Provider 密钥为
         # 高熵串，离线穷举摘要的成本高于直接使用已泄露的密文，故不再引入
         # 额外派生或第二把主密钥。摘要仅用于同 request_key 的内容比对。
-        return fingerprint(
-            {
-                "principal_id": principal,
-                "expected_revision": request.expected_revision,
-                "gateways": [
-                    {
-                        "gateway_id": gateway.gateway_id,
-                        "name": gateway.name,
-                        "base_url": gateway.base_url,
-                        "wire_api": gateway.wire_api,
-                        "models": [
-                            model.model_dump(mode="json") for model in gateway.models
-                        ],
-                        "api_key": (
-                            None
-                            if gateway.api_key is None
-                            else gateway.api_key.get_secret_value()
-                        ),
-                        "api_key_env": gateway.api_key_env,
-                        "clear_api_key": gateway.clear_api_key,
-                    }
-                    for gateway in request.gateways
-                ],
-                "default_selection": (
-                    None
-                    if request.default_selection is None
-                    else request.default_selection.model_dump(mode="json")
-                ),
-            }
-        )
+        payload: dict[str, object] = {
+            "principal_id": principal,
+            "expected_revision": request.expected_revision,
+            "gateways": [
+                {
+                    "gateway_id": gateway.gateway_id,
+                    "name": gateway.name,
+                    "base_url": gateway.base_url,
+                    "wire_api": gateway.wire_api,
+                    "models": [
+                        model.model_dump(mode="json") for model in gateway.models
+                    ],
+                    "api_key": (
+                        None
+                        if gateway.api_key is None
+                        else gateway.api_key.get_secret_value()
+                    ),
+                    "api_key_env": gateway.api_key_env,
+                    "clear_api_key": gateway.clear_api_key,
+                }
+                for gateway in request.gateways
+            ],
+            "default_selection": (
+                None
+                if request.default_selection is None
+                else request.default_selection.model_dump(mode="json")
+            ),
+        }
+        if request.subagent_mode != "host" or request.subagent_selection is not None:
+            payload["subagent_mode"] = request.subagent_mode
+            payload["subagent_selection"] = (
+                None
+                if request.subagent_selection is None
+                else request.subagent_selection.model_dump(mode="json")
+            )
+        return fingerprint(payload)

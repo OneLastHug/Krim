@@ -2,6 +2,7 @@ import { object, RequestError } from "../api";
 
 export type GatewayProtocol = "chat_completions" | "responses" | "anthropic";
 export type GatewayThinking = "omit" | "enabled" | "disabled";
+export type SubagentModelMode = "host" | "follow_parent" | "custom";
 export interface Gateway { id: string; name: string; baseUrl: string; protocol: GatewayProtocol; keySet: boolean; apiKeyEnv?: string | null }
 export interface GatewayModelLevel { id: string; label: string; effort: string; thinking: GatewayThinking }
 export interface GatewayModel {
@@ -20,7 +21,7 @@ export interface GatewayTestDraft extends GatewayDiscoveryDraft { modelId?: stri
 export interface GatewayTestResult { ok: boolean; protocol: GatewayProtocol; model_id: string | null; models_count: number | null; latency_ms: number }
 export interface GatewaySelection { modelId: string | null; levelId: string | null }
 export interface WireSelection { gateway_id: string; model_id: string; reasoning_level: string | null }
-export interface GatewayDocument { revision: number; gateways: Gateway[]; models: GatewayModel[]; selection: GatewaySelection }
+export interface GatewayDocument { revision: number; gateways: Gateway[]; models: GatewayModel[]; selection: GatewaySelection; subagentMode: SubagentModelMode; subagentSelection: GatewaySelection }
 export interface SessionModelSelection { session_id: string; revision: number; model_selection: WireSelection | null; configuration_revision: number | null; model: string | null; reasoning_effort: string | null; thinking: string | null }
 export const modelKey = (gatewayId: string, modelId: string) => `${gatewayId}/${modelId}`;
 export const EMPTY_SELECTION: GatewaySelection = { modelId: null, levelId: null };
@@ -77,7 +78,15 @@ export function parseGatewayDocument(raw: unknown): GatewayDocument {
   const wire = parseWireSelection(v.default_selection);
   const selection = wire ? { modelId: modelKey(wire.gateway_id, wire.model_id), levelId: wire.reasoning_level } : { ...EMPTY_SELECTION };
   toWireSelection(selection, models);
-  return { revision: revision(v.revision), gateways, models, selection };
+  const rawSubagentMode = v.subagent_mode === undefined || v.subagent_mode === null ? "host" : String(v.subagent_mode);
+  if (rawSubagentMode !== "host" && rawSubagentMode !== "follow_parent" && rawSubagentMode !== "custom") throw new Error("子代理模型模式响应无效");
+  const subagentWire = parseWireSelection(v.subagent_selection);
+  const subagentSelection = subagentWire ? { modelId: modelKey(subagentWire.gateway_id, subagentWire.model_id), levelId: subagentWire.reasoning_level } : { ...EMPTY_SELECTION };
+  if (rawSubagentMode === "custom") {
+    if (!subagentSelection.modelId) throw new Error("子代理模型配置响应无效");
+    toWireSelection(subagentSelection, models);
+  }
+  return { revision: revision(v.revision), gateways, models, selection, subagentMode: rawSubagentMode, subagentSelection: rawSubagentMode === "custom" ? subagentSelection : { ...EMPTY_SELECTION } };
 }
 export function parseDiscoveredModels(raw: unknown): GatewayModel[] {
   const value = object(raw);
@@ -184,6 +193,8 @@ export function gatewayUpdate(document: GatewayDocument, requestKey: string, cre
       })),
     })),
     default_selection: toWireSelection(document.selection, document.models),
+    subagent_mode: document.subagentMode,
+    subagent_selection: document.subagentMode === "custom" ? toWireSelection(document.subagentSelection, document.models) : null,
   };
 }
 export function gatewayError(error: unknown): string {

@@ -11,6 +11,7 @@ from krim_agent.contracts import StrictModel
 GATEWAY_ID_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,63}$"
 MODEL_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$"
 ENV_NAME_PATTERN = r"^[A-Z_][A-Z0-9_]{0,127}$"
+SubagentModelMode = Literal["host", "follow_parent", "custom"]
 
 
 class ReasoningLevel(StrictModel):
@@ -154,35 +155,45 @@ class GatewayUpdate(StrictModel):
     request_key: str = Field(pattern=r"^[!-~]{1,128}$")
     gateways: tuple[Gateway, ...] = ()
     default_selection: GatewaySelection | None = None
+    subagent_mode: SubagentModelMode = "host"
+    subagent_selection: GatewaySelection | None = None
 
     @field_validator("gateways", mode="before")
     @classmethod
     def tuple_gateways(cls, value: object) -> object:
         return tuple(value) if isinstance(value, list) else value
 
+    def _validate_selection(self, selection: GatewaySelection, label: str) -> None:
+        gateway = next(
+            (item for item in self.gateways if item.gateway_id == selection.gateway_id),
+            None,
+        )
+        if gateway is None:
+            raise ValueError(f"{label}指向不存在的网关")
+        model = next(
+            (item for item in gateway.models if item.id == selection.model_id), None
+        )
+        if model is None:
+            raise ValueError(f"{label}指向不存在的模型")
+        if (
+            selection.reasoning_level is not None
+            and selection.reasoning_level not in model.reasoning_levels
+        ):
+            raise ValueError(f"{label}指向未声明的推理档位")
+
     @model_validator(mode="after")
     def consistent(self) -> GatewayUpdate:
         ids = [gateway.gateway_id for gateway in self.gateways]
         if len(set(ids)) != len(ids):
             raise ValueError("网关标识重复")
-        selection = self.default_selection
-        if selection is not None:
-            gateway = next(
-                (item for item in self.gateways if item.gateway_id == selection.gateway_id),
-                None,
-            )
-            if gateway is None:
-                raise ValueError("默认选择指向不存在的网关")
-            model = next(
-                (item for item in gateway.models if item.id == selection.model_id), None
-            )
-            if model is None:
-                raise ValueError("默认选择指向不存在的模型")
-            if (
-                selection.reasoning_level is not None
-                and selection.reasoning_level not in model.reasoning_levels
-            ):
-                raise ValueError("默认选择指向未声明的推理档位")
+        if self.default_selection is not None:
+            self._validate_selection(self.default_selection, "默认选择")
+        if self.subagent_mode == "custom":
+            if self.subagent_selection is None:
+                raise ValueError("子代理指定模型模式下必须提供子代理模型选择")
+            self._validate_selection(self.subagent_selection, "子代理选择")
+        elif self.subagent_selection is not None:
+            raise ValueError("仅子代理指定模型模式允许设置子代理模型选择")
         return self
 
 
@@ -209,6 +220,8 @@ class GatewaySettingsView(StrictModel):
     revision: int = Field(ge=0)
     gateways: tuple[GatewayView, ...] = ()
     default_selection: GatewaySelection | None = None
+    subagent_mode: SubagentModelMode = "host"
+    subagent_selection: GatewaySelection | None = None
 
     @field_validator("gateways", mode="before")
     @classmethod

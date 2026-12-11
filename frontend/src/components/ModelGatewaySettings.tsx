@@ -571,6 +571,7 @@ function GatewaySettingsContent({ api }: { api: ModelGatewayContext }) {
   const toastTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const readOnly = api.loading || api.saving || !api.canWrite;
   const defaultModel = api.models.find(model => model.id === api.selection.modelId);
+  const subagentModel = api.subagentMode === "custom" ? api.models.find(model => model.id === api.subagentSelection.modelId) : undefined;
   const keyword = search.trim().toLowerCase();
   const matches = api.gateways.filter(gateway => `${gateway.name} ${gateway.baseUrl} ${api.models.filter(model => model.gatewayId === gateway.id).map(model => `${model.modelId} ${model.displayName}`).join(" ")}`.toLowerCase().includes(keyword));
 
@@ -624,6 +625,40 @@ function GatewaySettingsContent({ api }: { api: ModelGatewayContext }) {
     }
   }
 
+  async function changeSubagentModel(value: string) {
+    if (defaultBusy || readOnly) return;
+    setDefaultBusy(true);
+    setDefaultError("");
+    try {
+      if (value === "__host__") {
+        await api.setSubagentPolicy("host", { modelId: null, levelId: null });
+      } else if (value === "__follow__") {
+        await api.setSubagentPolicy("follow_parent", { modelId: null, levelId: null });
+      } else {
+        await api.setSubagentPolicy("custom", { modelId: value, levelId: null });
+      }
+      notify("子代理默认模型已更新");
+    } catch (caught) {
+      setDefaultError(caught instanceof Error ? caught.message : "子代理默认模型保存失败。");
+    } finally {
+      setDefaultBusy(false);
+    }
+  }
+
+  async function changeSubagentLevel(levelId: string) {
+    if (defaultBusy || readOnly || !subagentModel) return;
+    setDefaultBusy(true);
+    setDefaultError("");
+    try {
+      await api.setSubagentPolicy("custom", { modelId: subagentModel.id, levelId: levelId || null });
+      notify("子代理推理档位已更新");
+    } catch (caught) {
+      setDefaultError(caught instanceof Error ? caught.message : "子代理推理档位保存失败。");
+    } finally {
+      setDefaultBusy(false);
+    }
+  }
+
   async function removeProvider() {
     const gateway = editor?.initial;
     if (!gateway) return;
@@ -634,6 +669,13 @@ function GatewaySettingsContent({ api }: { api: ModelGatewayContext }) {
 
   const defaultModelOptions = [["", "主配置模型"], ...api.models.map(model => [model.id, `${model.displayName} · ${api.gateways.find(gateway => gateway.id === model.gatewayId)?.name ?? ""}`] as const)] as const;
   const defaultLevelOptions = [["", "模型默认"], ...(defaultModel?.levels.map(level => [level.id, level.label] as const) ?? [])] as const;
+  const subagentModelValue = api.subagentMode === "follow_parent" ? "__follow__" : api.subagentMode === "custom" && api.subagentSelection.modelId ? api.subagentSelection.modelId : "__host__";
+  const subagentModelOptions = [
+    ["__host__", "服务端默认配置"],
+    ["__follow__", "跟随主会话模型"],
+    ...api.models.map(model => [model.id, `${model.displayName} · ${api.gateways.find(gateway => gateway.id === model.gatewayId)?.name ?? ""}`] as const),
+  ] as const;
+  const subagentLevelOptions = [["", "模型默认"], ...(subagentModel?.levels.map(level => [level.id, level.label] as const) ?? [])] as const;
 
   return (
     <div className="mp-gateways">
@@ -648,11 +690,13 @@ function GatewaySettingsContent({ api }: { api: ModelGatewayContext }) {
           {matches.map(gateway => {
             const models = api.models.filter(model => model.gatewayId === gateway.id);
             const currentDefault = api.selection.modelId !== null && models.some(model => model.id === api.selection.modelId);
+            const currentSubagent = api.subagentMode === "custom" && api.subagentSelection.modelId !== null && models.some(model => model.id === api.subagentSelection.modelId);
             return (
               <button type="button" className="mp-provider-row" key={gateway.id} disabled={api.loading || api.saving} onClick={() => setEditor({ initial: gateway })}>
                 <ProviderIcon url={gateway.baseUrl} />
                 <span className="mp-provider-name"><strong>{gateway.name}</strong><small>{hostOf(gateway.baseUrl)} · {models.length} 个模型</small></span>
                 {currentDefault && <span className="mp-default-label">默认</span>}
+                {currentSubagent && <span className="mp-default-label">子代理</span>}
                 <span className={`mp-key-state${gateway.keySet ? " is-set" : ""}`} aria-label={gateway.keySet ? "密钥已设置" : "未设置密钥"} title={gateway.keySet ? "密钥已设置" : "未设置密钥"}><span />{gateway.keySet ? "密钥已设置" : "未设置密钥"}</span>
                 <ChevronRight aria-hidden="true" />
               </button>
@@ -667,6 +711,13 @@ function GatewaySettingsContent({ api }: { api: ModelGatewayContext }) {
         <div className="mp-default-controls">
           <Select label="默认模型" value={api.selection.modelId ?? ""} options={defaultModelOptions} disabled={readOnly || defaultBusy} onChange={value => void changeDefaultModel(value)} />
           <Select label="默认推理档位" value={api.selection.levelId ?? ""} disabled={readOnly || defaultBusy || !defaultModel} options={defaultLevelOptions} onChange={value => void changeDefaultLevel(value)} />
+        </div>
+      </section>
+      <section className="mp-default-preference" aria-label="子代理默认模型">
+        <div><h3>子代理默认</h3><p>委派后台子代理时使用；可跟随主会话或独立指定。</p></div>
+        <div className="mp-default-controls">
+          <Select label="子代理模型" value={subagentModelValue} options={subagentModelOptions} disabled={readOnly || defaultBusy} onChange={value => void changeSubagentModel(value)} />
+          <Select label="子代理推理档位" value={api.subagentSelection.levelId ?? ""} disabled={readOnly || defaultBusy || !subagentModel} options={subagentLevelOptions} onChange={value => void changeSubagentLevel(value)} />
         </div>
       </section>
       {defaultError && <p className="mp-default-error" role="alert">{defaultError}</p>}
