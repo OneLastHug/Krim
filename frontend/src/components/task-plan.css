@@ -15,7 +15,8 @@
   opacity: 0.82;
 }
 
-.task-plan-box .task-plan-steps {
+.task-plan-box .task-plan-steps,
+:is(.workbench-shell, .mobile-drawer-content) .task-plan-box .task-plan-steps {
   display: flex;
   flex-direction: column;
   gap: 1px;
@@ -24,12 +25,14 @@
   list-style: none;
 }
 
-.task-plan-box .task-plan-step {
+.task-plan-box .task-plan-step,
+:is(.workbench-shell, .mobile-drawer-content) .task-plan-box .task-plan-step {
   display: flex;
   align-items: flex-start;
   gap: 8px;
   min-width: 0;
   padding: 4px;
+  border-top: 0;
   border-radius: 5px;
 }
 

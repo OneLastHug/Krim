@@ -6,14 +6,19 @@
   flex: 0 0 auto;
 }
 
-.chat-composer.has-inline-controls {
+.chat-composer.has-inline-controls,
+:is(.workbench-shell, .mobile-drawer-content) .chat-composer.has-inline-controls {
   display: flex;
   align-items: center;
-  gap: 7px;
-  padding: 8px 8px 8px 9px;
+  gap: 8px;
+  width: 100%;
+  min-height: 46px;
+  margin: 0;
+  padding: 8px;
 }
 
-.chat-composer.has-inline-controls .composer-slash-btn {
+.chat-composer.has-inline-controls .composer-slash-btn,
+:is(.workbench-shell, .mobile-drawer-content) .chat-composer.has-inline-controls .composer-slash-btn {
   position: static;
   flex: 0 0 28px;
   width: 28px;
@@ -31,15 +36,29 @@
 }
 
 .chat-composer.has-inline-controls .composer-slash-btn:hover:not(:disabled),
-.chat-composer.has-inline-controls .composer-slash-btn.is-active {
+.chat-composer.has-inline-controls .composer-slash-btn.is-active,
+:is(.workbench-shell, .mobile-drawer-content) .chat-composer.has-inline-controls .composer-slash-btn:hover:not(:disabled),
+:is(.workbench-shell, .mobile-drawer-content) .chat-composer.has-inline-controls .composer-slash-btn.is-active {
   background: var(--foreground);
   color: var(--background);
   border-color: var(--foreground);
 }
 
-.chat-composer.has-inline-controls .chat-compose-actions {
+.chat-composer.has-inline-controls .chat-compose-actions,
+:is(.workbench-shell, .mobile-drawer-content) .chat-composer.has-inline-controls .chat-compose-actions {
   position: static;
   flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+}
+
+/* 底部控制栏左右首尾与上方输入框外边缘 0px 精准对齐 */
+:is(.workbench-shell, .mobile-drawer-content) .chat-controls-left > .control-chip:first-child {
+  margin-left: -8px;
+}
+
+:is(.workbench-shell, .mobile-drawer-content) .chat-controls-right > .context-meter:last-child {
+  margin-right: -7px;
 }
 
 /* Codex 按需模式胶囊（默认模式隐藏，激活 Plan/Goal 才显示） */
@@ -214,4 +233,19 @@
   text-align: center;
   font-size: 11.5px;
   color: var(--muted-foreground);
+}
+
+@media (max-width: 700px) {
+  :is(.workbench-shell, .mobile-drawer-content) .chat-composer.has-inline-controls {
+    min-height: 52px;
+    padding: 6px 8px;
+  }
+
+  :is(.workbench-shell, .mobile-drawer-content) .chat-composer.has-inline-controls .composer-slash-btn {
+    flex: 0 0 36px;
+    width: 36px;
+    min-width: 36px;
+    height: 36px;
+    min-height: 36px;
+  }
 }
