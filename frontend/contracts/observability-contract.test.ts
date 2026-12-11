@@ -377,3 +377,34 @@ test("同轮重新登录中止旧读取且不沿用旧身份快照", async () =>
     },
   );
 });
+
+test("解析后端新增的 diagnostics、gateway 配置与工具诊断字段时不报错", () => {
+  const raw = JSON.parse(JSON.stringify((detailFixtures as { body: Record<string, unknown> }[])[0]!.body)) as Record<string, unknown>;
+  const matching = page.items.find(item => item.session_id === raw.session_id && item.turn_id === raw.turn_id)!;
+  raw.diagnostics = { total_events: 12, degraded: false };
+  raw.configuration = {
+    ...(raw.configuration as Record<string, unknown>),
+    gateway_id: "gw-1",
+    gateway_revision: 3,
+    wire_api: "anthropic",
+    execution_environment: "container",
+  };
+  const tools = raw.tools as Record<string, unknown>[];
+  if (tools.length > 0) {
+    tools[0] = {
+      ...tools[0],
+      failure_origin: "tool_runtime",
+      failure_disposition: "retryable",
+      approval_wait_ms: 15,
+      exec_ms: 42.5,
+    };
+  }
+  const parsed = parseTurnObservations(raw, matching);
+  expect(parsed.configuration?.wire_api).toBe("anthropic");
+  expect(parsed.configuration?.gateway_id).toBe("gw-1");
+  expect(parsed.diagnostics).toEqual({ total_events: 12, degraded: false });
+  if (parsed.tools.length > 0) {
+    expect(parsed.tools[0]!.exec_ms).toBe(42.5);
+    expect(parsed.tools[0]!.failure_origin).toBe("tool_runtime");
+  }
+});

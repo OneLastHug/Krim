@@ -1,11 +1,23 @@
 import { object, RequestError } from "../api";
 
-export type GatewayProtocol = "chat_completions" | "responses";
+export type GatewayProtocol = "chat_completions" | "responses" | "anthropic";
 export type GatewayThinking = "omit" | "enabled" | "disabled";
 export interface Gateway { id: string; name: string; baseUrl: string; protocol: GatewayProtocol; keySet: boolean; apiKeyEnv?: string | null }
 export interface GatewayModelLevel { id: string; label: string; effort: string; thinking: GatewayThinking }
-export interface GatewayModel { id: string; gatewayId: string; modelId: string; displayName: string; levels: GatewayModelLevel[]; vision?: boolean; maxOutputTokens?: number | null }
+export interface GatewayModel {
+  id: string;
+  gatewayId: string;
+  modelId: string;
+  displayName: string;
+  levels: GatewayModelLevel[];
+  vision?: boolean;
+  maxOutputTokens?: number | null;
+  contextWindowTokens?: number | null;
+  compactionTriggerTokens?: number | null;
+}
 export interface GatewayDiscoveryDraft { gatewayId?: string; baseUrl: string; protocol: GatewayProtocol; apiKeyEnv?: string | null; keyDraft?: string | null }
+export interface GatewayTestDraft extends GatewayDiscoveryDraft { modelId?: string | null }
+export interface GatewayTestResult { ok: boolean; protocol: GatewayProtocol; model_id: string | null; models_count: number | null; latency_ms: number }
 export interface GatewaySelection { modelId: string | null; levelId: string | null }
 export interface WireSelection { gateway_id: string; model_id: string; reasoning_level: string | null }
 export interface GatewayDocument { revision: number; gateways: Gateway[]; models: GatewayModel[]; selection: GatewaySelection }
@@ -33,7 +45,7 @@ export function parseGatewayDocument(raw: unknown): GatewayDocument {
   const models: GatewayModel[] = [];
   const gateways = v.gateways.map(rawGateway => {
     const g = object(rawGateway);
-    if (!["chat_completions", "responses"].includes(String(g.wire_api)) || typeof g.api_key_set !== "boolean" || !Array.isArray(g.models)) throw new Error("供应商响应无效");
+    if (!["chat_completions", "responses", "anthropic"].includes(String(g.wire_api)) || typeof g.api_key_set !== "boolean" || !Array.isArray(g.models)) throw new Error("供应商响应无效");
     const id = string(g.gateway_id);
     for (const rawModel of g.models) {
       const m = object(rawModel), wireId = string(m.id);
@@ -42,8 +54,23 @@ export function parseGatewayDocument(raw: unknown): GatewayDocument {
         if (l.thinking !== null && l.thinking !== undefined && l.thinking !== "enabled" && l.thinking !== "disabled") throw new Error("推理配置响应无效");
         return { id: levelId, label: nullableString(l.display_name) || levelId, effort: nullableString(l.effort) || "", thinking: l.thinking == null ? "omit" as const : l.thinking };
       });
-      if (typeof m.allow_images !== "boolean" || m.max_output_tokens != null && (typeof m.max_output_tokens !== "number" || !Number.isSafeInteger(m.max_output_tokens) || m.max_output_tokens < 1)) throw new Error("模型能力响应无效");
-      models.push({ id: modelKey(id, wireId), gatewayId: id, modelId: wireId, displayName: string(m.display_name), levels, vision: m.allow_images, maxOutputTokens: m.max_output_tokens ?? null } as GatewayModel);
+      if (
+        typeof m.allow_images !== "boolean"
+        || m.max_output_tokens != null && (typeof m.max_output_tokens !== "number" || !Number.isSafeInteger(m.max_output_tokens) || m.max_output_tokens < 1)
+        || m.context_window_tokens != null && (typeof m.context_window_tokens !== "number" || !Number.isSafeInteger(m.context_window_tokens) || m.context_window_tokens < 1024)
+        || m.compaction_trigger_tokens != null && (typeof m.compaction_trigger_tokens !== "number" || !Number.isSafeInteger(m.compaction_trigger_tokens) || m.compaction_trigger_tokens < 512)
+      ) throw new Error("模型能力响应无效");
+      models.push({
+        id: modelKey(id, wireId),
+        gatewayId: id,
+        modelId: wireId,
+        displayName: string(m.display_name),
+        levels,
+        vision: m.allow_images,
+        maxOutputTokens: m.max_output_tokens ?? null,
+        contextWindowTokens: (m.context_window_tokens as number | null | undefined) ?? null,
+        compactionTriggerTokens: (m.compaction_trigger_tokens as number | null | undefined) ?? null,
+      } as GatewayModel);
     }
     return { id, name: string(g.name), baseUrl: string(g.base_url), protocol: g.wire_api as GatewayProtocol, keySet: g.api_key_set, apiKeyEnv: nullableString(g.api_key_env) };
   });
@@ -73,6 +100,45 @@ export function gatewayDiscoveryBody(draft: GatewayDiscoveryDraft, expectedRevis
     ...(typeof draft.keyDraft === "string" && draft.keyDraft ? { api_key: draft.keyDraft } : {}),
     ...(draft.keyDraft === null ? { clear_api_key: true } : {}),
   };
+}
+export function gatewayTestBody(draft: GatewayTestDraft, expectedRevision: number) {
+  const modelId = draft.modelId?.trim();
+  return {
+    ...gatewayDiscoveryBody(draft, expectedRevision),
+    ...(modelId ? { model_id: modelId } : {}),
+  };
+}
+export function parseGatewayTestResult(raw: unknown): GatewayTestResult {
+  const v = object(raw);
+  if (typeof v.ok !== "boolean" || !["chat_completions", "responses", "anthropic"].includes(String(v.protocol)) || typeof v.latency_ms !== "number") {
+    throw new Error("连接测试响应无效。");
+  }
+  return {
+    ok: v.ok,
+    protocol: v.protocol as GatewayProtocol,
+    model_id: nullableString(v.model_id),
+    models_count: typeof v.models_count === "number" ? v.models_count : null,
+    latency_ms: v.latency_ms,
+  };
+}
+export function gatewayTestError(error: unknown): string {
+  if (error instanceof RequestError) {
+    const messages: Record<string, string> = {
+      provider_auth: "鉴权失败，请检查 API Key 是否正确或已过期。",
+      provider_auth_error: "鉴权失败，请检查 API Key 是否正确或已过期。",
+      provider_model_not_found: "测试模型不存在或当前端点不支持该模型 ID。",
+      provider_rate_limited: "端点触发速率限制（HTTP 429），请稍后重试。",
+      provider_quota_exceeded: "账户余额或配额不足（HTTP 402）。",
+      provider_invalid_request: "端点拒绝了请求参数，请检查所选协议与模型 ID。",
+      provider_upstream_unavailable: "上游模型服务暂时不可用（5xx），请稍后重试。",
+      provider_models_unsupported: "端点未开放 /models，请先添加一个模型 ID 再测试连接。",
+      provider_timeout: "连接超时，请检查 API 地址和网络连通性。",
+      provider_network: "无法连接到端点，请检查 API 地址和服务器网络。",
+      provider_redirect: "端点返回重定向，请填写最终 API 基础地址。",
+    };
+    return messages[error.code] ?? gatewayDiscoveryError(error);
+  }
+  return error instanceof Error ? error.message : "连接测试失败，请检查网络后重试。";
 }
 export function gatewayDiscoveryError(error: unknown): string {
   if (error instanceof RequestError) {
@@ -107,7 +173,15 @@ export function gatewayUpdate(document: GatewayDocument, requestKey: string, cre
       api_key_env: credential?.id === g.id && credential.value !== undefined ? null : g.apiKeyEnv ?? null,
       ...(credential?.id === g.id && typeof credential.value === "string" && credential.value ? { api_key: credential.value } : {}),
       ...(credential?.id === g.id && credential.value === null ? { clear_api_key: true } : {}),
-      models: document.models.filter(m => m.gatewayId === g.id).map(m => ({ id: m.modelId, display_name: m.displayName, allow_images: m.vision ?? false, max_output_tokens: m.maxOutputTokens ?? null, reasoning_levels: Object.fromEntries(m.levels.map(l => [l.id, { display_name: l.label, effort: l.effort || null, thinking: l.thinking === "omit" ? null : l.thinking }])) })),
+      models: document.models.filter(m => m.gatewayId === g.id).map(m => ({
+        id: m.modelId,
+        display_name: m.displayName,
+        allow_images: m.vision ?? false,
+        max_output_tokens: m.maxOutputTokens ?? null,
+        ...(m.contextWindowTokens != null ? { context_window_tokens: m.contextWindowTokens } : {}),
+        ...(m.compactionTriggerTokens != null ? { compaction_trigger_tokens: m.compactionTriggerTokens } : {}),
+        reasoning_levels: Object.fromEntries(m.levels.map(l => [l.id, { display_name: l.label, effort: l.effort || null, thinking: l.thinking === "omit" ? null : l.thinking }])),
+      })),
     })),
     default_selection: toWireSelection(document.selection, document.models),
   };

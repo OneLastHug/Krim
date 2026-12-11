@@ -293,6 +293,31 @@ class GatewayRuntime:
             target_key, base, principal_id, revision, chosen, config, reasoning_effort=effort,
         )
 
+    async def for_host_override(
+        self,
+        principal_id: str,
+        target_key: str,
+        reasoning_effort: str | None,
+    ) -> RunBinding:
+        """为宿主主配置模型应用（或清除）会话级 reasoning_effort 覆盖。"""
+        effort = _validate_reasoning_effort(reasoning_effort)
+        base = self.runs.bindings.get(target_key)
+        if base is None:
+            raise ServiceError("provider_not_configured", 503)
+        if effort is None:
+            return base
+        if not isinstance(base.loop.provider, OpenAICompatibleProvider):
+            raise ServiceError("provider_not_configured", 503)
+        override_config = base.loop.provider.config.model_copy(
+            update={"reasoning_effort": effort}
+        )
+        return await self._binding_with_marker(
+            target_key,
+            base,
+            _host_override_marker(principal_id, effort),
+            override_config,
+        )
+
     async def for_target(
         self,
         target_key: str,

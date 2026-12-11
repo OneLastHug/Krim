@@ -22,6 +22,7 @@ CI_TESTS = (
     "tests/core/test_batch1_stability_and_errors.py",
     "tests/core/test_batch2_performance_and_efficiency.py",
     "tests/core/test_batch3_standalone_and_ergonomics.py",
+    "tests/core/test_batch4_anthropic_context_and_worker.py",
     "tests/core/test_observability_o0_and_eval_e0.py",
     "tests/core/test_storage.py",
     "tests/coding_agent/test_external_acceptance.py",

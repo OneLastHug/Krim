@@ -171,11 +171,13 @@ def _stream_error(raw: Any) -> ProviderError:
 class OpenAICompatibleConfig(StrictModel):
     base_url: str = Field(min_length=1, max_length=2048, repr=False)
     model: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
-    wire_api: Literal["chat_completions", "responses"] = "chat_completions"
+    wire_api: Literal["chat_completions", "responses", "anthropic"] = "chat_completions"
     api_key: SecretStr = Field(default=SecretStr(""), repr=False)
     # None = 请求不带max_tokens/max_output_tokens，输出上限交给供应商真实
     # 能力；显式数值仍是"单次请求的生成预算"，不是累计输出配额。
     max_output_tokens: int | None = Field(default=None, ge=1)
+    context_window_tokens: int | None = Field(default=None, ge=1024)
+    compaction_trigger_tokens: int | None = Field(default=None, ge=512)
     reasoning_effort: str | None = Field(
         default=None, min_length=1, max_length=64, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$"
     )
@@ -941,6 +943,8 @@ class OpenAICompatibleProvider:
         self.closed = False
 
     async def _guard_request(self, request: httpx.Request) -> None:
+        if self.config.wire_api == "anthropic":
+            return
         boundary = self._boundary.get()
         if not self.config.api_key.get_secret_value():
             request.headers.pop("Authorization", None)
@@ -973,6 +977,8 @@ class OpenAICompatibleProvider:
             raise boundary.error
 
     async def _guard_response(self, response: httpx.Response) -> None:
+        if self.config.wire_api == "anthropic":
+            return
         boundary = self._boundary.get()
         boundary.response = response
         code = None
@@ -1046,6 +1052,10 @@ class OpenAICompatibleProvider:
             config.pop("allow_images", None)
         if self.config.wire_api == "chat_completions":
             config.pop("wire_api", None)
+        if self.config.context_window_tokens is None:
+            config.pop("context_window_tokens", None)
+        if self.config.compaction_trigger_tokens is None:
+            config.pop("compaction_trigger_tokens", None)
         return (
             id(self.config),
             self.config.base_url,
@@ -1095,8 +1105,8 @@ class OpenAICompatibleProvider:
             result["reasoning_effort"] = self.config.reasoning_effort
         if self.config.thinking is not None:
             result["thinking"] = self.config.thinking
-        if self.config.wire_api == "responses":
-            result["wire_api"] = "responses"
+        if self.config.wire_api in {"responses", "anthropic"}:
+            result["wire_api"] = self.config.wire_api
         return result
 
     def execution_limits(self) -> dict[str, JsonValue]:
@@ -1178,6 +1188,26 @@ class OpenAICompatibleProvider:
                 max_tool_calls = step_cap
             else:
                 max_tool_calls = min(max_tool_calls, step_cap)
+        if self.config.wire_api == "anthropic":
+            from .anthropic_protocol import stream_anthropic
+
+            self.calls += 1
+            self.active += 1
+            try:
+                async for anthropic_event in stream_anthropic(
+                    self._client,
+                    self.config,
+                    messages,
+                    tools,
+                    max_tool_calls,
+                    include_progress=include_progress,
+                    retry_wait=self._retry_wait,
+                ):
+                    yield anthropic_event
+            finally:
+                self.active -= 1
+                self.streams_closed += 1
+            return
         responses = self.config.wire_api == "responses"
         # Keep each protocol's native token field; Responses requests are stateless.
         # None leaves the output cap to the provider's real capability: no invented
@@ -1235,6 +1265,8 @@ class OpenAICompatibleProvider:
                 argument_bytes = 0
                 streamed_arguments: dict[str, int] = {}
                 forwarded = False
+                pending_whitespace: list[str] = []
+                pending_ws_bytes = 0
 
                 def bind_tool_input(
                     stream_id: str, boundary: _StreamBoundary | _ResponsesBoundary = boundary,
@@ -1275,7 +1307,23 @@ class OpenAICompatibleProvider:
                                 forwarded = True
                                 yield ModelUsage(usage=boundary.snapshots.pop(0), final=False)
                             if isinstance(event, ai.events.TextDelta):
-                                for part in _texts(event.chunk):
+                                chunk = event.chunk
+                                if not forwarded and not chunk.strip():
+                                    chunk_bytes = len(chunk.encode("utf-8"))
+                                    if pending_ws_bytes + chunk_bytes <= 256:
+                                        pending_whitespace.append(chunk)
+                                        pending_ws_bytes += chunk_bytes
+                                        if include_progress:
+                                            yield ModelProgress(
+                                                phase="response",
+                                                argument_bytes=argument_bytes,
+                                            )
+                                        continue
+                                if pending_whitespace:
+                                    chunk = "".join(pending_whitespace) + chunk
+                                    pending_whitespace.clear()
+                                    pending_ws_bytes = 0
+                                for part in _texts(chunk):
                                     if include_progress:
                                         forwarded = True
                                         yield ModelProgress(
@@ -1284,6 +1332,8 @@ class OpenAICompatibleProvider:
                                     forwarded = True
                                     yield ModelText(text=part)
                             elif isinstance(event, ai.events.ToolStart):
+                                pending_whitespace.clear()
+                                pending_ws_bytes = 0
                                 if include_progress:
                                     forwarded = True
                                     yield ModelProgress(
@@ -1363,6 +1413,17 @@ class OpenAICompatibleProvider:
                     # 调用 ID 和参数必须同时通过 SDK 聚合与 Krim 的严格 JSON 校验。
                     if boundary.response is not None:
                         await settled(boundary.response.aclose())
+                    if pending_whitespace and not complete:
+                        for part in _texts("".join(pending_whitespace)):
+                            if include_progress:
+                                forwarded = True
+                                yield ModelProgress(
+                                    phase="text", argument_bytes=argument_bytes
+                                )
+                            forwarded = True
+                            yield ModelText(text=part)
+                        pending_whitespace.clear()
+                        pending_ws_bytes = 0
                     for call in complete:
                         forwarded = True
                         yield call

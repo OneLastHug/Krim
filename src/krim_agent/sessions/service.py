@@ -111,6 +111,51 @@ def _decode_trace_cursor(cursor: str | None, scope: str) -> tuple[float, str] | 
         raise ServiceError("invalid_cursor", 416) from None
 
 
+def resolve_session_context_policy(settings: Settings, binding: Any) -> ContextPolicy:
+    """Resolve effective session ContextPolicy from model config, settings, and defaults."""
+    provider = binding.loop.provider
+    is_oai = isinstance(provider, OpenAICompatibleProvider)
+    output = provider.config.max_output_tokens if is_oai else 2048
+    model_window = provider.config.context_window_tokens if is_oai else None
+    model_trigger = provider.config.compaction_trigger_tokens if is_oai else None
+    capacity = binding.settings.request_capacity(provider)
+    configured_bytes = settings.context_max_bytes
+    default_policy = ContextPolicy()
+
+    configured_window = getattr(settings, "context_window_tokens", None)
+    if isinstance(model_window, int) and not isinstance(model_window, bool):
+        window_tokens = model_window
+    elif isinstance(configured_window, int) and not isinstance(configured_window, bool):
+        window_tokens = configured_window
+    else:
+        window_tokens = default_policy.max_tokens
+
+    configured_trigger = getattr(settings, "context_compaction_trigger_tokens", None)
+    if isinstance(model_trigger, int) and not isinstance(model_trigger, bool):
+        raw_trigger = model_trigger
+    elif isinstance(configured_trigger, int) and not isinstance(configured_trigger, bool):
+        raw_trigger = configured_trigger
+    elif window_tokens != default_policy.max_tokens:
+        raw_trigger = max(1, int(window_tokens * 0.88))
+    else:
+        raw_trigger = default_policy.compaction_trigger_tokens
+
+    reserved_floor = settings.context_reserved_output_tokens or 0
+    reserved_default = output or default_policy.reserved_output_tokens
+    max_reserved = max(1, window_tokens - 1)
+    reserved_output = min(max(reserved_floor, min(reserved_default, max(1, window_tokens // 2))),
+                          max_reserved)
+    max_trigger = max(1, window_tokens - reserved_output)
+    trigger_tokens = min(raw_trigger, max_trigger)
+    return ContextPolicy(
+        max_bytes=minimum_limit(capacity, configured_bytes),
+        max_messages=settings.context_max_messages,
+        max_tokens=window_tokens,
+        compaction_trigger_tokens=trigger_tokens,
+        reserved_output_tokens=reserved_output,
+    )
+
+
 def _encode_trace_cursor(scope: str, item: TraceIndexItem) -> str:
     payload = {
         "version": 1,
@@ -462,31 +507,23 @@ class SessionService:
                     raise ServiceError("provider_not_configured", 503)
                 raise ServiceError("invalid_input", 422)
         binding.assert_current()
-        output = (
-            binding.loop.provider.config.max_output_tokens
-            if isinstance(binding.loop.provider, OpenAICompatibleProvider)
-            else 2048
-        )
-        capacity = binding.settings.request_capacity(binding.loop.provider)
-        configured_bytes = self.settings.context_max_bytes
+        inherited = resolve_session_context_policy(self.settings, binding)
         default_policy = ContextPolicy()
-        configured_trigger = getattr(self.settings, "context_compaction_trigger_tokens", None)
-        trigger_tokens = (
-            configured_trigger
-            if isinstance(configured_trigger, int) and not isinstance(configured_trigger, bool)
-            else default_policy.compaction_trigger_tokens
-        )
-        output_headroom = max(1, default_policy.max_tokens - trigger_tokens)
-        inherited = ContextPolicy(
-            max_bytes=minimum_limit(capacity, configured_bytes),
-            max_messages=self.settings.context_max_messages,
-            compaction_trigger_tokens=trigger_tokens,
-            reserved_output_tokens=max(
-                self.settings.context_reserved_output_tokens or 0,
-                min(output or default_policy.reserved_output_tokens, output_headroom),
-            ),
-        )
         policy = upgrade_to_token_window(body.context_policy) if body.context_policy else inherited
+        if (
+            body.context_policy is not None
+            and policy.max_tokens == default_policy.max_tokens
+            and inherited.max_tokens != default_policy.max_tokens
+        ):
+            policy = policy.model_copy(
+                update={
+                    "max_tokens": inherited.max_tokens,
+                    "compaction_trigger_tokens": min(
+                        policy.compaction_trigger_tokens,
+                        inherited.compaction_trigger_tokens,
+                    ),
+                }
+            )
         if (
             body.context_policy is not None
             and policy.compaction_trigger_tokens == default_policy.compaction_trigger_tokens

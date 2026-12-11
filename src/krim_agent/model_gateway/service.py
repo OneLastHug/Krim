@@ -280,6 +280,8 @@ class ModelGatewayService:
                 thinking,
                 max_output_tokens=model.get("max_output_tokens"),
                 allow_images=model.get("allow_images", False),
+                context_window_tokens=model.get("context_window_tokens"),
+                compaction_trigger_tokens=model.get("compaction_trigger_tokens"),
             )
             return config, chosen, row["revision"]
 
@@ -456,6 +458,8 @@ class ModelGatewayService:
         *,
         max_output_tokens: object,
         allow_images: object,
+        context_window_tokens: object = None,
+        compaction_trigger_tokens: object = None,
     ) -> OpenAICompatibleConfig:
         payload: dict[str, object] = {
             "base_url": gateway.get("base_url"),
@@ -465,6 +469,10 @@ class ModelGatewayService:
             "max_output_tokens": max_output_tokens,
             "allow_images": allow_images,
         }
+        if context_window_tokens is not None:
+            payload["context_window_tokens"] = context_window_tokens
+        if compaction_trigger_tokens is not None:
+            payload["compaction_trigger_tokens"] = compaction_trigger_tokens
         if effort is not None:
             payload["reasoning_effort"] = effort
         if thinking is not None:

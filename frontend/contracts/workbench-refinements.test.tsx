@@ -219,11 +219,13 @@ test("已有上报用量的后台刷新保留表格，不增加加载提示", as
   expect(host.innerHTML).toBe(before);
   expect(host.querySelector('[aria-label="上次请求上报用量"]')).not.toBeNull();
 });
-test("仅首次无快照时显示读取反馈，错误后仍可重试", async () => {
+test("首次无快照静默刷新不插入读取中文案，错误后仍可重试", async () => {
   const value = { ...context(), turnId: "turn", used: null, loading: true };
   await act(async () => root.render(<ContextSummary context={value} compactView/>));
-  expect(host.querySelector('[role="status"]')?.textContent).toBe("正在读取上下文用量…");
+  expect(host.querySelector('[role="status"]')).toBeNull();
+  expect(host.textContent).not.toContain("正在读取");
   expect(host.textContent).not.toContain("上次请求未上报用量");
+  expect(host.querySelector(".g-context-empty-track")).not.toBeNull();
   await act(async () => root.render(<ContextSummary context={{ ...value, loading: false, error: "读取失败" }} compactView/>));
   expect(host.textContent).toContain("读取失败");
   await act(async () => host.querySelector<HTMLButtonElement>("button")!.click());

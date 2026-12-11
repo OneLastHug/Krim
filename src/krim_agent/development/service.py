@@ -251,7 +251,7 @@ class PreviewRegisterInput(StrictModel):
 
 
 class PreviewInput(StrictModel):
-    preview_id: str = Field(min_length=1, max_length=128)
+    preview_id: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 class PreviewStatusInput(PreviewInput):
@@ -1673,22 +1673,42 @@ class DevelopmentService:
         if isinstance(parameters, PreviewInput):
             try:
                 selected = self.require_previews()
-                preview_record = await selected.repository.get(parameters.preview_id)
-                if (
-                    preview_record.handle.environment.owner_id != scope.actor.principal_id
-                    or preview_record.handle.environment.project_id != scope.environment.project_id
-                    or (preview_record.handle.environment.environment_id
-                        != scope.environment.environment_id)
-                    or preview_record.handle.environment.generation != scope.environment.generation
-                    or preview_record.process.ownership.session_id != scope.ownership.session_id
-                ):
-                    raise ServiceError("permission_denied", 403)
-                if isinstance(parameters, PreviewStatusInput):
-                    handle = await self.inspect_preview(
-                        scope.actor, parameters.preview_id, wait_seconds=parameters.wait_seconds,
+                if parameters.preview_id is None:
+                    active_handle = await self.latest_ready_preview(
+                        scope.actor, scope.environment.project_id,
                     )
+                    if isinstance(parameters, PreviewStatusInput):
+                        handle = await self.inspect_preview(
+                            scope.actor,
+                            active_handle.preview_id,
+                            wait_seconds=parameters.wait_seconds,
+                        )
+                    else:
+                        handle = await self.stop_preview(
+                            scope.actor, active_handle.preview_id,
+                        )
                 else:
-                    handle = await self.stop_preview(scope.actor, parameters.preview_id)
+                    preview_record = await selected.repository.get(parameters.preview_id)
+                    if (
+                        preview_record.handle.environment.owner_id != scope.actor.principal_id
+                        or preview_record.handle.environment.project_id
+                        != scope.environment.project_id
+                        or (preview_record.handle.environment.environment_id
+                            != scope.environment.environment_id)
+                        or preview_record.handle.environment.generation
+                        != scope.environment.generation
+                        or preview_record.process.ownership.session_id
+                        != scope.ownership.session_id
+                    ):
+                        raise ServiceError("permission_denied", 403)
+                    if isinstance(parameters, PreviewStatusInput):
+                        handle = await self.inspect_preview(
+                            scope.actor,
+                            parameters.preview_id,
+                            wait_seconds=parameters.wait_seconds,
+                        )
+                    else:
+                        handle = await self.stop_preview(scope.actor, parameters.preview_id)
             except ServiceError as error:
                 if not isinstance(parameters, PreviewStatusInput) or error.code not in {
                     "not_found", "workspace_busy", "preview_inactive", "preview_not_ready",
@@ -2107,9 +2127,11 @@ class DevelopmentService:
                  "before claiming success. "
                  "Use the product preview UI; access_path is a POST API, not a public GET link."),
                 ("preview_status", PreviewStatusInput, "read",
-                 "Inspect or wait for an authorized preview; returns no browser ticket."),
+                 "Inspect or wait for an authorized preview; omit preview_id to inspect the "
+                 "project's latest active preview. Returns no browser ticket."),
                 ("preview_stop", PreviewInput, "write",
-                 "Revoke preview access and stop its registered service."),
+                 "Revoke preview access and stop its registered service; omit preview_id to stop "
+                 "the project's active preview (e.g. when project_service_running blocks edits)."),
             ])
         if self.browsers is not None:
             specs.extend([

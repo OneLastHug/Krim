@@ -4,25 +4,33 @@ import { useModelGateways, type ModelGatewayContext } from "../hooks/use-model-g
 import { Button } from "./ui/button";
 import { KrimSelect } from "./ui/krim-select";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle } from "./ui/dialog";
-import { gatewayDiscoveryError, type Gateway, type GatewayModel, type GatewayModelLevel, type GatewayProtocol, type GatewayThinking } from "../lib/model-gateways";
-import { appendReasoningPreset, OUTPUT_TOKEN_PRESETS, PROTOCOL_HINTS, REASONING_EFFORTS, REASONING_PRESETS, reasoningWirePreview } from "../lib/model-gateway-presets";
+import { gatewayDiscoveryError, gatewayTestError, type Gateway, type GatewayModel, type GatewayModelLevel, type GatewayProtocol, type GatewayThinking } from "../lib/model-gateways";
+import { appendReasoningPreset, autoCompactionTrigger, CONTEXT_WINDOW_PRESETS, DEFAULT_CONTEXT_WINDOW_TOKENS, formatContextTokens, OUTPUT_TOKEN_PRESETS, PROTOCOL_HINTS, REASONING_EFFORTS, REASONING_PRESETS, reasoningWirePreview } from "../lib/model-gateway-presets";
 import "./model-gateway-settings.css";
 
 export interface ModelGatewaySettingsProps {}
 
 type Preset = { id: string; name: string; hint: string; url: string; protocol: GatewayProtocol; group: string; icon: typeof Network };
 const PRESETS: Preset[] = [
+  { id: "anthropic", name: "Anthropic", hint: "api.anthropic.com · 原生协议", url: "https://api.anthropic.com/v1", protocol: "anthropic", group: "API 服务", icon: Cpu },
+  { id: "openai", name: "OpenAI", hint: "api.openai.com · Responses", url: "https://api.openai.com/v1", protocol: "responses", group: "API 服务", icon: Network },
+  { id: "openrouter", name: "OpenRouter", hint: "openrouter.ai/api/v1", url: "https://openrouter.ai/api/v1", protocol: "chat_completions", group: "API 服务", icon: Network },
   { id: "deepseek", name: "DeepSeek", hint: "api.deepseek.com", url: "https://api.deepseek.com/v1", protocol: "chat_completions", group: "API 服务", icon: Cpu },
-  { id: "openai", name: "OpenAI 兼容", hint: "官方 API 或中转", url: "", protocol: "chat_completions", group: "API 服务", icon: Network },
+  { id: "gemini", name: "Google Gemini", hint: "OpenAI 兼容接口", url: "https://generativelanguage.googleapis.com/v1beta/openai", protocol: "chat_completions", group: "API 服务", icon: Network },
+  { id: "dashscope", name: "阿里云百炼", hint: "dashscope.aliyuncs.com", url: "https://dashscope.aliyuncs.com/compatible-mode/v1", protocol: "chat_completions", group: "API 服务", icon: Network },
+  { id: "siliconflow", name: "硅基流动", hint: "api.siliconflow.cn/v1", url: "https://api.siliconflow.cn/v1", protocol: "chat_completions", group: "API 服务", icon: Network },
+  { id: "volcengine", name: "火山方舟", hint: "ark.cn-beijing.volces.com", url: "https://ark.cn-beijing.volces.com/api/v3", protocol: "chat_completions", group: "API 服务", icon: Network },
+  { id: "openai-compat", name: "OpenAI 兼容", hint: "官方 API 或中转", url: "", protocol: "chat_completions", group: "API 服务", icon: Network },
   { id: "ollama", name: "Ollama", hint: "localhost:11434", url: "http://localhost:11434/v1", protocol: "chat_completions", group: "本地与自定义", icon: Server },
   { id: "lmstudio", name: "LM Studio", hint: "localhost:1234", url: "http://localhost:1234/v1", protocol: "chat_completions", group: "本地与自定义", icon: Server },
+  { id: "vllm", name: "vLLM", hint: "localhost:8000", url: "http://localhost:8000/v1", protocol: "chat_completions", group: "本地与自定义", icon: Server },
   { id: "custom", name: "自定义", hint: "任意兼容的 API 地址", url: "", protocol: "chat_completions", group: "本地与自定义", icon: Plus },
 ];
 const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
 const GATEWAY_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const LEVEL_ID = /^[A-Za-z0-9._-]{1,32}$/;
 const EFFORT = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
-const PROTOCOLS = [["chat_completions", "Chat Completions"], ["responses", "Responses"]] as const;
+const PROTOCOLS = [["chat_completions", "Chat Completions"], ["responses", "Responses"], ["anthropic", "Anthropic"]] as const;
 const THINKING = [["omit", "跟随模型"], ["enabled", "开启"], ["disabled", "关闭"]] as const;
 
 function nextGatewayId(ids: string[]): string {
@@ -147,7 +155,7 @@ function isUnknownMessage(message: string) {
 }
 
 function ProviderEditor({ api, initial, preset, onClose, onSaved, onReloaded, onRemove }: ProviderEditorProps) {
-  const [name, setName] = useState(initial?.name ?? (preset?.id === "custom" || preset?.id === "openai" ? "" : preset?.name ?? ""));
+  const [name, setName] = useState(initial?.name ?? (preset?.id === "custom" || preset?.id === "openai-compat" ? "" : preset?.name ?? ""));
   const [url, setUrl] = useState(initial?.baseUrl ?? preset?.url ?? "");
   const [protocol, setProtocol] = useState<GatewayProtocol>(initial?.protocol ?? preset?.protocol ?? "chat_completions");
   const [key, setKey] = useState("");
@@ -155,9 +163,11 @@ function ProviderEditor({ api, initial, preset, onClose, onSaved, onReloaded, on
   const [clearKey, setClearKey] = useState(false);
   const [models, setModels] = useState<ModelDraft[]>(() => api.models.filter(model => model.gatewayId === initial?.id).map(model => ({ ...model, levels: model.levels.map(level => ({ ...level })), expanded: false })));
   const [discovery, setDiscovery] = useState<{ loading: boolean; models: GatewayModel[] | null; selected: Set<string>; query: string; error: string }>({ loading: false, models: null, selected: new Set(), query: "", error: "" });
+  const [connTest, setConnTest] = useState<{ loading: boolean; ok: boolean | null; message: string }>({ loading: false, ok: null, message: "" });
   const discoveryTicket = useRef(0);
+  const testTicket = useRef(0);
   const editorLive = useRef(true);
-  useEffect(() => { editorLive.current = true; return () => { editorLive.current = false; discoveryTicket.current++; }; }, []);
+  useEffect(() => { editorLive.current = true; return () => { editorLive.current = false; discoveryTicket.current++; testTicket.current++; }; }, []);
   const [reasoningOpen, setReasoningOpen] = useState<Record<string, boolean>>({});
   const [reasoningPreset, setReasoningPreset] = useState<Record<string, string>>({});
   const [error, setError] = useState("");
@@ -172,7 +182,7 @@ function ProviderEditor({ api, initial, preset, onClose, onSaved, onReloaded, on
   const providerId = useRef(initial?.id ?? nextGatewayId(api.gateways.map(gateway => gateway.id)));
   const sequence = useRef(0);
   const controlsBusy = api.loading || api.saving || deleteBusy;
-  const formBusy = controlsBusy || discovery.loading || !api.canWrite;
+  const formBusy = controlsBusy || discovery.loading || connTest.loading || !api.canWrite;
   const existingModelIds = new Set(models.map(model => model.modelId.trim()));
   const discoveredMatches = (discovery.models ?? []).filter(model => `${model.modelId} ${model.displayName}`.toLowerCase().includes(discovery.query.trim().toLowerCase()));
   const availableMatches = discoveredMatches.filter(model => !existingModelIds.has(model.modelId));
@@ -180,7 +190,39 @@ function ProviderEditor({ api, initial, preset, onClose, onSaved, onReloaded, on
 
   function invalidateDiscovery() {
     discoveryTicket.current++;
+    testTicket.current++;
     setDiscovery({ loading: false, models: null, selected: new Set(), query: "", error: "" });
+    setConnTest({ loading: false, ok: null, message: "" });
+  }
+
+  async function runConnectionTest() {
+    if (formBusy || needsReload || !url.trim()) return;
+    const ticket = ++testTicket.current;
+    const probeModel = models.find(item => MODEL_ID.test(item.modelId.trim()))?.modelId.trim() ?? null;
+    setConnTest({ loading: true, ok: null, message: "" });
+    try {
+      const result = await api.testConnection({
+        gatewayId: initial?.id,
+        baseUrl: url,
+        protocol,
+        apiKeyEnv: initial?.apiKeyEnv,
+        keyDraft: clearKey ? null : key.trim() || undefined,
+        modelId: probeModel,
+      });
+      if (!editorLive.current || ticket !== testTicket.current) return;
+      const protoLabel = PROTOCOLS.find(([id]) => id === result.protocol)?.[1] ?? result.protocol;
+      const detail = result.model_id
+        ? `模型 ${result.model_id} 可用`
+        : result.models_count !== null
+          ? `检测到 ${result.models_count} 个端点模型`
+          : "端点连通正常";
+      setConnTest({ loading: false, ok: true, message: `连接成功（${protoLabel} · ${result.latency_ms} ms · ${detail}）` });
+    } catch (caught) {
+      if (!editorLive.current || ticket !== testTicket.current) return;
+      const message = gatewayTestError(caught);
+      setConnTest({ loading: false, ok: false, message });
+      if (isUnknownMessage(message)) { setError(message); setNeedsReload(true); }
+    }
   }
 
   async function discoverModels() {
@@ -235,7 +277,7 @@ function ProviderEditor({ api, initial, preset, onClose, onSaved, onReloaded, on
     const id = `model-draft-${++sequence.current}`;
     setModels(rows => [
       ...rows.map(model => ({ ...model, expanded: false })),
-      { id, gatewayId: providerId.current, modelId: "", displayName: "", levels: [], vision: false, maxOutputTokens: null, expanded: true },
+      { id, gatewayId: providerId.current, modelId: "", displayName: "", levels: [], vision: false, maxOutputTokens: null, contextWindowTokens: DEFAULT_CONTEXT_WINDOW_TOKENS, compactionTriggerTokens: null, expanded: true },
     ]);
   }
 
@@ -285,6 +327,17 @@ function ProviderEditor({ api, initial, preset, onClose, onSaved, onReloaded, on
       if (model.maxOutputTokens !== null && model.maxOutputTokens !== undefined && (!Number.isSafeInteger(model.maxOutputTokens) || model.maxOutputTokens <= 0)) {
         modelError(model, "最大输出 Token 需为正整数。");
         return;
+      }
+      if (model.contextWindowTokens !== null && model.contextWindowTokens !== undefined && (!Number.isSafeInteger(model.contextWindowTokens) || model.contextWindowTokens < 1024)) {
+        modelError(model, "上下文窗口需为不少于 1024 的整数。");
+        return;
+      }
+      if (model.compactionTriggerTokens !== null && model.compactionTriggerTokens !== undefined) {
+        const effectiveWindow = model.contextWindowTokens ?? DEFAULT_CONTEXT_WINDOW_TOKENS;
+        if (!Number.isSafeInteger(model.compactionTriggerTokens) || model.compactionTriggerTokens < 512 || model.compactionTriggerTokens >= effectiveWindow) {
+          modelError(model, "自动整理阈值须为不少于 512 且小于上下文窗口的整数。");
+          return;
+        }
       }
       const levelIds = new Set<string>();
       for (const level of model.levels) {
@@ -342,7 +395,7 @@ function ProviderEditor({ api, initial, preset, onClose, onSaved, onReloaded, on
     }
   }
 
-  const title = initial?.name ?? (preset?.id === "custom" || preset?.id === "openai" ? "自定义供应商" : preset?.name ?? "添加供应商");
+  const title = initial?.name ?? (preset?.id === "custom" || preset?.id === "openai-compat" ? "自定义供应商" : preset?.name ?? "添加供应商");
   const footer = deleteConfirm ? (
     <>
       <span className="mp-discard-message">删除供应商及其全部模型？</span>
@@ -386,7 +439,9 @@ function ProviderEditor({ api, initial, preset, onClose, onSaved, onReloaded, on
             <input id="gateway-key" type={showKey ? "text" : "password"} autoComplete="new-password" disabled={formBusy || clearKey} value={key} placeholder={initial?.keySet ? "••••••••••••••••" : "输入 API Key"} onChange={event => { setKey(event.target.value); invalidateDiscovery(); markDirty(); }} />
             <button type="button" className="mp-icon-button" aria-label={showKey ? "隐藏输入的密钥" : "显示输入的密钥"} disabled={formBusy || clearKey} onClick={() => setShowKey(value => !value)}>{showKey ? <EyeOff /> : <Eye />}</button>
             {initial?.keySet && <button type="button" className="mp-text" disabled={formBusy} onClick={() => { setClearKey(value => !value); setKey(""); invalidateDiscovery(); markDirty(); }}>{clearKey ? "保留" : "清除"}</button>}
+            <button type="button" className="mp-text mp-test-btn" disabled={formBusy || needsReload || !url.trim()} onClick={() => void runConnectionTest()}>{connTest.loading ? "测试中…" : "测试连接"}</button>
           </div>
+          {connTest.message && <p className={`mp-test-status ${connTest.ok ? "is-ok" : "is-error"}`} role={connTest.ok ? "status" : "alert"}>{connTest.message}</p>}
         </Field>
         <Field label="模型">
           <div className="mp-model-box">
@@ -396,6 +451,7 @@ function ProviderEditor({ api, initial, preset, onClose, onSaved, onReloaded, on
                   <ChevronRight className={model.expanded ? "is-open" : ""} aria-hidden="true" />
                   <span className="mp-model-title"><strong>{model.displayName || model.modelId || "新模型"}</strong>{model.modelId && <small>{model.modelId}</small>}</span>
                   {api.selection.modelId === model.id && <span className="mp-tag">默认</span>}
+                  <span className="mp-capability is-ctx">{formatContextTokens(model.contextWindowTokens)} 上下文</span>
                   {model.vision && <span className="mp-capability">图片</span>}
                   {model.levels.length > 0 && <span className="mp-capability">{model.levels.length} 档推理</span>}
                 </button>
@@ -407,6 +463,17 @@ function ProviderEditor({ api, initial, preset, onClose, onSaved, onReloaded, on
                       <div className="mp-segmented" role="group" aria-label={`${model.displayName || "新模型"}图片输入`}>
                         {[[false, "关闭"], [true, "支持"]].map(([value, text]) => <button type="button" key={String(value)} aria-pressed={model.vision === value} disabled={formBusy} onClick={() => patchModel(model.id, { vision: value === true })}>{text}</button>)}
                       </div>
+                    </Field>
+                    <Field label="上下文窗口" id={`model-ctx-${model.id}`}>
+                      <div className="mp-number-unit"><input id={`model-ctx-${model.id}`} data-model-context type="number" min={1024} step={1000} value={model.contextWindowTokens ?? ""} placeholder={String(DEFAULT_CONTEXT_WINDOW_TOKENS)} disabled={formBusy} onChange={event => patchModel(model.id, { contextWindowTokens: event.target.value ? Number(event.target.value) : null })} /><span>Token</span></div>
+                      <div className="mp-quick-picks" role="group" aria-label="上下文窗口快捷档位">
+                        {CONTEXT_WINDOW_PRESETS.map(value => <button key={value} type="button" aria-pressed={(model.contextWindowTokens ?? DEFAULT_CONTEXT_WINDOW_TOKENS) === value} disabled={formBusy} onClick={() => patchModel(model.id, { contextWindowTokens: value })}>{formatContextTokens(value)}</button>)}
+                      </div>
+                      <p className="mp-hint">留空默认 272K（272,000 tokens）；决定该模型会话的输入容量与进度条上限。</p>
+                    </Field>
+                    <Field label="自动整理阈值" id={`model-trigger-${model.id}`}>
+                      <div className="mp-number-unit"><input id={`model-trigger-${model.id}`} data-model-trigger type="number" min={512} step={1000} value={model.compactionTriggerTokens ?? ""} placeholder={`自动（约 ${autoCompactionTrigger(model.contextWindowTokens).toLocaleString()}）`} disabled={formBusy} onChange={event => patchModel(model.id, { compactionTriggerTokens: event.target.value ? Number(event.target.value) : null })} /><span>Token</span></div>
+                      <p className="mp-hint">达到阈值时自动压缩历史；留空按上下文窗口 88% 自动计算。</p>
                     </Field>
                     <Field label="最大输出" id={`model-tokens-${model.id}`}>
                       <div className="mp-number-unit"><input id={`model-tokens-${model.id}`} data-model-tokens type="number" min={1} step={1} value={model.maxOutputTokens ?? ""} placeholder="模型默认" disabled={formBusy} onChange={event => patchModel(model.id, { maxOutputTokens: event.target.value ? Number(event.target.value) : null })} /><span>Token</span></div>
@@ -441,7 +508,7 @@ function ProviderEditor({ api, initial, preset, onClose, onSaved, onReloaded, on
                           <button className="mp-text" type="button" disabled={formBusy} onClick={() => patchModel(model.id, { levels: [...model.levels, { id: "", label: "", effort: "", thinking: "omit" }] })}><Plus aria-hidden="true" />添加档位</button>
                         </div>
                         <p className="mp-hint">effort 可选 none、minimal、low、medium、high、xhigh、max，也可自定义；留空不发送。none 会明确发送关闭强度，与留空不同。</p>
-                        <p className="mp-hint">{protocol === "responses" ? "Responses 发送 reasoning.effort；thinking 须选「跟随模型」。" : "Chat Completions 发送 reasoning_effort；thinking 发送 type: enabled / disabled，跟随模型则省略该字段。"}</p>
+                        <p className="mp-hint">{protocol === "responses" ? "Responses 发送 reasoning.effort；thinking 须选「跟随模型」。" : protocol === "anthropic" ? "Anthropic 原生协议在 thinking 开启时发送 thinking.type = enabled 并按 effort 映射 budget_tokens。" : "Chat Completions 发送 reasoning_effort；thinking 发送 type: enabled / disabled，跟随模型则省略该字段。"}</p>
                       </div>
                     )}
                     <div className="mp-model-bottom"><button type="button" className="mp-text mp-danger" disabled={formBusy} onClick={() => setModelToDelete(model.id)}><Trash2 aria-hidden="true" />移除此模型</button></div>

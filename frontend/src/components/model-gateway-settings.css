@@ -216,4 +216,9 @@
   .mp-presets small { font-size: 9px; }
   .mp-discard-message { font-size: 11px; }
 }
+.mp-test-btn { white-space: nowrap; }
+.mp-test-status { margin: 6px 0 0; padding: 6px 10px; border-radius: 7px; font-size: 12px; line-height: 1.45; }
+.mp-test-status.is-ok { background: color-mix(in srgb, #16a34a 12%, transparent); color: #15803d; }
+.mp-test-status.is-error { background: color-mix(in srgb, var(--destructive, #dc2626) 11%, transparent); color: var(--destructive, #dc2626); }
+.mp-capability.is-ctx { background: color-mix(in srgb, #0284c7 11%, transparent); color: #0369a1; }
 @media (prefers-reduced-motion: reduce) { .mp-gateways *, .mp-dialog * { animation: none !important; transition: none !important; } }

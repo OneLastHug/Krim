@@ -305,14 +305,9 @@ export function DevelopmentPanel({ chat, apiKey, active, fence, development, dar
           <EnvRow icon={Terminal} label="Linux 容器" value={projectId ? environmentRowLabel(environmentState) : "未准备"}
             state={projectId ? environmentState : null} onClick={() => setDialog({ kind: "environment" })} />
           <EnvRow icon={Folder} label="项目" value={dev.project?.title ?? "选择项目"} title={dev.project?.title} onClick={() => setDialog({ kind: "project" })} />
-          <details className="g-detail">
-            <summary><ChevronRight aria-hidden="true" />更多配置</summary>
-            <div className="g-environment-body">
-              <EnvRow icon={Shield} label="执行策略" value={chat.execution?.policy ? `${chat.execution.policy.project_access === "read" ? "只读 · " : ""}${modeLabels[chat.execution.policy.mode]}` : chat.execution?.loading ? "读取中" : "未提供"} onClick={() => void chat.execution?.openProject()} />
-              <EnvRow icon={KeyRound} label="Secrets 密钥" value={!projectId ? "未绑定" : Array.isArray(dev.secretRefs) ? `${dev.secretRefs.length} 项已配置` : "读取中"} onClick={() => setDialog(projectId ? { kind: "secrets" } : { kind: "project" })} />
-              <EnvRow icon={Cpu} label="MCP 连接" value={dev.connections === null ? "未提供" : `${dev.connections.length} 个连接`} onClick={() => setDialog({ kind: "connections" })} />
-            </div>
-          </details>
+          <EnvRow icon={Shield} label="执行策略" value={chat.execution?.policy ? `${chat.execution.policy.project_access === "read" ? "只读 · " : ""}${modeLabels[chat.execution.policy.mode]}` : chat.execution?.loading ? "读取中" : "未提供"} onClick={() => void chat.execution?.openProject()} />
+          <EnvRow icon={KeyRound} label="Secrets 密钥" value={!projectId ? "未绑定" : Array.isArray(dev.secretRefs) ? `${dev.secretRefs.length} 项已配置` : "读取中"} onClick={() => setDialog(projectId ? { kind: "secrets" } : { kind: "project" })} />
+          <EnvRow icon={Cpu} label="MCP 连接" value={dev.connections === null ? "未提供" : `${dev.connections.length} 个连接`} onClick={() => setDialog({ kind: "connections" })} />
         </div>
       </section>
       <section className="g-info-section context">
@@ -335,7 +330,7 @@ export function DevelopmentPanel({ chat, apiKey, active, fence, development, dar
           </table>}
           <p className="dev-context-note">上下文用量未提供。</p></>}
           <div className="g-context-end">
-            <span>{context?.used !== null && context?.used !== undefined && context.limit !== null ? `距整理余 ${contextCount(Math.max(0, context.limit - context.used))}` : "自动整理"}</span>
+            <span>{context?.used !== null && context?.used !== undefined && (context.compactionLimit ?? context.limit) !== null ? `距整理余 ${contextCount(Math.max(0, (context.compactionLimit ?? context.limit)! - context.used))}` : "自动整理"}</span>
             <Button variant="outline" size="sm" disabled={compaction.disabled} aria-label="Compact session" onClick={() => void compaction.compact()}>{compaction.busy ? "提交中…" : "Compact"}</Button>
           </div>
           <details className="g-detail">

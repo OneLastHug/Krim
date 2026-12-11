@@ -37,7 +37,19 @@ class GatewayModel(StrictModel):
     display_name: str = Field(min_length=1, max_length=128)
     allow_images: bool = False
     max_output_tokens: int | None = Field(default=None, ge=1)
+    context_window_tokens: int | None = Field(default=None, ge=1024)
+    compaction_trigger_tokens: int | None = Field(default=None, ge=512)
     reasoning_levels: dict[str, ReasoningLevel] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def valid_context_budget(self) -> GatewayModel:
+        if (
+            self.context_window_tokens is not None
+            and self.compaction_trigger_tokens is not None
+            and self.compaction_trigger_tokens >= self.context_window_tokens
+        ):
+            raise ValueError("自动整理阈值须小于上下文窗口")
+        return self
 
     @field_validator("reasoning_levels")
     @classmethod
@@ -64,7 +76,7 @@ class GatewayDiscoveryRequest(StrictModel):
     """
 
     base_url: str = Field(min_length=1, max_length=2048)
-    wire_api: Literal["chat_completions", "responses"] = "chat_completions"
+    wire_api: Literal["chat_completions", "responses", "anthropic"] = "chat_completions"
     gateway_id: str | None = Field(default=None, pattern=GATEWAY_ID_PATTERN)
     expected_revision: int = Field(ge=0)
     api_key: SecretStr | None = Field(default=None, repr=False)
@@ -86,6 +98,12 @@ class GatewayDiscoveryRequest(StrictModel):
         return self
 
 
+class GatewayTestRequest(GatewayDiscoveryRequest):
+    """草稿连接测试请求；复用与模型发现一致的密钥与网关解析语义。"""
+
+    model_id: str | None = Field(default=None, pattern=MODEL_ID_PATTERN)
+
+
 class GatewaySelection(StrictModel):
     """一次解析使用的具体网关/模型/档位；runtime 沿用此命名。"""
 
@@ -100,7 +118,7 @@ class Gateway(StrictModel):
     gateway_id: str = Field(pattern=GATEWAY_ID_PATTERN)
     name: str = Field(min_length=1, max_length=128)
     base_url: str = Field(min_length=1, max_length=2048)
-    wire_api: Literal["chat_completions", "responses"] = "chat_completions"
+    wire_api: Literal["chat_completions", "responses", "anthropic"] = "chat_completions"
     models: tuple[GatewayModel, ...] = ()
     api_key: SecretStr | None = Field(default=None, repr=False)
     api_key_env: str | None = Field(default=None, pattern=ENV_NAME_PATTERN)
@@ -174,7 +192,7 @@ class GatewayView(StrictModel):
     gateway_id: str
     name: str
     base_url: str
-    wire_api: Literal["chat_completions", "responses"]
+    wire_api: Literal["chat_completions", "responses", "anthropic"]
     models: tuple[GatewayModel, ...] = ()
     api_key_set: bool
     api_key_env: str | None = None

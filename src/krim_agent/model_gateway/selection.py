@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 
 from krim_agent.contracts import ServiceError, StrictModel, fingerprint, parse_json
 from krim_agent.security import PrincipalContext
+from krim_agent.sessions.types import ReasoningEffort
 from krim_agent.storage import sessions as session_sql
 from krim_agent.storage.models import session_controls, sessions, turns
 
@@ -26,6 +27,13 @@ class SessionModelUpdate(StrictModel):
     request_key: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$")
     expected_revision: int = Field(ge=0)
     model_selection: GatewaySelection | None = None
+    reasoning_effort: ReasoningEffort | None = None
+
+    def model_dump(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        document = super().model_dump(*args, **kwargs)
+        if document.get("reasoning_effort") is None:
+            document.pop("reasoning_effort", None)
+        return document
 
 
 def _view(row: Any) -> dict[str, JsonValue]:
@@ -97,17 +105,28 @@ async def set_selection(
     if prior is not None:
         return prior
     if body.model_selection is None:
-        binding = app.service.bindings.get(accepted.target_key)
-        if binding is None:
-            raise ServiceError("provider_not_configured", 503)
+        if body.reasoning_effort is not None:
+            binding = await app.service.model_gateway.for_host_override(
+                actor.principal_id,
+                accepted.target_key,
+                body.reasoning_effort,
+            )
+        else:
+            binding = app.service.bindings.get(accepted.target_key)
+            if binding is None:
+                raise ServiceError("provider_not_configured", 503)
     else:
         binding = await app.service.model_gateway.for_create(
             actor.principal_id,
             accepted.target_key,
             body.model_selection,
+            reasoning_effort=body.reasoning_effort,
         )
     binding.assert_current()
     target = cast(dict[str, JsonValue], parse_json(binding.descriptor_json))
+    from krim_agent.sessions.service import resolve_session_context_policy
+
+    updated_policy = resolve_session_context_policy(app.sessions.settings, binding)
 
     async def operation(conn: AsyncConnection) -> dict[str, JsonValue]:
         if app.identities is not None and app.identities.managed:
@@ -139,6 +158,7 @@ async def set_selection(
             .where(sessions.c.id == session_id)
             .values(
                 target=target,
+                context_policy=updated_policy.model_dump(mode="json"),
                 revision=revision,
             )
         )

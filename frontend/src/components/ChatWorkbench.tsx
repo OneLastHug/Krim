@@ -53,12 +53,13 @@ export function ChatWorkbench({ theme, apiKey, active, fence, onLegacy, onConnec
   const gateways = useModelGateways();
   // 新会话模型覆盖：null 表示跟随账号默认；显式 GatewaySelection 随 create 冻结。
   const [newSelection, setNewSelection] = useState<GatewaySelection | null>(null);
+  const [newReasoningEffort, setNewReasoningEffort] = useState<string | null>(null);
   const [group, setGroup] = useState<string>();
   const [startNotice, setStartNotice] = useState("");
   const canDevelop = chat.actor?.target_keys?.includes("target-development") === true;
   const accountScope = JSON.stringify([apiKey, chat.actor?.principal_id, chat.actor?.generation, chat.workspace]);
   useEffect(() => { setDiscarding(null); }, [accountScope, active]);
-  useEffect(() => { setNewSelection(null); }, [accountScope]);
+  useEffect(() => { setNewSelection(null); setNewReasoningEffort(null); }, [accountScope]);
   const liveScope = useRef(accountScope); liveScope.current = accountScope;
   const [starting, setStarting] = useState<{ id: string; project: string; text: string; scope: string; stage: "bind" | "prepare" | "wait" | "failed" } | null>(null);
   const autoFlight = useRef("");
@@ -111,12 +112,13 @@ export function ChatWorkbench({ theme, apiKey, active, fence, onLegacy, onConnec
     const projectId = group ?? (target === "target-development" ? newProject || undefined : undefined);
     // 显式覆盖随创建冻结；无覆盖表示沿用账号默认，body 不携带 model_selection。
     const modelSelection = newSelection ? toWireSelection(newSelection, gateways?.models ?? []) ?? undefined : undefined;
+    const reasoningEffort = !modelSelection && newReasoningEffort ? newReasoningEffort : undefined;
     if (!projectId || target !== "target-development") {
       // 非开发目标无需容器准备：带项目创建后直接提交一次。
-      await chat.createAndSubmit(text, target, projectId, modelSelection);
+      await chat.createAndSubmit(text, target, projectId, modelSelection, reasoningEffort);
       return;
     }
-    const created = await chat.create(text.trim().split("\n")[0]!.slice(0, 128), target, projectId, text, modelSelection);
+    const created = await chat.create(text.trim().split("\n")[0]!.slice(0, 128), target, projectId, text, modelSelection, reasoningEffort);
     if (!created || liveScope.current !== accountScope || new URL(location.href).searchParams.get("session") !== created.id) return;
     chat.edit(text);
     setNewProject(projectId);
@@ -203,7 +205,7 @@ export function ChatWorkbench({ theme, apiKey, active, fence, onLegacy, onConnec
       <footer className="chat-controls" aria-label="会话控制栏">
         <div className="chat-controls-left"><button type="button" className="control-chip" disabled={!chat.ready} onClick={() => openDevelopmentPanel(chat, "environment")}><Terminal aria-hidden="true"/>Linux 环境</button><button type="button" className="control-chip" disabled={!chat.ready} onClick={() => chat.session ? openDevelopmentPanel(chat, "project") : setProjectPickerOpen(true)}><Folder aria-hidden="true"/>{development.project?.title ?? projects.find(project => project.project_id === newProject)?.title ?? "选择项目"}</button></div>
         <div className="chat-controls-right">
-          {gateways ? <ModelGatewayControls apiKey={apiKey} chat={{ id: chat.id, workspace: chat.workspace, session: chat.session ? { revision: chat.session.revision, owner_id: chat.session.owner_id } : null, actor: chat.actor ? { principal_id: chat.actor.principal_id, generation: chat.actor.generation } : null, canWrite: chat.canWrite && (!chat.session || chat.session.status === "open" && !chat.session.archived_at && !chat.session.deleted_at), running: chat.history.some(value => value.status === "queued" || value.status === "running"), refresh: chat.refresh }} sessionPath={chat.workspace && chat.id ? chatPath(chat.workspace, chat.id) : ""} frozen={{ model: context.data?.configuration?.model ?? null, effort: context.data?.configuration?.reasoning_effort ?? null, thinking: context.data?.configuration?.thinking ?? null }} onNewSelection={setNewSelection} newSelection={newSelection}/> : <>
+          {gateways ? <ModelGatewayControls apiKey={apiKey} chat={{ id: chat.id, workspace: chat.workspace, session: chat.session ? { revision: chat.session.revision, owner_id: chat.session.owner_id } : null, actor: chat.actor ? { principal_id: chat.actor.principal_id, generation: chat.actor.generation } : null, canWrite: chat.canWrite && (!chat.session || chat.session.status === "open" && !chat.session.archived_at && !chat.session.deleted_at), running: chat.history.some(value => value.status === "queued" || value.status === "running"), refresh: chat.refresh }} sessionPath={chat.workspace && chat.id ? chatPath(chat.workspace, chat.id) : ""} frozen={{ model: context.data?.configuration?.model ?? null, effort: context.data?.configuration?.reasoning_effort ?? null, thinking: context.data?.configuration?.thinking ?? null }} onNewSelection={setNewSelection} newSelection={newSelection} newReasoningEffort={newReasoningEffort} onNewReasoningEffort={setNewReasoningEffort}/> : <>
           <button type="button" ref={modelRef} className="control-chip is-strong" aria-haspopup="menu" aria-expanded={info === "model"} onClick={() => setInfo(info === "model" ? null : "model")}><span className="control-model-name" title={model}>{model}</span><ChevronDown aria-hidden="true"/></button>
           <button type="button" ref={extraRef} className="control-chip" aria-haspopup="menu" aria-expanded={info === "extra"} onClick={() => setInfo(info === "extra" ? null : "extra")}>Extra<ChevronDown aria-hidden="true"/></button>
           </>}

@@ -396,11 +396,81 @@ def read_request(stream: BinaryIO, digest: str) -> dict[str, Any]:
         return cast(dict[str, Any], json.load(staged))
 
 
+def _run_payload(request: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    try:
+        result = mutate("/workspace", request)
+        return 0, {"ok": True, **result}
+    except FileRejected as error:
+        return 1, {"ok": False, "code": str(error)}
+    except UnicodeError:
+        return 1, {"ok": False, "code": "not_text"}
+    except (ValueError, KeyError, TypeError, IndexError):
+        return 1, {"ok": False, "code": "invalid_input"}
+    except OSError:
+        return 1, {"ok": False, "code": "file_operation_failed"}
+
+
+def _read_exact(stream: BinaryIO, length: int) -> bytes | None:
+    chunks: list[bytes] = []
+    remaining = length
+    while remaining > 0:
+        piece = stream.read(min(CHUNK, remaining))
+        if not piece:
+            return None
+        chunks.append(piece)
+        remaining -= len(piece)
+    return b"".join(chunks)
+
+
+def serve_loop() -> None:
+    """Long-lived framed stdio loop for reused project containers."""
+    stdin = sys.stdin.buffer
+    stdout = sys.stdout.buffer
+    max_frame = 64 * 1024 * 1024
+    while True:
+        header = stdin.readline(256)
+        if not header:
+            return
+        parts_line = header.decode("ascii", errors="replace").strip().split(" ")
+        if len(parts_line) != 2:
+            return
+        digest, raw_len = parts_line
+        if not re.fullmatch(r"[0-9a-f]{64}", digest):
+            return
+        try:
+            length = int(raw_len)
+        except ValueError:
+            return
+        if length < 0 or length > max_frame:
+            return
+        body = _read_exact(stdin, length)
+        if body is None:
+            return
+        if hashlib.sha256(body).hexdigest() != digest:
+            reply: dict[str, Any] = {"ok": False, "code": "input_digest_mismatch"}
+        else:
+            try:
+                request = json.loads(body.decode("utf-8"))
+                if not isinstance(request, dict):
+                    reply = {"ok": False, "code": "invalid_input"}
+                else:
+                    _, reply = _run_payload(request)
+            except (UnicodeDecodeError, ValueError):
+                reply = {"ok": False, "code": "invalid_input"}
+        stdout.write((json.dumps(reply) + "\n").encode("utf-8"))
+        stdout.flush()
+
+
 def main() -> None:
+    if len(sys.argv) == 2 and sys.argv[1] == "--serve":
+        serve_loop()
+        return
     try:
         request = read_request(sys.stdin.buffer, sys.argv[1])
-        result = mutate("/workspace", request)
-        print(json.dumps({"ok": True, **result}))
+        code, reply = _run_payload(request)
+        print(json.dumps(reply))
+        if code != 0:
+            raise SystemExit(code)
     except FileRejected as error:
         print(json.dumps({"ok": False, "code": str(error)}))
         raise SystemExit(1) from None

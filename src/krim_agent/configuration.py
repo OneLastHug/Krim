@@ -54,6 +54,8 @@ class ModelConfiguration(StrictModel):
     wire_api: str = "chat_completions"
     api_key: SecretReference | None = None
     max_output_tokens: int | None = Field(default=None, ge=1)
+    context_window_tokens: int | None = Field(default=None, ge=1024)
+    compaction_trigger_tokens: int | None = Field(default=None, ge=512)
     reasoning_effort: str | None = None
     thinking: str | None = None
     connect_timeout_seconds: float | None = Field(default=10.0, gt=0)
@@ -97,8 +99,9 @@ class ExecutionConfiguration(StrictModel):
     session_queue_timeout: float | None = Field(default=None, gt=0)
     context_max_bytes: int | None = Field(default=None, ge=256)
     context_max_messages: int | None = Field(default=None, ge=2)
+    context_window_tokens: int | None = Field(default=272_000, ge=1024)
     context_reserved_output_tokens: int | None = Field(default=None, ge=1)
-    context_compaction_trigger_tokens: int | None = Field(default=120_000, ge=1)
+    context_compaction_trigger_tokens: int | None = Field(default=None, ge=1)
     context_pruning_enabled: bool = True
     context_pruning_keep_steps: int = Field(default=4, ge=0, le=32)
     context_pruning_min_bytes: int = Field(default=2048, ge=256)
@@ -680,6 +683,7 @@ def load_configuration(
             session_queue_timeout=execution.session_queue_timeout,
             context_max_bytes=execution.context_max_bytes,
             context_max_messages=execution.context_max_messages,
+            context_window_tokens=execution.context_window_tokens,
             context_reserved_output_tokens=execution.context_reserved_output_tokens,
             context_compaction_trigger_tokens=execution.context_compaction_trigger_tokens,
             context_pruning_enabled=execution.context_pruning_enabled,

@@ -258,6 +258,8 @@ def mount_observations(app: FastAPI) -> None:
         store = request_application(request).store
         snapshot = await store.snapshot(turn.run_id)
         context = snapshot.session_context
+        if context is None and turn.status in {"queued", "running"}:
+            raise ServiceError("not_terminal", 409)
         if (
             context is None
             or context.session_id != session_id
