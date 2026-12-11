@@ -5,7 +5,7 @@ from typing import Any, cast
 from fastapi import APIRouter, FastAPI, Request
 
 from krim_agent.contracts import ServiceError
-from krim_agent.interaction.contracts import AnswerRequest, CancelRequest
+from krim_agent.interaction.contracts import AnswerRequest, CancelRequest, ModeChangeRequest
 from krim_agent.interaction.service import InteractionService
 
 from .sessions import application, principal
@@ -26,6 +26,17 @@ def mount_interaction(app: FastAPI) -> None:
     async def state(workspace_id: str, session_id: str, request: Request) -> Any:
         return await _interactions(request).state(
             principal(request), workspace_id, session_id
+        )
+
+    @router.put(base + "/mode")
+    async def set_mode(
+        workspace_id: str,
+        session_id: str,
+        body: ModeChangeRequest,
+        request: Request,
+    ) -> Any:
+        return await _interactions(request).set_mode(
+            principal(request), workspace_id, session_id, body
         )
 
     @router.get(base + "/{request_id}")

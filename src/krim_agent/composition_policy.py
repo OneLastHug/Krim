@@ -139,7 +139,7 @@ async def evaluate_execution_policy(
             return "deny"
         return "ask"  # Legacy confirmations are not silently policy-approved.
     if not await interactions.permits(
-        scope, spec, trusted_readonly_names=trusted_readonly_names,
+        scope, spec, trusted_readonly_names=trusted_readonly_names, invocation=invocation,
     ):
         return "deny"
     return await session_decision(
@@ -165,10 +165,6 @@ _STANDALONE_DEFERRED_TOOLS = frozenset({
     "list_agents",
     "interrupt_agent",
     "close_agent",
-    "plan_read",
-    "plan_update",
-    "enter_plan_mode",
-    "exit_plan_mode",
     "goal_status",
     "goal_update",
     "compact_context",

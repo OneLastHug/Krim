@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { RequestError } from "../api";
-import { answerInteraction, cancelInteraction, readInteractionState } from "../lib/interaction-client";
-import type { InteractionAnswerBody, InteractionCancelBody, InteractionRequest, InteractionState } from "../lib/interaction-contracts";
+import { answerInteraction, cancelInteraction, readInteractionState, setInteractionMode } from "../lib/interaction-client";
+import type { InteractionAnswerBody, InteractionCancelBody, InteractionMode, InteractionRequest, InteractionState } from "../lib/interaction-contracts";
 import { readPlan } from "../lib/planning-client";
 import { mergePlanPage, type PlanSnapshot } from "../lib/planning-contracts";
 
@@ -180,9 +180,25 @@ export function useSessionFeatures(scope: SessionFeatureScope, onChanged?: () =>
     onChangedRef.current?.();
   }
 
+  async function setMode(mode: InteractionMode) {
+    const owns = capture();
+    if (!owns() || !workspaceId || !sessionId) return null;
+    const currentRevision = stateRef.current.identity === identity ? stateRef.current.interactions?.revision : undefined;
+    const next = await setInteractionMode(workspaceId, sessionId, {
+      request_key: crypto.randomUUID(),
+      mode,
+      ...(currentRevision !== undefined ? { expected_revision: currentRevision } : {}),
+    }, apiKey);
+    if (!owns()) return next;
+    setState(value => value.identity === identity ? { ...value, interactions: next, interactionError: "" } : value);
+    setRevisionHint(value => value + 1);
+    onChangedRef.current?.();
+    return next;
+  }
+
   const visible = state.identity === identity && enabled ? state : initial(identity);
   return {
-    ...visible, reload, loadMore,
+    ...visible, reload, loadMore, setMode,
     answer: (item: InteractionRequest, body: InteractionAnswerBody) => respond(item, body, false),
     cancel: (item: InteractionRequest, body: InteractionCancelBody) => respond(item, body, true),
   };

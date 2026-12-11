@@ -90,6 +90,8 @@ DEVELOPMENT_SYSTEM_PROMPT = (
     "timeout_seconds是到期终止整个服务的总寿命，不可混用。"
     "用户明确要求限时服务或使用secret_refs时保留所需的有限寿命，不能擅自移除。"
     "用户要求Git提交或推送时，只操作明确授权的仓库和ref。"
+    "多步骤复杂任务使用plan_update维护简洁步骤清单，执行中及时更新in_progress与completed。"
+    "处于Plan只读模式时仅做只读调研与方案设计，完整方案可写入.krim/plans/<名称>.md并在回复中给出该相对路径供用户点击预览，最后调用exit_plan_mode确认；切勿将.krim/plans/加入git提交。"
 )
 
 

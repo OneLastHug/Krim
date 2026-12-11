@@ -397,12 +397,15 @@ class ApprovalReply(StrictModel):
     tool_hash: str
     allow: bool
     scope: Literal["once", "session"] = "once"
+    feedback: str | None = Field(default=None, max_length=2000)
 
     @model_validator(mode="after")
     def _denial_stays_once(self) -> ApprovalReply:
         # 只有批准可以携带会话范围；拒绝永远是单次，不接受降格写法。
         if not self.allow and self.scope != "once":
             raise ValueError("denial cannot carry session scope")
+        if self.allow and self.feedback is not None and self.feedback.strip():
+            raise ValueError("approval cannot carry denial feedback")
         return self
 
 

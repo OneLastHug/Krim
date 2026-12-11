@@ -72,6 +72,12 @@ class AnswerRequest(Mutation):
     expected_revision: int = Field(ge=1)
     answers: list[Answer] = Field(default_factory=list)
     confirmed: bool | None = None
+    feedback: str | None = Field(default=None, max_length=2000)
+
+
+class ModeChangeRequest(Mutation):
+    mode: Literal["execute", "plan"]
+    expected_revision: int | None = Field(default=None, ge=0)
 
 
 class CancelRequest(Mutation):

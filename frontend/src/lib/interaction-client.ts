@@ -4,6 +4,7 @@ import {
   parseInteractionState,
   type InteractionAnswerBody,
   type InteractionCancelBody,
+  type InteractionModeChangeBody,
   type InteractionRequest,
   type InteractionState,
 } from "./interaction-contracts";
@@ -51,4 +52,14 @@ export async function cancelInteraction(
 ): Promise<InteractionRequest> {
   const path = basePath(workspaceId, sessionId) + "/" + encodeURIComponent(requestId) + "/cancel";
   return parseInteractionRequest(await request(path, apiKey, body));
+}
+
+export async function setInteractionMode(
+  workspaceId: string,
+  sessionId: string,
+  body: InteractionModeChangeBody,
+  apiKey: string,
+): Promise<InteractionState> {
+  const path = basePath(workspaceId, sessionId) + "/mode";
+  return parseInteractionState(await request(path, apiKey, body, undefined, "PUT"));
 }

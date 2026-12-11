@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, Folder, RefreshCw, Terminal } from "lucide-react";
 import type { DisplayTheme } from "../lib/use-display-theme";
 import type { Actor, Session } from "../lib/session-contracts";
@@ -6,6 +6,9 @@ import type { Intent } from "../lib/session-requests";
 import type { SandboxProject } from "../lib/development-contracts";
 import type { SessionState } from "../hooks/use-session";
 import { useSession } from "../hooks/use-session";
+import { useSessionFeatures } from "../hooks/use-session-features";
+import { useSessionCompaction } from "../hooks/use-session-compaction";
+import { useSkills } from "../hooks/use-skills";
 import { useSubagents } from "../hooks/use-subagents";
 import { SubagentApprovals, SubagentSummary } from "./SubagentPanel";
 import { subagentState } from "../lib/subagent-contracts";
@@ -18,6 +21,8 @@ import { SessionFeatures } from "./SessionFeatures";
 import { DevelopmentPanel, ProjectDialogBody } from "./DevelopmentPanel";
 import { SessionExecutionControl } from "./SessionExecutionControl";
 import { ChatComposer } from "./ChatComposer";
+import { ComposerApprovalMenu, type PendingToolApproval } from "./ComposerApprovalMenu";
+import { CommandPalette } from "./CommandPalette";
 import { Button } from "./ui/button";
 import { chatCopy as c, chatReason } from "../lib/copy";
 const WorkspacePanel = lazy(() => import("./WorkspacePanel").then(module => ({ default: module.WorkspacePanel })));
@@ -27,6 +32,11 @@ import { contextCount } from "./ContextSummary";
 import { defaultFormalTarget } from "../lib/run-requests";
 import { ModelGatewayControls } from "./ModelGatewayControls";
 import { toWireSelection, type GatewaySelection } from "../lib/model-gateways";
+import { buildCommandCatalog, type CommandEntry, type ComposerMode } from "../lib/commands";
+import { setInteractionMode } from "../lib/interaction-client";
+import type { ApprovalScope, ExecutionMode } from "../lib/execution-policy";
+import { turnPath } from "../lib/session-contracts";
+import { request } from "../api";
 import "../styles/chat-workbench.css";
 
 const EMPTY_SESSION_LIST: SessionState["list"] = [];
@@ -56,10 +66,41 @@ export function ChatWorkbench({ theme, apiKey, active, fence, onLegacy, onConnec
   const [newReasoningEffort, setNewReasoningEffort] = useState<string | null>(null);
   const [group, setGroup] = useState<string>();
   const [startNotice, setStartNotice] = useState("");
+  const [newMode, setNewMode] = useState<ComposerMode>("default");
+  const [goalModeActive, setGoalModeActive] = useState(false);
+  const [modeChanging, setModeChanging] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [approvalHiddenKey, setApprovalHiddenKey] = useState("");
   const canDevelop = chat.actor?.target_keys?.includes("target-development") === true;
   const accountScope = JSON.stringify([apiKey, chat.actor?.principal_id, chat.actor?.generation, chat.workspace]);
+  const compaction = useSessionCompaction(chat, apiKey, active, fence);
+  const skills = useSkills(apiKey, active && chat.ready && !!chat.actor, accountScope);
+  const commandCatalog = useMemo(() => buildCommandCatalog(skills), [skills]);
+
+  const featureRefreshKey = useMemo(() => {
+    const stateResult = [...(chat.events ?? [])].reverse().find(event => {
+      const data = event.data as Record<string, unknown> | undefined;
+      return event.kind === "tool_end" && data && ["plan_update", "ask_user", "enter_plan_mode", "exit_plan_mode"].includes(String(data.name));
+    });
+    return JSON.stringify([chat.currentTurn?.id, chat.currentTurn?.status, stateResult?.run_id, stateResult?.seq]);
+  }, [chat.events, chat.currentTurn?.id, chat.currentTurn?.status]);
+
+  const backgroundSubagentRunning = subagents.members.some(member => ["running", "approval"].includes(subagentState(member)));
+  const features = useSessionFeatures({
+    apiKey,
+    principalId: chat.actor?.principal_id ?? "",
+    generation: chat.actor?.generation ?? 0,
+    workspaceId: chat.workspace,
+    sessionId: chat.id,
+    enabled: active && chat.ready && !!chat.session && !chat.session.deleted_at,
+    running: backgroundSubagentRunning || chat.history.some(turn => turn.status === "running" || turn.status === "queued"),
+    refreshKey: featureRefreshKey,
+    fence,
+  }, chat.refresh);
+
   useEffect(() => { setDiscarding(null); }, [accountScope, active]);
-  useEffect(() => { setNewSelection(null); setNewReasoningEffort(null); }, [accountScope]);
+  useEffect(() => { setNewSelection(null); setNewReasoningEffort(null); setNewMode("default"); setGoalModeActive(false); setPaletteOpen(false); setApprovalHiddenKey(""); }, [accountScope]);
+  useEffect(() => { setGoalModeActive(false); setApprovalHiddenKey(""); }, [chat.id]);
   const liveScope = useRef(accountScope); liveScope.current = accountScope;
   const [starting, setStarting] = useState<{ id: string; project: string; text: string; scope: string; stage: "bind" | "prepare" | "wait" | "failed" } | null>(null);
   const autoFlight = useRef("");
@@ -104,22 +145,37 @@ export function ChatWorkbench({ theme, apiKey, active, fence, onLegacy, onConnec
     setDiscarding(null);
     if (wasCurrent) leavePendingTask();
   }
-  async function start() {
+  async function start(overrideText?: string, overrideMode?: ComposerMode) {
     const target = defaultFormalTarget(chat.actor?.target_keys);
     if (!target) { setStartNotice("当前账号未配置正式运行目标，无法创建新对话。"); return; }
-    const text = chat.draft;
+    const text = overrideText ?? chat.draft;
+    const effectiveMode = overrideMode ?? newMode;
     // 项目即分组：从组内新建始终携带组（项目）；组外新建仅开发目标沿用已选项目。
     const projectId = group ?? (target === "target-development" ? newProject || undefined : undefined);
     // 显式覆盖随创建冻结；无覆盖表示沿用账号默认，body 不携带 model_selection。
     const modelSelection = newSelection ? toWireSelection(newSelection, gateways?.models ?? []) ?? undefined : undefined;
     const reasoningEffort = !modelSelection && newReasoningEffort ? newReasoningEffort : undefined;
     if (!projectId || target !== "target-development") {
+      if (effectiveMode === "plan") {
+        const created = await chat.create(text.trim().split("\n")[0]!.slice(0, 128), target, projectId, text, modelSelection, reasoningEffort);
+        if (!created || liveScope.current !== accountScope) return;
+        try {
+          await setInteractionMode(chat.workspace, created.id, { request_key: crypto.randomUUID(), mode: "plan" }, apiKey);
+        } catch { /* fallback if older server lacks mode endpoint */ }
+        await chat.submit(text, created);
+        return;
+      }
       // 非开发目标无需容器准备：带项目创建后直接提交一次。
       await chat.createAndSubmit(text, target, projectId, modelSelection, reasoningEffort);
       return;
     }
     const created = await chat.create(text.trim().split("\n")[0]!.slice(0, 128), target, projectId, text, modelSelection, reasoningEffort);
     if (!created || liveScope.current !== accountScope || new URL(location.href).searchParams.get("session") !== created.id) return;
+    if (effectiveMode === "plan") {
+      try {
+        await setInteractionMode(chat.workspace, created.id, { request_key: crypto.randomUUID(), mode: "plan" }, apiKey);
+      } catch { /* fallback if older server lacks mode endpoint */ }
+    }
     chat.edit(text);
     setNewProject(projectId);
     setStarting({ id: created.id, project: projectId, text, scope: accountScope, stage: "bind" });
@@ -171,6 +227,202 @@ export function ChatWorkbench({ theme, apiKey, active, fence, onLegacy, onConnec
   }, [starting, accountScope, active, chat.id, chat.session?.id, chat.session?.revision, chat.reading, development.binding?.project_id, development.environment?.project_id, development.environment?.state, development.busy, development.notice]);
   useEffect(() => { if (active) window.dispatchEvent(new Event("krim:focus-turn")); }, [active]);
   const workspaceMode = chat.session?.target_key === "target-workspace";
+  const canRespondInteractions = chat.canWrite && chat.session?.owner_id === chat.actor?.principal_id
+    && chat.session?.status === "open" && !chat.session.archived_at && !chat.session.deleted_at;
+
+  const activeMode: ComposerMode = chat.session
+    ? (features.interactions?.mode === "plan" ? "plan" : goalModeActive ? "goal" : "default")
+    : newMode;
+
+  const handleModeChange = useCallback(async (next: ComposerMode) => {
+    setStartNotice("");
+    if (!chat.session) {
+      setNewMode(next);
+      return;
+    }
+    if (!canRespondInteractions) return;
+    const targetInteractionMode = next === "plan" ? "plan" : "execute";
+    setGoalModeActive(next === "goal");
+    if (features.interactions?.mode !== targetInteractionMode) {
+      setModeChanging(true);
+      try {
+        await features.setMode(targetInteractionMode);
+      } catch (error) {
+        setStartNotice(chatReason(error));
+      } finally {
+        setModeChanging(false);
+      }
+    }
+  }, [chat.session, canRespondInteractions, features]);
+
+  // Ctrl/Cmd+Shift+K 全局命令面板快捷键（保留原生 Ctrl+K 给会话搜索）
+  useEffect(() => {
+    if (!active) return;
+    function onKeyDown(event: KeyboardEvent) {
+      if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === "k") {
+        if (document.querySelector('[role="dialog"]')) return;
+        event.preventDefault();
+        setPaletteOpen(prev => !prev);
+      }
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [active]);
+
+  // 计算会话内纯只读任务方框的锚定轮次与归档状态
+  const planAnchor = useMemo(() => {
+    const plan = features.plan;
+    if (!plan || plan.total === 0 || chat.history.length === 0) {
+      return { turnId: null as string | null, settled: false, abandoned: false };
+    }
+    let lastPlanTurnIndex = -1;
+    for (let idx = chat.history.length - 1; idx >= 0; idx--) {
+      const turn = chat.history[idx]!;
+      const events = chat.turnEvents?.[turn.id] ?? (turn.id === chat.currentTurn?.id ? chat.events : []) ?? [];
+      const detailEvents = chat.details[turn.id]?.events ?? [];
+      const factsTools = (chat.turnFacts?.[turn.id]?.tools ?? chat.details[turn.id]?.facts?.tools) as Array<{ name?: string }> | undefined;
+      const hitEvent = [...events, ...detailEvents].some(ev => {
+        const data = ev.data as Record<string, unknown> | undefined;
+        return (ev.kind === "tool_start" || ev.kind === "tool_end") && data && ["plan_update", "exit_plan_mode"].includes(String(data.name));
+      });
+      const hitFact = Array.isArray(factsTools) && factsTools.some(t => t.name === "plan_update" || t.name === "exit_plan_mode");
+      if (hitEvent || hitFact) {
+        lastPlanTurnIndex = idx;
+        break;
+      }
+    }
+    const hasOpenSteps = plan.counts.pending > 0 || plan.counts.in_progress > 0 || plan.counts.blocked > 0;
+    const latestTurn = chat.history[chat.history.length - 1]!;
+    const latestRunning = latestTurn.status === "running" || latestTurn.status === "queued";
+    let anchorIndex = lastPlanTurnIndex;
+    if (anchorIndex < 0) {
+      // 刷新恢复后历史事件未加载时，仅当计划未完结才挂在最后一轮底部
+      if (!hasOpenSteps) return { turnId: latestTurn.id, settled: true, abandoned: false };
+      anchorIndex = chat.history.length - 1;
+    } else if (hasOpenSteps && latestRunning && anchorIndex < chat.history.length - 1) {
+      // 紧接着推进同一活跃计划时，保持跟在正在输出的最新回复底部
+      anchorIndex = chat.history.length - 1;
+    }
+    const anchorTurn = chat.history[anchorIndex]!;
+    const abandoned = hasOpenSteps && (anchorTurn.status === "cancelled" || anchorTurn.status === "failed");
+    const supersededByNewTurn = anchorIndex < chat.history.length - 1 && !latestRunning;
+    const settled = !hasOpenSteps || abandoned || supersededByNewTurn;
+    return { turnId: anchorTurn.id, settled, abandoned };
+  }, [features.plan, chat.history, chat.currentTurn?.id, chat.events, chat.turnEvents, chat.details, chat.turnFacts]);
+
+  // 汇聚当前会话待处理的工具审批、Plan 确认与 AskUser 提问至统一上浮卡片
+  const pendingToolApproval = useMemo<PendingToolApproval | null>(() => {
+    if (workspaceMode || !chat.session || !chat.approvals.length) return null;
+    const runningTurn = chat.history.find(t => t.status === "running" && t.run_id && chat.approvals.some(a => a.run_id === t.run_id));
+    if (!runningTurn) return null;
+    const record = chat.approvals.find(a => a.run_id === runningTurn.run_id);
+    if (!record) return null;
+    const target = turnPath(chat.workspace, chat.id, runningTurn.id) + "/approvals/" + encodeURIComponent(String(record.request_id ?? ""));
+    return {
+      turnId: runningTurn.id,
+      record,
+      name: String(record.name ?? "tool"),
+      arguments: record.arguments,
+      canAllowSession: !!chat.execution?.policy?.project_id && chat.execution.policy.project_access === "write",
+      busy: chat.controlling,
+      pending: chat.pendingControls.some(saved => saved.target === target),
+    };
+  }, [workspaceMode, chat.session, chat.approvals, chat.history, chat.workspace, chat.id, chat.execution?.policy?.project_id, chat.execution?.policy?.project_access, chat.controlling, chat.pendingControls]);
+
+  const pendingPlanConfirmation = useMemo(() => {
+    if (workspaceMode) return null;
+    return features.interactions?.pending.find(item => item.kind === "plan_confirmation") ?? null;
+  }, [workspaceMode, features.interactions]);
+
+  const pendingUserQuestion = useMemo(() => {
+    if (workspaceMode) return null;
+    return features.interactions?.pending.find(item => item.kind === "user_input") ?? null;
+  }, [workspaceMode, features.interactions]);
+
+  const currentApprovalKey = pendingToolApproval
+    ? `tool:${String(pendingToolApproval.record.request_id ?? "")}`
+    : pendingPlanConfirmation
+      ? `plan:${pendingPlanConfirmation.id}:${pendingPlanConfirmation.revision}`
+      : pendingUserQuestion
+        ? `question:${pendingUserQuestion.id}:${pendingUserQuestion.revision}`
+        : "";
+  const approvalOverlayVisible = !!currentApprovalKey && approvalHiddenKey !== currentApprovalKey;
+
+  async function handleRunCommand(entry: CommandEntry, args: string): Promise<boolean> {
+    setStartNotice("");
+    if (entry.id === "mode:plan") {
+      await handleModeChange("plan");
+      if (args) {
+        if (!chat.session) await start(args, "plan");
+        else await sendWithPreparation(args);
+      }
+      return true;
+    }
+    if (entry.id === "mode:goal") {
+      await handleModeChange("goal");
+      if (args) {
+        if (chat.session) {
+          try {
+            await request(
+              `/v2/workspaces/${encodeURIComponent(chat.workspace)}/sessions/${encodeURIComponent(chat.id)}/goal`,
+              apiKey,
+              { request_key: crypto.randomUUID(), objective: args },
+            );
+          } catch { /* fallback: submit prompt directly */ }
+          await sendWithPreparation(args);
+        } else {
+          await start(args, "goal");
+        }
+      }
+      return true;
+    }
+    if (entry.id === "mode:default") {
+      await handleModeChange("default");
+      return true;
+    }
+    if (entry.id === "session:compact") {
+      if (!compaction.disabled) void compaction.compact();
+      else setStartNotice("当前会话暂无法执行上下文整理。");
+      return true;
+    }
+    if (entry.id === "session:model") {
+      const btn = document.querySelector<HTMLButtonElement>(".chat-controls-right .control-chip.is-strong");
+      btn?.click();
+      return true;
+    }
+    if (entry.id === "session:permission") {
+      const target = args.trim().toLowerCase();
+      if (chat.session && (target === "manual" || target === "auto" || target === "bypass")) {
+        await chat.execution.changeMode(target as ExecutionMode);
+      } else {
+        const trigger = document.querySelector<HTMLButtonElement>(".chat-controls-right .control-chip[aria-label^='执行模式']");
+        trigger?.click();
+      }
+      return true;
+    }
+    if (entry.id === "session:new") {
+      leavePendingTask();
+      return true;
+    }
+    if (entry.id === "panel:files") {
+      openDevelopmentPanel(chat, "files");
+      return true;
+    }
+    if (entry.id === "panel:preview") {
+      openDevelopmentPanel(chat, "browser");
+      return true;
+    }
+    if (entry.skill) {
+      const prompt = args
+        ? `请使用技能「${entry.skill.name}」处理以下任务：\n${args}`
+        : `请使用技能「${entry.skill.name}」处理当前任务。`;
+      if (!chat.session) await start(prompt);
+      else await sendWithPreparation(prompt);
+      return true;
+    }
+    return false;
+  }
+
   const ratio = context.used !== null && context.limit ? Math.max(0, Math.min(1, context.used / context.limit)) : 0;
   const model = context.data?.configuration?.model ?? "模型信息";
   useEffect(() => {
@@ -196,12 +448,70 @@ export function ChatWorkbench({ theme, apiKey, active, fence, onLegacy, onConnec
         {(chat.otherPending?.length ?? 0) > 0 && <details className="chat-pending"><summary>其他任务有 {chat.otherPending.length} 个待确认请求</summary><p>这些记录不占用当前任务。你可以查回原请求，也可以移除本机记录；两者都不会自动重新提交。</p>{chat.otherPending.map(intent => <div key={intent.id}><span>{intent.body.title ?? "消息提交"}</span><Button variant="outline" disabled={chat.posting(intent)} onClick={() => void chat.recover(intent)}>{c.find}</Button><Button variant="ghost" disabled={chat.posting(intent)} onClick={() => setDiscarding(intent)}>移除本机记录</Button></div>)}</details>}
         {chat.pendingControls.map(value => <div className="chat-pending" key={String(value.body.request_key)}><span>操作结果未确认</span><Button variant="outline" disabled={value.rejected && (value.target.includes("/approvals/") ? !chat.canApprove : !chat.canWrite)} onClick={() => void chat.recoverControl(value)}>{value.rejected ? "重试原操作" : "查找操作结果"}</Button></div>)}
       </div>}
-      <ChatHistory chat={chat} onOpenSubagent={agentId => openDevelopmentPanel(chat, "subagents", agentId)} onTrace={turnId => { if (active && chat.session?.id) onTrace?.(chat.workspace, chat.session.id, turnId); }} empty={emptyGuide}>
+      <ChatHistory
+        chat={chat}
+        onOpenSubagent={agentId => openDevelopmentPanel(chat, "subagents", agentId)}
+        onOpenFile={path => openDevelopmentPanel(chat, "open-file", undefined, path)}
+        onTrace={turnId => { if (active && chat.session?.id) onTrace?.(chat.workspace, chat.session.id, turnId); }}
+        plan={!workspaceMode ? features.plan : null}
+        planTurnId={!workspaceMode ? planAnchor.turnId : null}
+        planSettled={planAnchor.settled}
+        planAbandoned={planAnchor.abandoned}
+        planLoading={features.paging}
+        planError={features.planError}
+        onLoadMorePlan={features.loadMore}
+        onRetryPlan={features.reload}
+        approvalHandledExternally={!workspaceMode}
+        empty={emptyGuide}
+      >
         <SubagentApprovals state={subagents} chat={chat}/>
-        <SessionFeatures key={JSON.stringify([apiKey, chat.actor?.principal_id, chat.actor?.generation, chat.workspace, chat.id])} chat={chat} apiKey={apiKey} active={active} fence={fence} backgroundRunning={subagents.members.some(member => ["running", "approval"].includes(subagentState(member)))} />
+        {workspaceMode && <SessionFeatures key={JSON.stringify([apiKey, chat.actor?.principal_id, chat.actor?.generation, chat.workspace, chat.id])} chat={chat} apiKey={apiKey} active={active} fence={fence} backgroundRunning={backgroundSubagentRunning} />}
       </ChatHistory>
       <SubagentSummary state={subagents} chat={chat}/>
-      {workspaceMode ? <details className="workspace-task-area"><summary><strong>工作区任务</strong><span>输入文件、工作请求与完成条件</span></summary><Suspense fallback={null}><WorkspacePanel key={JSON.stringify([chat.actor?.principal_id, chat.actor?.generation, chat.workspace, chat.id])} chat={chat} apiKey={apiKey} active={active} fence={fence} /></Suspense></details> : <ChatComposer chat={{ ...chat, submit: sendWithPreparation }} busy={!!starting} onStart={starting ? undefined : () => { void start(); }} />}
+      {workspaceMode ? <details className="workspace-task-area"><summary><strong>工作区任务</strong><span>输入文件、工作请求与完成条件</span></summary><Suspense fallback={null}><WorkspacePanel key={JSON.stringify([chat.actor?.principal_id, chat.actor?.generation, chat.workspace, chat.id])} chat={chat} apiKey={apiKey} active={active} fence={fence} /></Suspense></details> : (
+        <ChatComposer
+          chat={{ ...chat, submit: sendWithPreparation }}
+          busy={!!starting}
+          onStart={starting ? undefined : () => { void start(); }}
+          mode={activeMode}
+          modeChanging={modeChanging}
+          onModeChange={next => { void handleModeChange(next); }}
+          commands={commandCatalog}
+          onRunCommand={handleRunCommand}
+          suppressSlashMenu={approvalOverlayVisible}
+          overlay={
+            <ComposerApprovalMenu
+              toolApproval={pendingToolApproval}
+              planConfirmation={pendingPlanConfirmation}
+              userQuestion={pendingUserQuestion}
+              canApprove={chat.canApprove}
+              canRespond={canRespondInteractions}
+              canSwitchExecutionMode={!!chat.execution?.policy?.project_id && chat.execution.policy.project_access === "write" && canRespondInteractions}
+              hidden={!!currentApprovalKey && approvalHiddenKey === currentApprovalKey}
+              onToggleHidden={hide => setApprovalHiddenKey(hide ? currentApprovalKey : "")}
+              onToolDecision={async (item, allow, scope: ApprovalScope, feedback) => {
+                const turn = chat.history.find(t => t.id === item.turnId) ?? null;
+                await chat.control(turn, "approval", item.record, allow, undefined, undefined, scope, feedback);
+              }}
+              onPlanConfirm={async (req, body, switchToAuto) => {
+                if (switchToAuto && chat.execution?.policy?.mode === "manual") {
+                  await chat.execution.changeMode("auto");
+                }
+                await features.answer(req, body);
+              }}
+              onPlanReject={async (req, body) => {
+                await features.answer(req, body);
+              }}
+              onQuestionAnswer={async (req, body) => {
+                await features.answer(req, body);
+              }}
+              onCancelInteraction={async (req, body) => {
+                await features.cancel(req, body);
+              }}
+            />
+          }
+        />
+      )}
       <footer className="chat-controls" aria-label="会话控制栏">
         <div className="chat-controls-left"><button type="button" className="control-chip" disabled={!chat.ready} onClick={() => openDevelopmentPanel(chat, "environment")}><Terminal aria-hidden="true"/>Linux 环境</button><button type="button" className="control-chip" disabled={!chat.ready} onClick={() => chat.session ? openDevelopmentPanel(chat, "project") : setProjectPickerOpen(true)}><Folder aria-hidden="true"/>{development.project?.title ?? projects.find(project => project.project_id === newProject)?.title ?? "选择项目"}</button></div>
         <div className="chat-controls-right">
@@ -222,6 +532,14 @@ export function ChatWorkbench({ theme, apiKey, active, fence, onLegacy, onConnec
         <DialogFooter><Button variant="outline" onClick={() => setDiscarding(null)}>保留记录</Button><Button variant="destructive" disabled={!chat.ready || !!discarding && chat.posting(discarding)} onClick={confirmDiscard}>确认移除</Button></DialogFooter>
       </DialogContent></Dialog>
       <Dialog open={projectPickerOpen} onOpenChange={setProjectPickerOpen}><DialogContent className="new-session-project-dialog" aria-label="选择新会话项目" aria-describedby={undefined}><ProjectDialogBody key={accountScope} dev={development} apiKey={apiKey} projectId={newProject || null} workspace={chat.workspace} canCreate={chat.canWrite} onClose={() => setProjectPickerOpen(false)} onChoose={chooseProject}/></DialogContent></Dialog>
+      <CommandPalette
+        open={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        commands={commandCatalog}
+        sessions={navigationSessions}
+        onRunCommand={entry => { void handleRunCommand(entry, ""); }}
+        onSelectSession={item => chat.select(item.workspace_id, item.id)}
+      />
     </section>
     <DevelopmentPanel key={JSON.stringify([chat.actor?.principal_id, chat.actor?.generation, chat.workspace, chat.id])} chat={chat} apiKey={apiKey} active={active} fence={fence} development={development} onChooseProject={!chat.id && canDevelop ? chooseProject : undefined} subagents={subagents} onMaximizedChange={setWorkMaximized} dark={theme === "dark"} context={context} onContextTrace={() => { if (context.turnId && chat.id) onTrace?.(chat.workspace, chat.id, context.turnId, "context"); }}/>
   </section>;

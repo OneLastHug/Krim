@@ -53,7 +53,7 @@ function missingResult(tool: ToolPresentation) {
   return "结果未确认";
 }
 
-export function ToolCallCard({ tool, canApprove, canAllowSession = false, busy, pending, onDecision, onInspect, onOpenSubagent }: {
+export function ToolCallCard({ tool, canApprove, canAllowSession = false, busy, pending, onDecision, onInspect, onOpenSubagent, approvalHandledExternally = false }: {
   tool: ToolPresentation;
   canApprove: boolean;
   canAllowSession?: boolean;
@@ -62,6 +62,7 @@ export function ToolCallCard({ tool, canApprove, canAllowSession = false, busy, 
   onDecision: (allow: boolean, scope?: ApprovalScope) => void;
   onInspect: () => void;
   onOpenSubagent?: (agentId: string) => void;
+  approvalHandledExternally?: boolean;
 }) {
   // 显示用名称：旧 dev_* 名映射为新名；事件与审批记录中的原始 name 不变。
   const toolName = displayToolName(tool.name);
@@ -76,7 +77,7 @@ export function ToolCallCard({ tool, canApprove, canAllowSession = false, busy, 
   const approvalIdentity = tool.approval ? JSON.stringify([tool.approval.run_id, tool.approval.request_id, tool.approval.call_id, tool.approval.tool_hash, tool.approval.arguments_hash]) : "";
   const [choice, setChoice] = useState<{ identity: string; scope: ApprovalScope }>({ identity: "", scope: "once" });
   const selectedScope = canAllowSession && choice.identity === approvalIdentity ? choice.scope : "once";
-  if (tool.approval) return <section className="approval chat-approval" data-request-id={tool.approval.request_id} data-risk={tool.risk === "write" ? "write" : tool.risk === "read" ? "read" : "unknown"} aria-label="等待审批">
+  if (tool.approval && !approvalHandledExternally) return <section className="approval chat-approval" data-request-id={tool.approval.request_id} data-risk={tool.risk === "write" ? "write" : tool.risk === "read" ? "read" : "unknown"} aria-label="等待审批">
     <div className="approval-title"><Shield aria-hidden="true" /><strong data-ui-data>{toolName}</strong><span>等待审批</span></div>
     <ToolProvenance value={{ source: tool.source, risk: tool.risk ?? "unknown" }} />
     <AutomaticReview value={tool.automaticReview}/>

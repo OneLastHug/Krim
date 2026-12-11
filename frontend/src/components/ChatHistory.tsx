@@ -11,10 +11,44 @@ import { turnPath, type Turn } from "../lib/session-contracts";
 import { MessageMarkdown } from "./messages/MessageMarkdown";
 import { CopyFeedback } from "./messages/CopyFeedback";
 import { ToolCallCard } from "./ToolCallCard";
+import { TaskPlan } from "./TaskPlan";
+import type { PlanSnapshot } from "../lib/planning-contracts";
 
 const EMPTY_EVENTS: Record<string, unknown>[] = [];
 
-export function ChatHistory({ chat, onTrace, onOpenSubagent, children, empty }: { chat: SessionState; onTrace?: (turnId: string) => void; onOpenSubagent?: (agentId: string) => void; children?: ReactNode; empty?: ReactNode }) {
+export function ChatHistory({
+  chat,
+  onTrace,
+  onOpenSubagent,
+  onOpenFile,
+  plan,
+  planTurnId,
+  planSettled = false,
+  planAbandoned = false,
+  planLoading = false,
+  planError = "",
+  onLoadMorePlan,
+  onRetryPlan,
+  approvalHandledExternally = false,
+  children,
+  empty,
+}: {
+  chat: SessionState;
+  onTrace?: (turnId: string) => void;
+  onOpenSubagent?: (agentId: string) => void;
+  onOpenFile?: (path: string) => void;
+  plan?: PlanSnapshot | null;
+  planTurnId?: string | null;
+  planSettled?: boolean;
+  planAbandoned?: boolean;
+  planLoading?: boolean;
+  planError?: string;
+  onLoadMorePlan?: () => Promise<void>;
+  onRetryPlan?: () => void;
+  approvalHandledExternally?: boolean;
+  children?: ReactNode;
+  empty?: ReactNode;
+}) {
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [showJump, setShowJump] = useState(false);
   const [pendingCount, setPendingCount] = useState(0);
@@ -169,7 +203,7 @@ export function ChatHistory({ chat, onTrace, onOpenSubagent, children, empty }: 
             const approval = item.approval;
             const target = approval ? turnPath(chat.workspace, chat.id, turn.id) + "/approvals/" + encodeURIComponent(approval.request_id) : "";
             const pending = !!target && chat.pendingControls.some(saved => saved.target === target);
-            return <ToolCallCard key={item.key} tool={item} onOpenSubagent={onOpenSubagent} canApprove={chat.canApprove} canAllowSession={!!chat.execution?.policy?.project_id && chat.execution.policy.project_access === "write"} busy={chat.controlling} pending={pending} onInspect={() => { stickToBottom.current = false; void chat.loadDetails(turn); }} onDecision={(allow, scope = "once") => { if (approval) void chat.control(turn, "approval", approval, allow, undefined, undefined, scope); }} />;
+            return <ToolCallCard key={item.key} tool={item} onOpenSubagent={onOpenSubagent} approvalHandledExternally={approvalHandledExternally} canApprove={chat.canApprove} canAllowSession={!!chat.execution?.policy?.project_id && chat.execution.policy.project_access === "write"} busy={chat.controlling} pending={pending} onInspect={() => { stickToBottom.current = false; void chat.loadDetails(turn); }} onDecision={(allow, scope = "once") => { if (approval) void chat.control(turn, "approval", approval, allow, undefined, undefined, scope); }} />;
           };
           return <article className="chat-turn" key={turn.id} data-turn-id={turn.id}>
             <div className={`chat-user-wrap${showState ? " has-turn-state" : ""}`}><div className="chat-user-message">
@@ -184,11 +218,22 @@ export function ChatHistory({ chat, onTrace, onOpenSubagent, children, empty }: 
             {!working && items.some(item => item.type === "assistant" && item.partial) && <p className="chat-partial-note">以下为已生成部分</p>}
             {groupFileTools(items).map(item => {
               if (item.type === "assistant") return <div className="chat-assistant" key={item.key}>
-                <div className={item.key === lastAnswer?.key ? "chat-answer" : "chat-step-text"} data-ui-data><MessageMarkdown text={item.text} onCopy={feedback.copy} streaming={working} /></div>
+                <div className={item.key === lastAnswer?.key ? "chat-answer" : "chat-step-text"} data-ui-data><MessageMarkdown text={item.text} onCopy={feedback.copy} streaming={working} onOpenFile={onOpenFile} /></div>
               </div>;
               if (item.type === "file-group") return <FileToolGroupCard key={item.key} group={item} renderTool={renderTool} />;
               return renderTool(item);
             })}
+            {plan && plan.total > 0 && planTurnId === turn.id && (
+              <TaskPlan
+                snapshot={plan}
+                settled={planSettled}
+                abandoned={planAbandoned}
+                loading={planLoading}
+                error={planError}
+                onLoadMore={onLoadMorePlan}
+                onRetry={onRetryPlan}
+              />
+            )}
             {turn.code && <p className="notice chat-turn-notice" data-ui-data>{runReason(turn.code)}<code>{turn.code}</code></p>}
             <div className="chat-answer-actions">
               {onTrace && turn.run_id && <Button variant="ghost" size="icon-sm" className="chat-message-action" aria-label="查看此轮 Trace" title="查看此轮 Trace" onClick={() => onTrace(turn.id)}><Eye aria-hidden="true"/></Button>}

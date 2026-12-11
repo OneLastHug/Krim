@@ -226,6 +226,9 @@ export function DevelopmentPanel({ chat, apiKey, active, fence, development, dar
       else if (source.action === "context") { setMaximized(false); setInfoOpen(true); }
       else if (source.action === "project") setDialog({ kind: "project" });
       else if (source.action === "environment") setDialog({ kind: "environment" });
+      else if (source.action === "open-file" && source.path) {
+        addTab({ id: "file:" + source.path, type: "document", title: lastSegment(source.path), path: source.path }, 0);
+      }
       else if (source.action === "subagents" && subagents?.available) {
         if (source.agentId) subagents.select(source.agentId);
         addTab({ id: "subagents", type: "subagents", title: "后台任务" }, 0);

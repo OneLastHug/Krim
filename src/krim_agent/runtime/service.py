@@ -1807,6 +1807,7 @@ class RunService:
                 raw = previous.get("reply")
                 prior = dict(raw) if isinstance(raw, dict) else {}
                 prior.setdefault("scope", "once")  # 旧账本无scope字段，按缺省once比对
+                prior.setdefault("feedback", None)  # 旧账本无feedback字段，按缺省None比对
                 if prior != body:
                     raise ServiceError("approval_conflict")
                 # Replays still require the current reader and original child

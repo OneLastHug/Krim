@@ -1,0 +1,217 @@
+/* 输入框包装层、Codex 按需模式胶囊、/ 紧凑命令浮层 */
+.chat-composer-wrap {
+  position: relative;
+  width: min(960px, 100%);
+  margin: 0 auto;
+  flex: 0 0 auto;
+}
+
+.chat-composer.has-inline-controls {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 8px 8px 9px;
+}
+
+.chat-composer.has-inline-controls .composer-slash-btn {
+  position: static;
+  flex: 0 0 28px;
+  width: 28px;
+  min-width: 28px;
+  height: 28px;
+  min-height: 28px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--muted);
+  color: var(--foreground);
+  font: 700 13px/1 var(--krim-font-mono);
+}
+
+.chat-composer.has-inline-controls .composer-slash-btn:hover:not(:disabled),
+.chat-composer.has-inline-controls .composer-slash-btn.is-active {
+  background: var(--foreground);
+  color: var(--background);
+  border-color: var(--foreground);
+}
+
+.chat-composer.has-inline-controls .chat-compose-actions {
+  position: static;
+  flex: 0 0 auto;
+}
+
+/* Codex 按需模式胶囊（默认模式隐藏，激活 Plan/Goal 才显示） */
+.composer-mode-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 4px 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--muted);
+  color: var(--foreground);
+  font-size: 11.5px;
+  font-weight: 500;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.composer-mode-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+}
+
+.composer-mode-close {
+  display: grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted-foreground);
+  font-size: 12px;
+  line-height: 1;
+}
+
+.composer-mode-close:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--foreground) 10%, transparent);
+  color: var(--foreground);
+}
+
+.composer-mode-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.composer-mode-dot[data-mode="plan"] { background: #5b4bd6; }
+.composer-mode-dot[data-mode="goal"] { background: #0f766e; }
+.composer-mode-dot[data-mode="default"] { background: var(--muted-foreground); }
+.dark .composer-mode-dot[data-mode="plan"] { background: #a092ff; }
+.dark .composer-mode-dot[data-mode="goal"] { background: #34d399; }
+
+/* 极简模式切换菜单 */
+.composer-mode-menu {
+  position: absolute;
+  left: 42px;
+  bottom: calc(100% + 6px);
+  z-index: 46;
+  width: 136px;
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--input-surface);
+  box-shadow: 0 10px 28px rgb(0 0 0 / 10%);
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.composer-mode-opt {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 28px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--foreground);
+  font-size: 12px;
+  text-align: left;
+}
+
+.composer-mode-opt:hover,
+.composer-mode-opt.is-current {
+  background: var(--muted);
+}
+
+/* 紧凑单行 / 命令浮层（零废话页眉页脚） */
+.composer-slash-popover {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 8px);
+  z-index: 44;
+  width: min(340px, 100%);
+  max-height: 310px;
+  overflow-y: auto;
+  padding: 5px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--input-surface);
+  box-shadow: 0 10px 30px rgb(0 0 0 / 8%), 0 1px 4px rgb(0 0 0 / 5%);
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.dark .composer-slash-popover {
+  box-shadow: 0 14px 36px rgb(0 0 0 / 48%);
+}
+
+.composer-slash-group {
+  padding: 5px 8px 2px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--muted-foreground);
+}
+
+.composer-slash-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 30px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  text-align: left;
+}
+
+.composer-slash-item:hover,
+.composer-slash-item.is-selected {
+  background: var(--muted);
+}
+
+.composer-slash-cmd {
+  font: 600 12px/1 var(--krim-font-mono);
+  color: var(--foreground);
+  flex-shrink: 0;
+}
+
+.composer-slash-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 11.5px;
+  color: var(--muted-foreground);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.composer-slash-tag {
+  font: 10px/1 var(--krim-font-mono);
+  color: var(--muted-foreground);
+  flex-shrink: 0;
+}
+
+.composer-slash-empty {
+  padding: 12px;
+  text-align: center;
+  font-size: 11.5px;
+  color: var(--muted-foreground);
+}

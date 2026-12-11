@@ -77,13 +77,42 @@ const BlockMarkdown = memo(function BlockMarkdown({ source, defs, components }: 
   return <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypePreserveCodeText, [rehypeHighlight, { detect: false }]]} skipHtml components={components}>{defs ? `${defs}\n\n${source}` : source}</ReactMarkdown>;
 });
 
-export const MessageMarkdown = memo(function MessageMarkdown({ text, onCopy, streaming = false }: { text: string; onCopy: (text: string) => Promise<boolean>; streaming?: boolean }) {
+function normalizeProjectFileHref(href: string): string | null {
+  const trimmed = href.trim();
+  if (!trimmed || /^(?:[a-z][a-z0-9+.-]*:|\/\/|#)/i.test(trimmed)) return null;
+  const clean = trimmed.replace(/^\.\//, "").split(/[?#]/)[0] ?? "";
+  if (!clean || clean.startsWith("/") || clean.includes("\\") || clean.includes("\0")) return null;
+  const segments = clean.split("/");
+  if (segments.some(seg => !seg || seg === "." || seg === "..")) return null;
+  return clean;
+}
+
+export const MessageMarkdown = memo(function MessageMarkdown({ text, onCopy, streaming = false, onOpenFile }: { text: string; onCopy: (text: string) => Promise<boolean>; streaming?: boolean; onOpenFile?: (path: string) => void }) {
   const components = useMemo<MarkdownComponents>(() => ({
     pre: props => <CodeBlock {...props} onCopy={onCopy} />,
     table: ({ children }) => <div className="message-table-scroll" tabIndex={0} role="region" aria-label="表格"><table>{children}</table></div>,
-    a: ({ children, href, title }) => href ? <a href={href} title={title} target="_blank" rel="noreferrer">{children}</a> : <span>{children}</span>,
+    a: ({ children, href, title }) => {
+      if (!href) return <span>{children}</span>;
+      const projectPath = onOpenFile ? normalizeProjectFileHref(href) : null;
+      if (projectPath && onOpenFile) {
+        return (
+          <a
+            href={href}
+            title={title ?? `预览 ${projectPath}`}
+            className="message-file-link"
+            onClick={event => {
+              event.preventDefault();
+              onOpenFile(projectPath);
+            }}
+          >
+            {children}
+          </a>
+        );
+      }
+      return <a href={href} title={title} target="_blank" rel="noreferrer">{children}</a>;
+    },
     img: ({ alt, src }) => typeof src === "string" && src ? <a href={src} target="_blank" rel="noreferrer">{alt || "打开图片"}</a> : <span>{alt || "图片地址不可用"}</span>,
-  }), [onCopy]);
+  }), [onCopy, onOpenFile]);
   const blockRef = useRef<MarkdownBlockState | null>(null);
   let blocks: MarkdownBlockState | null = null;
   if (streaming) {

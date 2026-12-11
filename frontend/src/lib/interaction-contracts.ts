@@ -66,6 +66,13 @@ export interface InteractionAnswerBody {
   expected_revision: number;
   answers: InteractionAnswer[];
   confirmed: boolean | null;
+  feedback?: string;
+}
+
+export interface InteractionModeChangeBody {
+  request_key: string;
+  mode: InteractionMode;
+  expected_revision?: number;
 }
 
 export interface InteractionCancelBody {

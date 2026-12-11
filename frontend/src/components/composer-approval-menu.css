@@ -1,0 +1,283 @@
+/* 参考图风格：输入框上浮审批 / 确认 / 提问卡片 */
+.composer-approval-menu {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(100% + 10px);
+  z-index: 45;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 15px 16px 13px;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: var(--input-surface);
+  box-shadow: 0 8px 30px rgb(0 0 0 / 7%), 0 1px 3px rgb(0 0 0 / 4%);
+}
+
+.dark .composer-approval-menu {
+  box-shadow: 0 14px 38px rgb(0 0 0 / 48%), 0 1px 4px rgb(0 0 0 / 30%);
+}
+
+.cam-head {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 0 2px;
+}
+
+.cam-head-icon {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+  color: var(--foreground);
+}
+
+.cam-head-icon svg {
+  width: 16px;
+  height: 16px;
+}
+
+.cam-head-icon::after {
+  content: "";
+  position: absolute;
+  top: -1px;
+  right: -1px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: #2563eb;
+}
+
+.cam-head-title {
+  min-width: 0;
+  color: var(--foreground);
+  font-size: 13.5px;
+  font-weight: 500;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.cam-code-bar pre {
+  margin: 0;
+  max-height: 120px;
+  overflow: auto;
+  padding: 9px 12px;
+  border-radius: 10px;
+  background: var(--muted);
+  color: var(--foreground);
+  font: 12px/1.5 var(--krim-font-mono);
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.cam-tok-cmd {
+  color: #c83e63;
+  font-weight: 500;
+}
+
+.cam-tok-str {
+  color: #4d7c0f;
+}
+
+.dark .cam-tok-cmd {
+  color: #f47296;
+}
+
+.dark .cam-tok-str {
+  color: #a3e635;
+}
+
+.cam-options {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.cam-opt {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 36px;
+  padding: 6px 10px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--muted-foreground);
+  font-size: 13px;
+  text-align: left;
+  transition: background 120ms, border-color 120ms;
+}
+
+.cam-opt:hover:not(:disabled) {
+  background: var(--muted);
+  color: var(--foreground);
+}
+
+.cam-opt.is-focused,
+.cam-opt.is-checked {
+  background: var(--muted);
+  border-color: var(--border);
+  color: var(--foreground);
+}
+
+.cam-opt-num {
+  display: grid;
+  place-items: center;
+  width: 21px;
+  height: 21px;
+  flex-shrink: 0;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--foreground) 7%, transparent);
+  color: var(--muted-foreground);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+.cam-opt.is-focused .cam-opt-num,
+.cam-opt.is-checked .cam-opt-num,
+.cam-bottom-row.is-focused .cam-opt-num {
+  background: color-mix(in srgb, var(--foreground) 14%, transparent);
+  color: var(--foreground);
+}
+
+.cam-opt-label {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  line-height: 1.45;
+}
+
+.cam-opt-label strong {
+  color: var(--foreground);
+  font-weight: 600;
+}
+
+.cam-bottom-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 38px;
+  padding: 4px 4px 4px 10px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  transition: background 120ms, border-color 120ms;
+}
+
+.cam-bottom-row.is-focused {
+  background: var(--muted);
+  border-color: var(--border);
+}
+
+.cam-other-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 28px;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--foreground);
+  font-size: 13px;
+}
+
+.cam-other-input::placeholder {
+  color: var(--muted-foreground);
+}
+
+.cam-spacer {
+  flex: 1;
+}
+
+.cam-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.cam-skip-btn {
+  height: 30px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 99px;
+  background: transparent;
+  color: var(--muted-foreground);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.cam-skip-btn:hover:not(:disabled) {
+  background: var(--muted);
+  color: var(--foreground);
+}
+
+.cam-submit-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: 99px;
+  background: #2563eb;
+  color: #ffffff;
+  font-size: 12.5px;
+  font-weight: 500;
+  box-shadow: 0 1px 2px rgb(37 99 235 / 25%);
+}
+
+.cam-submit-btn:hover:not(:disabled) {
+  background: #1d4ed8;
+}
+
+.cam-submit-btn:disabled {
+  opacity: 0.55;
+}
+
+.cam-ret {
+  opacity: 0.8;
+  font-size: 11px;
+}
+
+.cam-error {
+  margin: 0;
+  padding: 0 4px;
+  color: var(--destructive);
+  font-size: 12px;
+}
+
+.cam-minimized {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 6px);
+  z-index: 42;
+}
+
+.cam-reopen-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 99px;
+  background: var(--input-surface);
+  color: var(--foreground);
+  font-size: 11.5px;
+  font-weight: 500;
+  box-shadow: 0 2px 8px rgb(0 0 0 / 6%);
+}
+
+.cam-reopen-btn:hover {
+  background: var(--muted);
+}
+
+.cam-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #2563eb;
+}

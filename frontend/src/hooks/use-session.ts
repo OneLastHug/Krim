@@ -570,7 +570,7 @@ export function useSession(apiKey: string, active: boolean, fence: { current: nu
       return true;
     } catch (error) { setNotice(chatReason(error)); return false; }
   }
-  async function control(turn: Turn | null, action: "cancel" | "close" | "resume" | "approval" | "rename", approval?: Record<string, unknown>, allow?: boolean, title?: string, target?: Session, approvalScope: ApprovalScope = "once") {
+  async function control(turn: Turn | null, action: "cancel" | "close" | "resume" | "approval" | "rename", approval?: Record<string, unknown>, allow?: boolean, title?: string, target?: Session, approvalScope: ApprovalScope = "once", approvalFeedback?: string) {
     const who = actorRef.current, member = who?.value.workspaces.find(w => w.workspace_id === workspace);
     const controlled = target ?? session;
     if (!activeRef.current || !who || who.key !== keyRef.current || !controlled || controlled.workspace_id !== workspace || !target && controlled.id !== id || selected.current.id !== id || selected.current.workspace !== workspace) return;
@@ -599,7 +599,8 @@ export function useSession(apiKey: string, active: boolean, fence: { current: nu
       let saved = previous?.[1] ?? values[cacheKey], first = saved === undefined;
       if (!saved) {
         const path = expectedTarget;
-        const body = action === "approval" ? { request_key: crypto.randomUUID(), call_id: approval!.call_id, arguments_hash: approval!.arguments_hash, tool_hash: approval!.tool_hash, allow, ...(allow && approvalScope === "session" ? { scope: "session" } : {}) } : { request_key: crypto.randomUUID(), expected_revision: controlled.revision, ...(action === "rename" ? { title: title!.trim() } : {}) };
+        const trimmedFeedback = !allow && typeof approvalFeedback === "string" ? approvalFeedback.trim() : "";
+        const body = action === "approval" ? { request_key: crypto.randomUUID(), call_id: approval!.call_id, arguments_hash: approval!.arguments_hash, tool_hash: approval!.tool_hash, allow, ...(allow && approvalScope === "session" ? { scope: "session" } : {}), ...(trimmedFeedback ? { feedback: trimmedFeedback } : {}) } : { request_key: crypto.randomUUID(), expected_revision: controlled.revision, ...(action === "rename" ? { title: title!.trim() } : {}) };
         saved = { ...targetScope, target: path, turn_id: turn?.id ?? "", body, rejected: false }; values[cacheKey] = saved; saveControls(values);
       }
       first = first || saved.rejected;
