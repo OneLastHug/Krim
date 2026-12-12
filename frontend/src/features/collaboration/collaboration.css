@@ -2309,6 +2309,103 @@ label.collab-list-row.is-checked {
   margin: 0;
 }
 
+/* Execution Details: Trigger Summary, Timeline & Collapsible Config */
+.collab-exec-run-chip {
+  font-size: 11px;
+  font-family: var(--krim-font-mono);
+  color: var(--muted-foreground);
+}
+.collab-trigger-bar {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--input-surface, var(--background));
+  font-size: 12px;
+}
+.collab-trigger-tag {
+  flex: 0 0 auto;
+  font-size: 10.5px;
+  font-weight: 550;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--muted);
+  color: var(--muted-foreground);
+  margin-top: 1px;
+}
+.collab-trigger-body {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.collab-trigger-text {
+  color: var(--foreground);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.collab-trigger-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 4px;
+  font-size: 11px;
+  font-family: var(--krim-font-mono);
+  color: var(--muted-foreground);
+}
+.collab-exec-timeline.workbench-shell {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  height: auto;
+  padding: 0;
+  overflow: visible;
+  background: transparent;
+}
+.collab-exec-reply {
+  padding: 9px 11px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--background);
+  font-size: 12.5px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+.collab-meta-fold {
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--input-surface, var(--background));
+  overflow: hidden;
+}
+.collab-meta-fold-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 11px;
+  cursor: pointer;
+  list-style: none;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--foreground);
+}
+.collab-meta-fold-head::-webkit-details-marker { display: none; }
+.collab-meta-fold-head:hover { background: var(--muted); }
+.collab-meta-fold-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.collab-meta-fold-body {
+  padding: 10px 11px;
+  border-top: 1px solid var(--border);
+}
+
 @media (max-width: 960px) {
   .collab-right-drawer {
     position: absolute;

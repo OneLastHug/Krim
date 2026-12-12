@@ -213,6 +213,19 @@ export default function CollaborationThread({
     return map;
   }, [deliveries]);
 
+  const messagePreviews = useMemo(() => {
+    const map: Record<string, { text: string; createdAt?: number | null }> = {};
+    for (const msg of messages) {
+      const text = msg.content
+        .map(part => (part.kind === "text" ? (part.text ?? "") : part.kind === "artifact" && part.artifact?.name ? `[附件 ${part.artifact.name}]` : ""))
+        .join(" ")
+        .replace(/\s+/g, " ")
+        .trim();
+      map[msg.id] = { text, createdAt: msg.created_at ?? null };
+    }
+    return map;
+  }, [messages]);
+
   const roomApprovals = useRoomApprovals({
     apiKey,
     workspace,
@@ -698,6 +711,7 @@ export default function CollaborationThread({
           canApprove={canApprove}
           refresh={room.event_seq + updates}
           initialTab={drawerTab}
+          messagePreviews={messagePreviews}
           onClose={() => openMember("")}
           onChanged={bumpUpdates}
           onTrace={onTrace}

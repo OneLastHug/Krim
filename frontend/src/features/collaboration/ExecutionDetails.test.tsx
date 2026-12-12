@@ -191,7 +191,7 @@ test("run_id 为 null 时先经 turn 解析，能力请求携带解析出的运�
   expect(body().textContent).toContain("等待审批");
   expect(urls("/execution-environment")).toHaveLength(1);
   expect(urls("/execution-environment")[0]).toContain("/sessions/sess-live/execution-environment?run_id=run-live");
-  expect(urls("/sessions/sess-live/turns/turn-live")).toHaveLength(1);
+  expect(urls("/sessions/sess-live/turns/turn-live").filter(u => !u.includes("/events?"))).toHaveLength(1);
   // beta 的 turn 与能力视图从未被请求
   expect(calls.some(call => call.url.includes(BETA.sessionId))).toBe(false);
   expect(body().textContent).not.toContain("dev_shell");
@@ -610,4 +610,61 @@ test("同一投递的父详情 refresh 不取消正在校验身份的收集请�
   expect(writes).toHaveLength(1);
   expect(writes[0]!.url).toContain("/executions/d-live/workspace/collect");
   expect([...body().querySelectorAll<HTMLButtonElement>("button")].find(button => button.textContent === "收集变更" || button.textContent === "重新收集")?.disabled).toBe(false);
+});
+
+test("执行记录下拉项显示序号、时间与触发消息摘要，状态页展示工具调用与回复时间线", async () => {
+  const original = mockFetch();
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input instanceof Request ? input.url : input);
+    if (url.includes("/turns/turn-live/events?")) {
+      calls.push({ url, method: "GET" });
+      return {
+        ok: true,
+        status: 200,
+        json: async () => [
+          {
+            run_id: "run-live",
+            seq: 1,
+            kind: "tool_start",
+            data: { step_index: 0, call_id: "c1", name: "sandbox_shell", arguments: { command: "npm test -- audio.spec.js" } },
+          },
+          {
+            run_id: "run-live",
+            seq: 2,
+            kind: "tool_end",
+            data: { step_index: 0, call_id: "c1", name: "sandbox_shell", status: "ok", result_available: true, value: { stdout: "6 passed", exit_code: 0 } },
+          },
+          {
+            run_id: "run-live",
+            seq: 3,
+            kind: "text",
+            data: { step_index: 1, text: "已抽离 audio.js 并通过全部 6 项单测。" },
+          },
+        ],
+      };
+    }
+    return original(input, init);
+  }));
+  await render({
+    messagePreviews: {
+      "m-d-live": { text: "@alpha 把 game.js 里的 WebAudio 蜂鸣逻辑抽离成独立 audio.js", createdAt: 1797097000 },
+      [`m-${ALPHA.deliveryId}`]: { text: "@alpha 先检查目录结构", createdAt: 1797096000 },
+    },
+  });
+  await settle();
+
+  const options = [...body().querySelectorAll<HTMLOptionElement>("#collab-execution-select option")].map(o => o.textContent ?? "");
+  expect(options[0]).toContain("#2");
+  expect(options[0]).toContain("执行中");
+  expect(options[0]).toContain("把 game.js 里的 WebAudio");
+  expect(options[1]).toContain("#1");
+  expect(options[1]).toContain("先检查目录结构");
+
+  const trigger = body().querySelector("[data-execution-trigger]");
+  expect(trigger?.textContent).toContain("把 game.js 里的 WebAudio 蜂鸣逻辑抽离成独立 audio.js");
+
+  const timeline = body().querySelector("[data-execution-timeline]");
+  expect(timeline?.textContent).toContain("已抽离 audio.js 并通过全部 6 项单测。");
+  expect(timeline?.textContent).toContain("npm test -- audio.spec.js");
+  expect(body().querySelector("details.collab-meta-fold")?.textContent).toContain("运行配置与环境");
 });
