@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { request } from "../api";
+import { RequestError, request } from "../api";
 import { chatReason } from "../lib/copy";
 import { turnPath } from "../lib/session-contracts";
 import { parseTurnObservations, type ObsRequestRecord, type ObsTurnObservations } from "../observability/obs-contracts";
@@ -34,29 +34,69 @@ export function useSessionContext(chat: SessionState, apiKey: string, active: bo
   const turnId = (liveTurn ?? terminal)?.id ?? "";
   // 事件边界：仅当前轮新增 model_start/usage 事件才重读；事件按批到达，不逐 token 拉取。
   const boundary = liveTurn ? chat.events.filter(event => event.kind === "model_start" || event.kind === "usage").length : 0;
-  // 身份键不含 boundary/status：边界与终态刷新复用同轮旧快照，身份或轮次变化则不沿用。
-  const owner = JSON.stringify([apiKey, chat.actor?.principal_id, chat.actor?.generation, chat.workspace, chat.id, turnId]);
-  const scope = JSON.stringify([owner, (liveTurn ?? terminal)?.status, boundary]);
+  // 按会话归属保留旧快照：同一会话内进入新回合或静默刷新期间原位保留上次数值，
+  // 避免右侧栏清空/重排跳动；切换会话或账号时立刻重置。
+  const sessionOwner = JSON.stringify([apiKey, chat.actor?.principal_id, chat.actor?.generation, chat.workspace, chat.id]);
+  const scope = JSON.stringify([sessionOwner, turnId, (liveTurn ?? terminal)?.status, boundary]);
   const [revision, setRevision] = useState(0);
   const query = JSON.stringify([scope, revision]);
   const [reading, setReading] = useState<{ query: string; owner: string; value: ObsTurnObservations | null; error: string; loading: boolean }>({ query: "", owner: "", value: null, error: "", loading: false });
   useEffect(() => {
     if (!active || !chat.ready || !chat.session || !turnId) return;
     const controller = new AbortController();
-    setReading(previous => ({ query, owner, value: previous.owner === owner ? previous.value : null, error: "", loading: true }));
+    setReading(previous => ({
+      query,
+      owner: sessionOwner,
+      value: previous.owner === sessionOwner ? previous.value : null,
+      error: "",
+      loading: true,
+    }));
     void request(turnPath(chat.workspace, chat.id, turnId) + "/observations", apiKey, undefined, controller.signal).then(raw => {
       const value = parseTurnObservations(raw, { session_id: chat.id, turn_id: turnId });
-      if (!controller.signal.aborted) setReading({ query, owner, value, error: "", loading: false });
-    }).catch(error => { if (!controller.signal.aborted) setReading({ query, owner, value: null, error: chatReason(error), loading: false }); });
+      if (!controller.signal.aborted) {
+        setReading(previous => ({
+          query,
+          owner: sessionOwner,
+          // 新回合刚启动但尚未产生任何请求时，沿用本会话上一份有效请求快照避免回弹空白。
+          value: value.requests.length === 0 && previous.owner === sessionOwner && previous.value && previous.value.requests.length > 0
+            ? previous.value
+            : value,
+          error: "",
+          loading: false,
+        }));
+      }
+    }).catch(error => {
+      if (controller.signal.aborted) return;
+      const isPreparing = error instanceof RequestError && error.code === "not_terminal";
+      setReading(previous => {
+        const preserved = previous.owner === sessionOwner ? previous.value : null;
+        return {
+          query,
+          owner: sessionOwner,
+          value: preserved,
+          // 静默更新：已有有效快照或回合仍在准备/运行中时不弹出读取报错打断侧栏布局。
+          error: isPreparing || preserved || liveTurn ? "" : chatReason(error),
+          loading: false,
+        };
+      });
+    });
     return () => controller.abort();
-  }, [active, chat.ready, chat.session?.id, query, apiKey, chat.workspace, chat.id, turnId]);
-  // 同轮边界刷新期间保留上一次快照，侧栏不在读取间隙闪回"—"；换身份或轮次不沿用旧数据。
-  const data = chat.ready && reading.owner === owner ? reading.value : null;
+  }, [active, chat.ready, chat.session?.id, query, apiKey, chat.workspace, chat.id, turnId, sessionOwner, !!liveTurn]);
+  const data = chat.ready && reading.owner === sessionOwner ? reading.value : null;
   const { manifest, reported, requestId } = contextRequestSnapshot(data?.requests ?? []);
-  const limit = chat.session?.context_policy.compaction_trigger_tokens ?? chat.session?.context_policy.max_tokens
-    ?? (manifest?.model_context_window ? Math.max(0, manifest.model_context_window - (manifest.reserved_output_tokens ?? 0)) : null);
+  // 分母展示真实模型上下文窗口容量（默认 272K）；整理余量独立按 compaction_trigger_tokens 计算。
+  const limit = chat.session?.context_policy.max_tokens
+    ?? manifest?.model_context_window
+    ?? chat.session?.context_policy.compaction_trigger_tokens
+    ?? null;
+  const compactionLimit = chat.session?.context_policy.compaction_trigger_tokens ?? limit;
   // This is the last request's input snapshot, not a preview of the next unsent request.
   const used = manifest?.estimated_tokens ?? (!turnId && chat.ready && !chat.reading ? 0 : null);
-  return { data, manifest, reported, requestId, turnId, limit, used, loading: !!turnId && active && (reading.query !== query || reading.loading), error: reading.query === query ? reading.error : "", refresh: () => setRevision(value => value + 1) };
+  return {
+    data, manifest, reported, requestId, turnId, limit, compactionLimit, used,
+    loading: !!turnId && active && (reading.query !== query || reading.loading),
+    error: reading.query === query ? reading.error : "",
+    refresh: () => setRevision(value => value + 1),
+  };
 }
-export type SessionContextState = ReturnType<typeof useSessionContext>;
+export type SessionContextState = Omit<ReturnType<typeof useSessionContext>, "compactionLimit"> & { compactionLimit?: number | null };

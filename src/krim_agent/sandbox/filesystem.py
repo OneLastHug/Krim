@@ -9,7 +9,9 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import stat
+import subprocess
 import unicodedata
 import uuid
 from collections.abc import Callable, Iterable, Iterator
@@ -647,6 +649,85 @@ class ProjectFiles:
                 return {"path": path, "deleted": True}
             finally:
                 os.close(handle)
+
+    def remove_managed_workspace(
+        self, environment_id: str, project_id: str, directory: str
+    ) -> bool:
+        """Remove a managed `.krim/subagent-workspaces/<agent_id>` copy and prune git worktree."""
+        from krim_agent.workspace_isolation.paths import AGENT_ID_PATTERN, workspace_directory
+
+        prefix = ".krim/subagent-workspaces/"
+        if not isinstance(directory, str) or not directory.startswith(prefix):
+            raise ServiceError("invalid_input", 422)
+        leaf = directory[len(prefix):]
+        if (
+            "/" in leaf
+            or AGENT_ID_PATTERN.fullmatch(leaf) is None
+            or workspace_directory(leaf) != directory
+        ):
+            raise ServiceError("invalid_input", 422)
+        with self._content(environment_id, project_id):
+            content_root = (
+                self.root / _uuid(environment_id) / "projects" / _uuid(project_id) / "content"
+            )
+            managed_root = content_root / ".krim" / "subagent-workspaces"
+            target = managed_root / leaf
+            marker = managed_root / f"{leaf}.prepared.json"
+            marker_tmp = managed_root / f"{leaf}.prepared.json.tmp"
+            removed = False
+            for ancestor in (content_root / ".krim", managed_root):
+                if os.path.islink(ancestor):
+                    raise ServiceError("artifact_invalid")
+            if os.path.lexists(target):
+                if os.path.islink(target):
+                    raise ServiceError("artifact_invalid")
+                if os.path.lexists(content_root / ".git"):
+                    try:
+                        subprocess.run(
+                            [
+                                "git",
+                                "-c",
+                                "core.fsmonitor=false",
+                                "-c",
+                                "core.hooksPath=/dev/null",
+                                "worktree",
+                                "remove",
+                                "--force",
+                                directory,
+                            ],
+                            cwd=content_root,
+                            capture_output=True,
+                            timeout=20,
+                            check=False,
+                        )
+                        subprocess.run(
+                            [
+                                "git",
+                                "-c",
+                                "core.fsmonitor=false",
+                                "-c",
+                                "core.hooksPath=/dev/null",
+                                "worktree",
+                                "prune",
+                            ],
+                            cwd=content_root,
+                            capture_output=True,
+                            timeout=10,
+                            check=False,
+                        )
+                    except OSError:
+                        pass
+                if os.path.lexists(target):
+                    shutil.rmtree(target, ignore_errors=True)
+                removed = True
+            for extra in (marker, marker_tmp):
+                if os.path.lexists(extra) and not os.path.islink(extra):
+                    try:
+                        os.unlink(extra)
+                        removed = True
+                    except OSError:
+                        pass
+            return removed
 
     def search(
         self,

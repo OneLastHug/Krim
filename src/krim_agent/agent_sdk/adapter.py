@@ -527,6 +527,7 @@ class SDKAdapter:
         self.entries: dict[str, _Entry] = {}
         self._slots: _ExecutionSlots | None = None
         self.replies: dict[str, bool] = {}
+        self.denial_feedback: dict[str, str] = {}
         self.deferred: messages.HookPart[Any] | None = None
         self.step = 0
         self.failure: Exception | None = None
@@ -892,7 +893,12 @@ class SDKAdapter:
             )
             await self.context().emit("tool_end", observation.model_dump(mode="json"))
             await self.check_stop()
-            return observation.model_dump(mode="json")
+            payload = observation.model_dump(mode="json")
+            if observation.code == "approval_denied":
+                feedback = self.denial_feedback.get(observation.call_id)
+                if feedback:
+                    payload["user_feedback"] = feedback
+            return payload
         slots = self._slots
         acquired_here = False
         needs_slot = entry.admission.decision != "deny" and not entry.slot_held
@@ -960,7 +966,12 @@ class SDKAdapter:
                      and observation.decision != "deny")
         if fatal:
             raise ServiceError(observation.code or "tool_error")
-        return model_result(observation)
+        result = model_result(observation)
+        if observation.code == "approval_denied":
+            feedback = self.denial_feedback.get(observation.call_id)
+            if feedback:
+                result["user_feedback"] = feedback
+        return result
 
     @staticmethod
     def _receipt(identity: OperationIdentity, observed: ToolObservation) -> OperationReceipt:
@@ -1295,6 +1306,7 @@ class SDKAdapter:
         self.deferred = None
         # 用户批复是派发重验的边界：已有批复的调用不因模式切换被重判放行。
         self.replies = {str(call_id): bool(granted) for call_id, granted in (replies or {}).items()}
+        self.denial_feedback = {}
         registry = HookRegistry()
         for call_id, granted in (replies or {}).items():
             ai.resolve_hook(f"approve_{call_id}", {"granted": granted}, registry=registry)
@@ -1303,6 +1315,17 @@ class SDKAdapter:
             if event.kind == "user_input_reply":
                 ai.resolve_hook("input_" + str(event.data["request_id"]),
                                 {"granted": True}, registry=registry)
+            elif event.kind == "approval_reply":
+                reply_data = event.data.get("reply")
+                if isinstance(reply_data, dict) and reply_data.get("allow") is False:
+                    denied_call_id = reply_data.get("call_id")
+                    feedback = reply_data.get("feedback")
+                    if (
+                        isinstance(denied_call_id, str)
+                        and isinstance(feedback, str)
+                        and feedback.strip()
+                    ):
+                        self.denial_feedback[denied_call_id] = feedback.strip()
         model = ai.Model(
             id=model.id,
             provider=CompleteResponseProvider(

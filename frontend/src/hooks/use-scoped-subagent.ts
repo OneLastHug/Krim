@@ -114,7 +114,7 @@ export function useScopedSubagent({ apiKey, target, canWrite, canApprove }: {
           ids.add(row.run_id);
         }
         // The current scope identifies the active task; history ordering never grants control.
-        const currentScope = await readScopedChildScope(apiKey, target.workspace, target.sessionId, target.agentId, query);
+        const currentScope = await readScopedChildScope(apiKey, target.workspace, target.sessionId, target.agentId, query, controller.signal);
         scopeMatches(currentScope, actor);
         const chosen = selectedId ? runs.find(row => row.run_id === selectedId) : [...runs].reverse().find(row => row.task_id === currentScope.task_id && row.activation_id === currentScope.activation_id) ?? runs.at(-1);
         if (selectedId && !chosen) throw new Error("所选子运行已不可见");
@@ -123,7 +123,7 @@ export function useScopedSubagent({ apiKey, target, canWrite, canApprove }: {
           return;
         }
         const [runValue, events, approvals, interactions] = await Promise.all([
-          readScopedRunValue(apiKey, target.workspace, target.sessionId, target.agentId, chosen.run_id, query),
+          readScopedRunValue(apiKey, target.workspace, target.sessionId, target.agentId, chosen.run_id, query, controller.signal),
           (async () => {
             let page = await readScopedRunEvents(apiKey, target.workspace, target.sessionId, target.agentId, chosen.run_id, query, controller.signal);
             const events = [...page.events], cursors = new Set<string>();
@@ -139,29 +139,50 @@ export function useScopedSubagent({ apiKey, target, canWrite, canApprove }: {
             if (new Set(events.map(event => event.seq)).size !== events.length) throw new Error("执行记录重复");
             return { ...page, events };
           })(),
-          readScopedRunApprovals(apiKey, target.workspace, target.sessionId, target.agentId, chosen.run_id, query),
-          readScopedRunInteractions(apiKey, target.workspace, target.sessionId, target.agentId, chosen.run_id, query),
+          readScopedRunApprovals(apiKey, target.workspace, target.sessionId, target.agentId, chosen.run_id, query, controller.signal),
+          readScopedRunInteractions(apiKey, target.workspace, target.sessionId, target.agentId, chosen.run_id, query, controller.signal),
         ]);
         if (!owns()) return;
         for (const value of [runValue, events, approvals, interactions]) {
           scopeMatches(value.scope, actor);
           if (value.scope.run_id !== chosen.run_id || value.scope.selected?.task_id !== chosen.task_id || value.scope.selected?.activation_id !== chosen.activation_id) throw new Error("子运行来源不一致");
         }
-        // No mixed revisions: retry on the next poll instead of combining stale handles and requests.
-        if (new Set([runValue, events, approvals, interactions].map(value => value.scope.fence)).size !== 1) throw new RequestError(409, "input_revision_conflict");
+        // No mixed revisions: retry silently on the next poll instead of wiping the live view.
+        if (new Set([runValue, events, approvals, interactions].map(value => value.scope.fence)).size !== 1) {
+          if (owns()) timer = setTimeout(() => void load(), 600);
+          return;
+        }
+        const terminal = ["completed", "failed", "cancelled", "timed_out"].includes(runValue.run.status)
+          && approvals.approvals.length === 0
+          && interactions.pending.length === 0;
         setView(previous => ({ identity, scope: runValue.scope, runs, nextCursor, run: runValue.run, events: events.events,
           eventCursor: events.next_cursor, approvals: approvals.approvals.map(approval => ({ ...approval, run_id: runValue.scope.run_id! })), interactions: { mode: interactions.mode, revision: interactions.revision, pending: interactions.pending },
           trace: previous.identity === identity && previous.trace?.run_id === chosen.run_id ? previous.trace : null, loading: false, error: "" }));
+        if (owns() && !terminal && document.visibilityState !== "hidden") {
+          timer = setTimeout(() => void load(), 2500);
+        }
       } catch (error) {
         if (!owns()) return;
         // Clear operational data on every failed read; old permission/handle data cannot remain usable.
         setView({ ...empty(identity), loading: false, error: chatReason(error) });
-      } finally {
-        if (owns()) timer = setTimeout(() => void load(), 2500);
+        if (owns() && document.visibilityState !== "hidden") {
+          timer = setTimeout(() => void load(), 2500);
+        }
       }
     }
+    const onVisible = () => {
+      if (document.visibilityState !== "hidden" && owns()) {
+        clearTimeout(timer);
+        void load();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisible);
     void load();
-    return () => { controller.abort(); clearTimeout(timer); };
+    return () => {
+      document.removeEventListener("visibilitychange", onVisible);
+      controller.abort();
+      clearTimeout(timer);
+    };
   }, [identity, baseIdentity, refresh]);
 
   const visible = view.identity === identity ? view : empty(identity);

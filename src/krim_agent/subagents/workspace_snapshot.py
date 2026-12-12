@@ -28,7 +28,8 @@ def git(*args):
 head = git("rev-parse", "--verify", "HEAD^{commit}").decode("ascii").strip()
 if options.get("expected_head") not in {None, head}:
     raise ValueError("git head changed")
-skip = {".git", ".krim", "node_modules", ".venv"}
+skip = {".git", ".krim", "node_modules", ".venv", "__pycache__", ".pytest_cache"}
+skip_suffixes = (".pyc", ".pyo")
 
 def path_name(raw):
     name = raw.decode("utf-8", "strict")
@@ -45,7 +46,7 @@ for entry in git("ls-tree", "-rz", "--full-tree", head).split(b"\0"):
     metadata, raw_path = entry.split(b"\t", 1)
     mode, kind, oid = metadata.split(b" ", 2)
     path = path_name(raw_path)
-    if any(part in skip for part in path.split("/")):
+    if any(part in skip or part.endswith(skip_suffixes) for part in path.split("/")):
         continue
     if kind != b"blob" or mode not in {b"100644", b"100755"}:
         raise ValueError("symlink or submodule snapshot unsupported")

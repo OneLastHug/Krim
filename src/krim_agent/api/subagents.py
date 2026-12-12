@@ -5,13 +5,15 @@
 Run/域结果，不把控制平面JSON当用户turn，不创建隐藏会话。
 """
 
+from collections.abc import AsyncIterator
 from typing import Any, Literal, cast
 
 from fastapi import APIRouter, FastAPI, Query, Request
+from fastapi.responses import StreamingResponse
 from pydantic import Field
 from sqlalchemy import select
 
-from krim_agent.contracts import ApprovalReply, RunEvent, ServiceError, StrictModel
+from krim_agent.contracts import ApprovalReply, RunEvent, ServiceError, StrictModel, encoded
 from krim_agent.storage.models import runs
 from krim_agent.storage.subagent_models import (
     subagent_activations,
@@ -36,9 +38,16 @@ from krim_agent.subagents.scoped_control import (
     interactions,
 )
 
-from .sessions import application, principal
+from .sessions import application, principal, stream_recheck
 
 MEMBER_LIMIT = 50
+_HEAVY_TASK_INPUT_KEYS = frozenset({"history", "snapshot", "baseline", "child_workspace"})
+
+
+def _slim_task_input(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    return {k: v for k, v in raw.items() if k not in _HEAVY_TASK_INPUT_KEYS}
 
 
 def _domain(request: Request) -> Any:
@@ -224,7 +233,7 @@ async def _member_entry(conn: Any, row: Any) -> dict[str, Any]:
                 "status": task["status"],
                 "run_id": task["run_id"],
                 "ordinal": task["ordinal"],
-                "input": task["input"] if isinstance(task["input"], dict) else None,
+                "input": _slim_task_input(task["input"]),
             }
             if task["run_id"] is not None:
                 target = (
@@ -841,6 +850,49 @@ def mount_subagents(app: FastAPI) -> None:
             )
 
         return await exact_write(reader, body, execute, run_id=run_id, approve=True)
+
+    @router.get(base + "/{agent_id}/runs/{run_id}/stream")
+    async def stream_child_run(
+        workspace_id: str,
+        session_id: str,
+        agent_id: str,
+        run_id: str,
+        request: Request,
+        from_seq: int = Query(default=0, ge=0),
+    ) -> StreamingResponse:
+        reader = ScopedSubagents(
+            application(request), principal(request), workspace_id, session_id, agent_id
+        )
+        await reader.scope(run_id)
+        runs_service = application(request).service
+        await runs_service.events(run_id, from_seq, 1)
+        recheck = stream_recheck(request, workspace_id, session_id)
+
+        async def frames() -> AsyncIterator[str]:
+            try:
+                async for event in runs_service.stream(run_id, from_seq):
+                    if recheck is not None and not await recheck():
+                        yield 'event: error\ndata: {"code":"unauthorized"}\n\n'
+                        return
+                    yield (
+                        ": heartbeat\n\n"
+                        if event is None
+                        else "id: "
+                        + str(event.seq)
+                        + "\nevent: "
+                        + event.kind
+                        + "\ndata: "
+                        + encoded(event.model_dump(mode="json"))
+                        + "\n\n"
+                    )
+            except Exception:
+                yield 'event: error\ndata: {"code":"storage_unavailable"}\n\n'
+
+        return StreamingResponse(
+            frames(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+        )
 
     app.include_router(router)
 

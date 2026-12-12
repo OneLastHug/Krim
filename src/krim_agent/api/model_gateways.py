@@ -8,8 +8,12 @@ from fastapi import APIRouter, FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from krim_agent.contracts import ServiceError
-from krim_agent.model_gateway.contracts import GatewayDiscoveryRequest, GatewayUpdate
-from krim_agent.model_gateway.discovery import discover_models
+from krim_agent.model_gateway.contracts import (
+    GatewayDiscoveryRequest,
+    GatewayTestRequest,
+    GatewayUpdate,
+)
+from krim_agent.model_gateway.discovery import discover_models, test_gateway_connection
 from krim_agent.model_gateway.selection import SessionModelUpdate, get_selection, set_selection
 from krim_agent.model_gateway.service import ModelGatewayService
 from krim_agent.security import PrincipalContext
@@ -56,6 +60,12 @@ def mount_model_gateways(app: FastAPI) -> None:
         service, actor = _access(request, write=True)
         config = await service.draft_config(actor.principal_id, body)
         return _response({"models": await discover_models(config)})
+
+    @router.post("/v2/me/model-gateways/test")
+    async def test_draft(body: GatewayTestRequest, request: Request) -> JSONResponse:
+        service, actor = _access(request, write=True)
+        config = await service.draft_config(actor.principal_id, body)
+        return _response(await test_gateway_connection(config, model_id=body.model_id))
 
     @router.post("/v2/me/model-gateways/{gateway_id}/models/discover")
     async def discover(gateway_id: str, request: Request) -> JSONResponse:

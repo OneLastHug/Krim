@@ -141,6 +141,7 @@ class SDKExecutionPlan:
     host_boundary: Callable[[StepBoundary, Callable[..., Any]],
                             Awaitable[HostBoundaryStop | HostBoundaryPark | None]] | None = None
     resume_host_facts: Callable[[], Awaitable[dict[str, Any] | None]] | None = None
+    wind_down_final_step: bool = False
 
 
 async def execute_sdk(plan: SDKExecutionPlan) -> ProbeResult:
@@ -164,6 +165,7 @@ async def execute_sdk(plan: SDKExecutionPlan) -> ProbeResult:
         execution_budget=plan.execution_budget,
         stream_check=plan.stream_check,
         authorize_request=plan.authorize_request,
+        wind_down_final_step=plan.wind_down_final_step,
         request_slot=(
             (lambda index: plan.subagents.request_slot(plan.run_id, index, plan.check))
             if plan.subagents is not None else None
@@ -272,6 +274,19 @@ async def execute_sdk(plan: SDKExecutionPlan) -> ProbeResult:
                 if stop is not None:
                     result = ProbeResult("host_completed", result.messages, result.events, stop)
             if result.status != "completed" or plan.subagents is None:
+                if (
+                    plan.subagents is not None
+                    and result.status not in {"completed", "awaiting"}
+                    and result.messages
+                ):
+                    try:
+                        await plan.subagents.save_settled_history(
+                            plan.run_id, list(result.messages),
+                        )
+                    except Exception:
+                        logging.getLogger(__name__).debug(
+                            "Failed saving partial child history", exc_info=True,
+                        )
                 break
             # A final response is not root-task completion while accepted
             # descendants or inputs remain. Waiting here owns no model permit.

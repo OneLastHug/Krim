@@ -1,9 +1,12 @@
 """Persistent project containers consuming I's shared repository and authority."""
 from __future__ import annotations
 
+import asyncio
+import hashlib
+import json
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -25,6 +28,13 @@ from .locking import ProjectLocks, verify_mount
 from .model import Action, EnvironmentError, RuntimeSpec, identity
 
 
+@dataclass
+class _PersistentFileWorker:
+    cid: str
+    source_digest: str
+    process: asyncio.subprocess.Process
+
+
 class DevelopmentBackend:
     def __init__(self, repository: EnvironmentRepository, locks: ProjectLocks,
                  authorizer: EnvironmentAuthorizer, *, runner: docker.Runner | None = None,
@@ -44,7 +54,21 @@ class DevelopmentBackend:
         self._verified_exec_containers: dict[
             tuple[str, str, str, int, str], tuple[str, float]
         ] = {}
-        self._exec_cache_ttl = 5.0
+        self._file_daemons: dict[
+            tuple[str, str, str, int, str], _PersistentFileWorker
+        ] = {}
+        self._exec_cache_ttl = 30.0
+
+    def _discard_daemon(self, key: tuple[str, str, str, int, str]) -> None:
+        worker = self._file_daemons.pop(key, None)
+        if worker is None:
+            return
+        proc = worker.process
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
 
     def _invalidate_exec_cache(self, owner_id: str, project_id: str) -> None:
         stale = [
@@ -53,6 +77,84 @@ class DevelopmentBackend:
         ]
         for key in stale:
             self._verified_exec_containers.pop(key, None)
+        stale_daemons = [
+            key for key in self._file_daemons
+            if key[0] == owner_id and key[1] == project_id
+        ]
+        for key in stale_daemons:
+            self._discard_daemon(key)
+
+    async def _exec_via_daemon(
+        self,
+        cache_key: tuple[str, str, str, int, str],
+        cid: str,
+        source: str,
+        digest: str,
+        stdin_bytes: bytes,
+        timeout_seconds: float,
+    ) -> tuple[int, str, str] | None:
+        if not isinstance(self.runner, docker.DockerCLI):
+            return None
+        source_digest = hashlib.sha256(source.encode("utf-8")).hexdigest()
+        worker = self._file_daemons.get(cache_key)
+        if (
+            worker is None
+            or worker.cid != cid
+            or worker.source_digest != source_digest
+            or worker.process.returncode is not None
+            or worker.process.stdin is None
+            or worker.process.stdout is None
+        ):
+            self._discard_daemon(cache_key)
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    *self.runner.prefix,
+                    "exec",
+                    "--interactive",
+                    "--user=" + docker.USER,
+                    "--workdir=/workspace",
+                    cid,
+                    "/usr/bin/python3",
+                    "-I",
+                    "-u",
+                    "-c",
+                    source,
+                    "--serve",
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+            except OSError:
+                return None
+            worker = _PersistentFileWorker(cid=cid, source_digest=source_digest, process=proc)
+            self._file_daemons[cache_key] = worker
+        stdin = worker.process.stdin
+        stdout = worker.process.stdout
+        if stdin is None or stdout is None:
+            self._discard_daemon(cache_key)
+            return None
+        try:
+            header = f"{digest} {len(stdin_bytes)}\n".encode("ascii")
+            stdin.write(header)
+            stdin.write(stdin_bytes)
+            await asyncio.wait_for(stdin.drain(), timeout=timeout_seconds)
+            line = await asyncio.wait_for(stdout.readline(), timeout=timeout_seconds)
+        except (OSError, TimeoutError):
+            self._discard_daemon(cache_key)
+            return None
+        if not line:
+            self._discard_daemon(cache_key)
+            return None
+        text = line.decode("utf-8", errors="replace")
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            self._discard_daemon(cache_key)
+            return None
+        if not isinstance(parsed, dict) or type(parsed.get("ok")) is not bool:
+            self._discard_daemon(cache_key)
+            return None
+        return (0 if parsed["ok"] else 1), text, ""
 
     async def execute_file_worker(
         self,
@@ -97,6 +199,11 @@ class DevelopmentBackend:
                 env = await self._save(env, state, observed_cid)
                 cid = observed_cid
                 self._verified_exec_containers[cache_key] = (cid, now + self._exec_cache_ttl)
+            daemon_reply = await self._exec_via_daemon(
+                cache_key, cid, source, digest, stdin_bytes, timeout_seconds,
+            )
+            if daemon_reply is not None:
+                return daemon_reply
             exec_args = (
                 "exec",
                 "--interactive",

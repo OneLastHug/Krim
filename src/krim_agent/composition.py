@@ -550,6 +550,7 @@ async def open_application(
                 goals=features.goals,
                 dispatch_ready=dispatch_ready,
                 environments=environments,
+                development=development,
             ),
             active_access,
             artifacts=artifacts,

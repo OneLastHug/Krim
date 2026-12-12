@@ -23,6 +23,10 @@ from krim_agent.storage.project_membership_models import project_memberships
 
 
 async def prepare(world):
+    # This module tests the explicit legacy 'auto' Phase 0 planning workflow.
+    world.app.collaboration.configuration = world.app.collaboration.configuration.model_copy(
+        update={"default_work_mode": "auto"},
+    )
     await world.app.development.prepare_project(
         world.actor, world.project, request_key="mode-lifecycle-development",
     )

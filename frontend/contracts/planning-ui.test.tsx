@@ -58,12 +58,11 @@ test("task_plan_renders_global_counts_and_loaded_steps_read_only_and_expanded", 
     ],
   });
   await renderTaskPlan({ snapshot });
-  const details = host.querySelector("details.task-plan");
-  expect(details).toBeTruthy();
-  expect((details as HTMLDetailsElement).open).toBe(true);
-  expect(details!.getAttribute("aria-label")).toBe("会话计划");
-  expect(details!.textContent).toContain("计划");
-  expect(details!.textContent).toContain("已完成 1 / 4");
+  const box = host.querySelector(".task-plan");
+  expect(box).toBeTruthy();
+  expect(box!.getAttribute("aria-label")).toBe("会话计划");
+  expect(box!.textContent).toContain("计划");
+  expect(box!.textContent).toContain("已完成 1 / 4");
 
   const summaryCounts = [...host.querySelectorAll(".task-plan-counts li")].map(item => item.textContent?.replace(/\s+/g, ""));
   expect(summaryCounts).toEqual(["待开始1", "进行中1", "已完成1", "受阻1"]);

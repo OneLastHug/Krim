@@ -8,7 +8,7 @@ RUN printf 'Acquire::Retries "2";\nAcquire::http::Timeout "30";\nAcquire::https:
        > /etc/apt/apt.conf.d/80-probe-timeouts \
     && node -e "const fs=require('fs');const p='/etc/apt/sources.list.d/debian.sources';fs.writeFileSync(p,fs.readFileSync(p,'utf8').replaceAll('http://','https://'));" \
     && apt-get update \
-    && apt-get install -y --no-install-recommends python3-venv python3-pip \
+    && apt-get install -y --no-install-recommends python3-venv python3-pip ripgrep fd-find jq sqlite3 \
     && rm -rf /var/lib/apt/lists/*
 
 RUN install -d -o node -g node /workspace /home/node/.cache

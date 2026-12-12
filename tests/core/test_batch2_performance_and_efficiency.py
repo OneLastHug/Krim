@@ -195,7 +195,8 @@ def test_prune_tool_exchanges_folds_old_large_payloads_and_keeps_recent_and_inva
 def test_execution_configuration_exposes_compaction_trigger_while_policy_contract_holds():
     assert ContextPolicy().compaction_trigger_tokens == 900_000
     assert Settings().context_compaction_trigger_tokens is None
-    assert ExecutionConfiguration().context_compaction_trigger_tokens == 120_000
+    assert ExecutionConfiguration().context_window_tokens == 272_000
+    assert ExecutionConfiguration().context_compaction_trigger_tokens is None
 
 
 # ---------------------------------------------------------------------------

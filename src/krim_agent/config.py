@@ -57,6 +57,7 @@ class Settings(BaseModel):
     session_queue_timeout: float | None = Field(default=None, gt=0)
     context_max_bytes: int | None = Field(default=None, ge=256)
     context_max_messages: int | None = Field(default=None, ge=2)
+    context_window_tokens: int | None = Field(default=None, ge=1024)
     context_reserved_output_tokens: int | None = Field(default=None, ge=1)
     context_compaction_trigger_tokens: int | None = Field(default=None, ge=1)
     context_pruning_enabled: bool = True
@@ -65,6 +66,10 @@ class Settings(BaseModel):
     context_counter: Literal["approx-utf8/1"] = "approx-utf8/1"
     history_compaction: bool = True
     development_history_compaction: bool = True
+    deployment_mode: Literal["standalone", "multi_tenant"] = "multi_tenant"
+    auto_prepare_development: bool = False
+    default_standard_dependencies: bool = False
+    slim_core_tools: bool = False
 
     @field_validator("gateway_display_name")
     @classmethod
@@ -100,6 +105,7 @@ SESSION_FIELDS = frozenset(
         "session_queue_timeout",
         "context_max_bytes",
         "context_max_messages",
+        "context_window_tokens",
         "context_reserved_output_tokens",
         "context_compaction_trigger_tokens",
         "context_pruning_enabled",
@@ -108,5 +114,9 @@ SESSION_FIELDS = frozenset(
         "context_counter",
         "history_compaction",
         "development_history_compaction",
+        "deployment_mode",
+        "auto_prepare_development",
+        "default_standard_dependencies",
+        "slim_core_tools",
     }
 )

@@ -352,6 +352,10 @@ def mount_development(app: FastAPI) -> None:
             request_key=body.request_key,
         )
 
+    @router.get("/{project_id}/preview/latest")
+    async def latest_preview(project_id: str, request: Request) -> PreviewHandle:
+        return await service(request).latest_ready_preview(principal(request), project_id)
+
     @app.get("/v2/me/development/previews/{preview_id}")
     async def inspect_preview(
         preview_id: str, request: Request, wait_seconds: float = Query(default=0, ge=0, le=20),
@@ -372,6 +376,23 @@ def mount_development(app: FastAPI) -> None:
         return JSONResponse(
             {"action": value.action, "ticket": value.ticket, "expires_at": value.expires_at,
              "allow_embedding": value.allow_embedding},
+            headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
+        )
+
+    @app.post("/api/development/projects/{project_id}/preview/latest/open")
+    async def open_latest_preview(project_id: str, request: Request) -> JSONResponse:
+        selected = service(request)
+        preview_origin(request, selected)
+        handle, value = await selected.open_latest_preview(principal(request), project_id)
+        return JSONResponse(
+            {
+                "preview_id": handle.preview_id,
+                "port": handle.port,
+                "action": value.action,
+                "ticket": value.ticket,
+                "expires_at": value.expires_at,
+                "allow_embedding": value.allow_embedding,
+            },
             headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
         )
 

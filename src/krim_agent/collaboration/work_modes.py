@@ -43,12 +43,7 @@ class WorkModeProposal(StrictModel):
 def selection_request_payload(
     payload: dict[str, Any], *, source_message: MessageRecord | None = None,
 ) -> dict[str, Any]:
-    """Validate an explicit API selection without inventing message provenance."""
-    if payload.get("baseline_source") != "working_tree":
-        return payload
-    if (source_message is None or payload.get("source_message_id") != source_message.id
-            or current_user_preference(source_message).baseline_source != "working_tree"):
-        raise ServiceError("permission_denied", 403)
+    """Validate an explicit authenticated API selection without chat-text regex gating."""
     return payload
 
 

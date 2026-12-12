@@ -611,7 +611,11 @@ class AuthorityMixin(WorkspaceMixin):
             grant = source.model_copy(update={
                 "grant_id": "agent-" + fingerprint({
                     "delivery": execution["delivery_id"],
-                    **({"phase": 1, "run_id": run_id} if execution.get("phase") == 1 else {}),
+                    **(
+                        {"phase": execution["phase"], "run_id": run_id}
+                        if execution.get("phase", 0) != 0
+                        else {}
+                    ),
                 })[:56],
                 "revision": 1,
                 "requester": ParticipantRef(kind="agent", id=agent.agent.agent_id),

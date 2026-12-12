@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { Check, ChevronDown, Search, Settings2 } from "lucide-react";
 import { PopoverMenu } from "./popover-menu";
 import { EMPTY_SELECTION, gatewayError, parseSessionModelSelection, modelKey, toWireSelection, type GatewaySelection, type SessionModelSelection } from "../lib/model-gateways";
+import { formatContextTokens, HOST_REASONING_EFFORTS } from "../lib/model-gateway-presets";
 import { useModelGateways } from "../hooks/use-model-gateways";
 import { request } from "../api";
 import "./model-gateway-controls.css";
@@ -29,13 +30,15 @@ function selectionFromRemote(value: SessionModelSelection | undefined): GatewayS
   return { modelId: modelKey(wire.gateway_id, wire.model_id), levelId: wire.reasoning_level };
 }
 
-export function ModelGatewayControls({ apiKey, chat, sessionPath, frozen, onNewSelection, newSelection }: {
+export function ModelGatewayControls({ apiKey, chat, sessionPath, frozen, onNewSelection, newSelection, newReasoningEffort, onNewReasoningEffort }: {
   apiKey: string;
   chat: { id: string; workspace: string; session: { revision: number; owner_id: string } | null; actor: { principal_id: string; generation: number } | null; canWrite: boolean; running: boolean; refresh: () => void };
   sessionPath: string;
   frozen: { model: string | null; effort: string | null; thinking: string | null };
   onNewSelection: SelectionSetter;
   newSelection: GatewaySelection | null;
+  newReasoningEffort?: string | null;
+  onNewReasoningEffort?: (effort: string | null) => void;
 }) {
   const gateway = useModelGateways();
   const [open, setOpen] = useState<Info>(null);
@@ -125,6 +128,34 @@ export function ModelGatewayControls({ apiKey, chat, sessionPath, frozen, onNewS
     if (!effective.modelId) return;
     void apply({ ...effective, levelId });
   }
+  const activeHostEffort = chat.session
+    ? (!currentRemote?.model_selection ? (currentRemote?.reasoning_effort ?? frozen.effort ?? null) : null)
+    : (!effective.modelId ? (newReasoningEffort ?? null) : null);
+  async function pickHostEffort(effort: string | null) {
+    if (disabled || busy) return;
+    setOpen(null);
+    if (!chat.session) {
+      onNewReasoningEffort?.(effort);
+      return;
+    }
+    if (revision === null) { setNotice("会话模型配置尚未读取完成，请稍后重试。"); return; }
+    setBusy(true); setNotice("");
+    const scopeAtStart = requestScopeRef.current;
+    try {
+      const saved = parseSessionModelSelection(await request(sessionPath, apiKey, {
+        request_key: crypto.randomUUID(),
+        expected_revision: revision,
+        model_selection: null,
+        ...(effort ? { reasoning_effort: effort } : {}),
+      }, undefined, "PUT"));
+      if (!live.current || saved.session_id !== chat.id || requestScopeRef.current !== scopeAtStart) return;
+      setRemote({ path: sessionPath, value: saved });
+      chat.refresh();
+    } catch (error) {
+      if (!live.current || requestScopeRef.current !== scopeAtStart) return;
+      setNotice(gatewayError(error));
+    } finally { if (live.current) setBusy(false); }
+  }
   async function apply(selection: GatewaySelection) {
     const config = gateway;
     if (!config || disabled || busy) return;
@@ -160,7 +191,7 @@ export function ModelGatewayControls({ apiKey, chat, sessionPath, frozen, onNewS
   function manage() { setOpen(null); window.dispatchEvent(new Event("krim:gateway-settings")); }
   return <>
     <button type="button" ref={modelRef} className="control-chip is-strong" aria-label="选择模型" aria-haspopup="menu" aria-expanded={open === "model"} disabled={disabled} onClick={toggleModel}><span className="control-model-name" title={chipModel}>{chipModel}</span><ChevronDown aria-hidden="true"/></button>
-    <button type="button" ref={extraRef} className="control-chip" aria-label="选择推理强度" aria-haspopup="menu" aria-expanded={open === "extra"} disabled={disabled} title={selectedLevel ? `推理强度：${selectedLevel.label}` : "使用模型默认推理配置"} onClick={() => setOpen(open === "extra" ? null : "extra")}>Extra<ChevronDown aria-hidden="true"/></button>
+    <button type="button" ref={extraRef} className="control-chip" aria-label="选择推理强度" aria-haspopup="menu" aria-expanded={open === "extra"} disabled={disabled} title={selectedLevel ? `推理强度：${selectedLevel.label}` : activeHostEffort ? `推理强度：${activeHostEffort}` : "使用模型默认推理配置"} onClick={() => setOpen(open === "extra" ? null : "extra")}>{selectedLevel ? selectedLevel.label : "Extra"}<ChevronDown aria-hidden="true"/></button>
     <PopoverMenu open={open === "model"} anchor={modelRef.current} placement="above" onClose={() => setOpen(null)} label="选择模型" className="gateway-model-menu">
       <div className="gateway-menu-search">
         <Search aria-hidden="true"/>
@@ -184,7 +215,7 @@ export function ModelGatewayControls({ apiKey, chat, sessionPath, frozen, onNewS
             const picked = effective.modelId === model.id;
             return <button type="button" key={model.id} className={`menu-item gateway-choice${picked ? " is-selected" : ""}`} role="menuitemradio" aria-checked={picked} title={model.modelId} onClick={() => void apply({ modelId: model.id, levelId: model.levels[0]?.id ?? null })}>
               <span className="gateway-check">{picked && <Check aria-hidden="true"/>}</span>
-              <span className="gateway-choice-body"><strong>{model.displayName}</strong><small>{model.modelId}</small></span>
+              <span className="gateway-choice-body"><strong>{model.displayName}</strong><small>{model.modelId} · {formatContextTokens(model.contextWindowTokens)}</small></span>
             </button>;
           })}
         </div>)}
@@ -199,10 +230,19 @@ export function ModelGatewayControls({ apiKey, chat, sessionPath, frozen, onNewS
           <span className="gateway-check">{!effective.levelId && <Check aria-hidden="true"/>}</span>
           <span className="gateway-choice-body"><strong>模型默认</strong><small>不发送额外推理参数</small></span>
         </button>
-        : <button type="button" className="menu-item gateway-choice" role="menuitemradio" aria-checked={true} onClick={() => setOpen(null)}>
-          <span className="gateway-check"><Check aria-hidden="true"/></span>
-          <span className="gateway-choice-body"><strong>{chat.session ? "主配置模型" : "使用默认模型"}</strong><small>{chat.session ? "沿用会话目标的主配置接入，不用账号默认" : "沿用账号默认接入与推理档位"}</small></span>
-        </button>}
+        : <>
+          <button type="button" className="menu-item gateway-choice" role="menuitemradio" aria-checked={!activeHostEffort} onClick={() => void pickHostEffort(null)}>
+            <span className="gateway-check">{!activeHostEffort && <Check aria-hidden="true"/>}</span>
+            <span className="gateway-choice-body"><strong>{chat.session ? "主配置默认" : "使用默认强度"}</strong><small>沿用服务端主配置的默认思考深度</small></span>
+          </button>
+          {HOST_REASONING_EFFORTS.map(([effortId, label, desc]) => {
+            const picked = activeHostEffort === effortId;
+            return <button type="button" key={effortId} className={`menu-item gateway-choice${picked ? " is-selected" : ""}`} role="menuitemradio" aria-checked={picked} onClick={() => void pickHostEffort(effortId)}>
+              <span className="gateway-check">{picked && <Check aria-hidden="true"/>}</span>
+              <span className="gateway-choice-body"><strong>{label}</strong><small>{desc}</small></span>
+            </button>;
+          })}
+        </>}
       {selected?.levels.map(level => {
         const picked = effective.levelId === level.id;
         return <button type="button" key={level.id} className={`menu-item gateway-choice${picked ? " is-selected" : ""}`} role="menuitemradio" aria-checked={picked} onClick={() => pickLevel(level.id)}>

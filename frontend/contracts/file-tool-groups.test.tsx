@@ -27,6 +27,13 @@ test("groups consecutive exact paths while preserving command, text and approval
   expect((items[0] as FileToolGroup).tools.map(x => x.key)).toEqual(["a", "b"]);
   expect(groups([tool("legacy", { name: "dev_read" }), tool("new", { name: "read" })])).toHaveLength(1);
   expect(groupFileTools([tool("plugin", { name: "external_edit" })])[0]!.type).toBe("tool");
+  const mergedAcrossSpacer = groupFileTools([
+    tool("e1", { arguments: { path: "game.js" } }),
+    { type: "assistant", key: "blank", text: "  \n ", partial: false },
+    tool("e2", { arguments: { path: "game.js" } }),
+  ]);
+  expect(mergedAcrossSpacer).toHaveLength(1);
+  expect((mergedAcrossSpacer[0] as FileToolGroup).tools.map(x => x.key)).toEqual(["e1", "e2"]);
 });
 
 test("counts only confirmed successful receipt metadata, with no guesses for legacy or failed calls", () => {

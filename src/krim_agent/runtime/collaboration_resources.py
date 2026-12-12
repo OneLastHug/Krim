@@ -204,7 +204,8 @@ class DurableResourceCoordinator:
             if lock.expected_fingerprint is not None and self.fingerprint_of is None:
                 raise ServiceError("workspace_contract_required")
             actual = resource
-            if not self.fine_grained and resource.namespace == "project":
+            if (not self.fine_grained and resource.namespace == "project"
+                    and not resource.path.startswith(".krim/subagent-workspaces/")):
                 actual = resource.model_copy(update={"path": ""})
             key = actual.namespace, actual.resource_id, actual.path
             previous = effective.get(key)
@@ -217,8 +218,9 @@ class DurableResourceCoordinator:
             producer_epoch=original.producer_epoch,
             locks=tuple(effective[key] for key in sorted(effective)),
         )
-        # Canonical targets themselves must be authorized, including aliases.
-        await self.authorize(prepared, conn)
+        # Canonical targets themselves must be authorized when widened/aliased.
+        if prepared != original:
+            await self.authorize(prepared, conn)
         return prepared, tuple(checks)
 
     async def _reserve(

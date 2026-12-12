@@ -156,3 +156,31 @@ test("switching account discards an in-flight discovery response", async () => {
   expect(context?.revision).toBe(1);
   expect(context?.models.map(model => model.modelId)).toEqual(["vendor/model:latest"]);
 });
+
+test("subagent policy supports host, follow_parent, and custom selection and resets on provider removal", async () => {
+  await mount();
+  expect(context?.subagentMode).toBe("host");
+  expect(context?.subagentSelection).toEqual({ modelId: null, levelId: null });
+
+  respond = (_method, body) => json({ ...documentOf(2), subagent_mode: body?.subagent_mode ?? "host", subagent_selection: body?.subagent_selection ?? null });
+  await act(async () => context!.setSubagentPolicy("follow_parent", { modelId: null, levelId: null }));
+  const followPut = calls.filter(c => c.method === "PUT").at(-1)!;
+  expect(followPut.body?.subagent_mode).toBe("follow_parent");
+  expect(followPut.body?.subagent_selection).toBeNull();
+  expect(context?.subagentMode).toBe("follow_parent");
+
+  respond = (_method, body) => json({ ...documentOf(3), subagent_mode: body?.subagent_mode ?? "host", subagent_selection: body?.subagent_selection ?? null });
+  await act(async () => context!.setSubagentPolicy("custom", { modelId: modelKey("gw", "vendor/model:latest"), levelId: "deep" }));
+  const customPut = calls.filter(c => c.method === "PUT").at(-1)!;
+  expect(customPut.body?.subagent_mode).toBe("custom");
+  expect(customPut.body?.subagent_selection).toEqual({ gateway_id: "gw", model_id: "vendor/model:latest", reasoning_level: "deep" });
+  expect(context?.subagentMode).toBe("custom");
+  expect(context?.subagentSelection).toEqual({ modelId: modelKey("gw", "vendor/model:latest"), levelId: "deep" });
+
+  respond = () => json({ revision: 4, gateways: [], default_selection: null, subagent_mode: "host", subagent_selection: null });
+  await act(async () => context!.removeProvider("gw"));
+  const removePut = calls.filter(c => c.method === "PUT").at(-1)!;
+  expect(removePut.body?.subagent_mode).toBe("host");
+  expect(removePut.body?.subagent_selection).toBeNull();
+  expect(context?.subagentMode).toBe("host");
+});

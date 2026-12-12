@@ -186,6 +186,36 @@ def implementation_only_upgrade(frozen: Any, current: Any) -> bool:
     return True
 
 
+def _gateway_marker(target: Any) -> Any:
+    if not isinstance(target, dict):
+        return None
+    provider = target.get("provider")
+    if not isinstance(provider, dict):
+        return None
+    config = provider.get("config")
+    if not isinstance(config, dict):
+        return None
+    return config.get("model_gateway")
+
+
+def boundary_target_upgrade_allowed(frozen: Any, current: Any) -> bool:
+    """新用户 turn 空闲边界是否允许平滑同步到现行运行描述符。
+
+    强制保持同一 schema_version、同一 target_key 及同一每会话 model_gateway 标记；
+    工具 schema、系统提示、开发镜像、limits、代码实现摘要及宿主默认模型随服务端
+    升级平滑刷新，避免发版更新后阻断既有对话。
+    """
+    if not isinstance(frozen, dict) or not isinstance(current, dict):
+        return False
+    if frozen.get("schema_version") != current.get("schema_version"):
+        return False
+    frozen_key = frozen.get("key")
+    current_key = current.get("key")
+    if not isinstance(frozen_key, str) or frozen_key != current_key:
+        return False
+    return encoded(_gateway_marker(frozen)) == encoded(_gateway_marker(current))
+
+
 async def read[T](store: SQLiteStore, operation: Callable[[AsyncConnection], Awaitable[T]]) -> T:
     return await store.read(operation)
 
@@ -761,6 +791,9 @@ async def _admit_boundary_target_upgrade(
     conn: AsyncConnection,
     session: Any,
     upgrade_target: dict[str, JsonValue],
+    *,
+    actor: PrincipalContext | None = None,
+    environment_resolver: ExecutionEnvironmentResolver | None = None,
 ) -> None:
     """新用户turn边界的实现摘要升级；与turn插入同一事务，栅栏任一命中即冻结不动。
 
@@ -811,6 +844,10 @@ async def _admit_boundary_target_upgrade(
         sessions.c.target_key == session["target_key"],
         sessions.c.status == "open",
     ).values(target=upgrade_target))
+    if environment_resolver is not None and actor is not None:
+        await environment_resolver.refresh_runtime_snapshot_in_transaction(
+            conn, actor, session_id, upgrade_target,
+        )
 
 
 async def submit_in_transaction(
@@ -825,6 +862,7 @@ async def submit_in_transaction(
     extension_service: ExtensionService | None = None,
     account_mcp_service: AccountMCPService | None = None,
     upgrade_target: dict[str, JsonValue] | None = None,
+    environment_resolver: ExecutionEnvironmentResolver | None = None,
 ) -> TurnView:
     """Borrow a host admission transaction; never starts a run or commits it.
 
@@ -888,8 +926,15 @@ async def submit_in_transaction(
     if upgrade_target is not None:
         frozen = session["target"]
         if not (isinstance(frozen, dict) and encoded(frozen) == encoded(upgrade_target)):
-            if implementation_only_upgrade(frozen, upgrade_target):
-                await _admit_boundary_target_upgrade(store, conn, session, upgrade_target)
+            if boundary_target_upgrade_allowed(frozen, upgrade_target):
+                await _admit_boundary_target_upgrade(
+                    store,
+                    conn,
+                    session,
+                    upgrade_target,
+                    actor=actor,
+                    environment_resolver=environment_resolver,
+                )
     # Aggregate scheduling facts without loading all historical transcripts.
     count, ordinal, queued_count = (
         await conn.execute(
@@ -978,6 +1023,7 @@ async def submit(
     extension_service: ExtensionService | None = None,
     account_mcp_service: AccountMCPService | None = None,
     upgrade_target: dict[str, JsonValue] | None = None,
+    environment_resolver: ExecutionEnvironmentResolver | None = None,
 ) -> TurnView:
     require(store)
     if isinstance(body, WorkspaceTurnRequest):
@@ -991,7 +1037,7 @@ async def submit(
         return await submit_in_transaction(
             store, conn, session_id, body, settings, access=access, actor=actor,
             extension_service=extension_service, account_mcp_service=account_mcp_service,
-            upgrade_target=upgrade_target,
+            upgrade_target=upgrade_target, environment_resolver=environment_resolver,
         )
 
     async def confirm() -> TurnView | None:

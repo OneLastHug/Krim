@@ -36,12 +36,16 @@ if (len(parts) != 3 or parts[:2] != [".krim", "subagent-workspaces"]
         or not parts[2] or len(parts[2]) > 64 or not parts[2][0].isalnum()
         or any(c not in agent_chars for c in parts[2])):
     raise ValueError("invalid workspace directory")
-skip = {".git", ".krim", "node_modules", ".venv"}
+skip = {".git", ".krim", "node_modules", ".venv", "__pycache__", ".pytest_cache"}
+skip_suffixes = (".pyc", ".pyo")
 
 def regular_path(root, relative, *, missing=False):
     if (not relative or relative.startswith("/") or "\\" in relative or ":" in relative
             or any(ord(c) < 32 for c in relative)
-            or any(p in {"", ".", ".."} or p in skip for p in relative.split("/"))):
+            or any(
+                p in {"", ".", ".."} or p in skip or p.endswith(skip_suffixes)
+                for p in relative.split("/")
+            )):
         raise ValueError("unsupported workspace path")
     candidate = root
     names = relative.split("/")
@@ -107,7 +111,7 @@ def verify_baseline(root):
         with os.scandir(os.path.join(root, relative)) as listing:
             children = sorted(listing, key=lambda item: item.name)
         for entry in children:
-            if entry.name in skip:
+            if entry.name in skip or entry.name.endswith(skip_suffixes):
                 continue
             rel = (relative + "/" + entry.name).lstrip("/")
             if entry.is_symlink():
@@ -149,6 +153,8 @@ if source_kind == "non_git":
             if os.path.islink(os.path.join(root, name)):
                 raise ValueError("symlink in copy source")
         for name in sorted(files):
+            if name in skip or name.endswith(skip_suffixes):
+                continue
             rel = os.path.relpath(os.path.join(root, name), source_root).replace(os.sep, "/")
             path = regular_path(source_root, rel)
             if len(selected) >= max_files or os.stat(path).st_size > max_file_bytes:

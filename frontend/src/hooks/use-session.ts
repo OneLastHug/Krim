@@ -119,10 +119,13 @@ export function useSession(apiKey: string, active: boolean, fence: { current: nu
       setDraft(readDraft(localStorage, scope(sid || null, ws))); refreshPending(); setNotice(null);
     }).catch(error => {
       if (!current()) return;
+      const wasAuthenticated = actorRef.current !== null;
       if (error instanceof RequestError && (error.status === 401 || error.status === 403)) {
         actorRef.current = null; setActor(null); setList([]); setSession(null); setHistory([]); setDetails({}); setTurnEvents({}); setTurnFacts({}); setApprovals([]); setEvents([]); setDraft("");
       }
-      setNotice(chatReason(error));
+      setNotice(error instanceof RequestError && error.status === 401 && !key && !wasAuthenticated
+        ? "请连接 Krim 服务，输入访问密钥开始使用"
+        : chatReason(error));
     });
     return () => controller.abort();
   }, [apiKey, active, identityVersion, fenceGeneration]);
@@ -497,14 +500,18 @@ export function useSession(apiKey: string, active: boolean, fence: { current: nu
     }
   }
   function edit(text: string) { try { saveDraft(localStorage, scope(), text); setDraft(text); } catch (error) { setNotice(chatReason(error)); } }
-  async function create(title: string, target: string, projectId?: string, initialDraft = title, modelSelection?: WireSelection): Promise<Session | null | undefined> {
+  async function create(title: string, target: string, projectId?: string, initialDraft = title, modelSelection?: WireSelection, reasoningEffort?: string): Promise<Session | null | undefined> {
     let marker = "", ownsFlight = false; let current = () => false; let created: Session | null = null;
     try {
       const targetScope = scope(null); marker = "post:" + JSON.stringify(targetScope); if (flights.current.has(marker)) return;
       flight(marker, true); ownsFlight = true; invalidate(); current = capture(); setVersion(v => v + 1); saveDraft(localStorage, targetScope, initialDraft);
       const body = projectId ? { title, target_key: target, project_id: projectId } : { title, target_key: target };
       // 显式选择时随创建冻结模型配置；省略键则沿用账号默认（后端 default_selection）。
-      const intentBody = modelSelection === undefined ? body : { ...body, model_selection: modelSelection };
+      const intentBody = {
+        ...body,
+        ...(modelSelection !== undefined ? { model_selection: modelSelection } : {}),
+        ...(reasoningEffort !== undefined ? { reasoning_effort: reasoningEffort } : {}),
+      };
       const { intent, first } = prepareIntent(localStorage, targetScope, "session", intentBody); refreshPending();
       await performIntent(localStorage, intent, apiKey, first, value => { if (!current()) return false; created = value as Session; setListView("active"); select(intent.workspace_id, value.id); setSession(value as Session); return true; });
       // 项目即分组：归属由后端按绑定在 GET 时补齐；这里只通知侧栏重读，不再手工写排序。
@@ -529,9 +536,9 @@ export function useSession(apiKey: string, active: boolean, fence: { current: nu
     } catch (error) { if (current()) setNotice(chatReason(error)); }
     finally { if (marker && ownsFlight) flight(marker, false); refreshPending(); }
   }
-  async function createAndSubmit(text: string, target: string, projectId?: string, modelSelection?: WireSelection) {
+  async function createAndSubmit(text: string, target: string, projectId?: string, modelSelection?: WireSelection, reasoningEffort?: string) {
     if (!text.trim()) return;
-    const created = await create(text.trim().split("\n")[0]!.slice(0, 128), target, projectId, text, modelSelection);
+    const created = await create(text.trim().split("\n")[0]!.slice(0, 128), target, projectId, text, modelSelection, reasoningEffort);
     if (!created || selected.current.id !== created.id) return;
     saveDraft(localStorage, scope(created.id), text); setDraft(text);
     await submit(text, created);
@@ -563,7 +570,7 @@ export function useSession(apiKey: string, active: boolean, fence: { current: nu
       return true;
     } catch (error) { setNotice(chatReason(error)); return false; }
   }
-  async function control(turn: Turn | null, action: "cancel" | "close" | "resume" | "approval" | "rename", approval?: Record<string, unknown>, allow?: boolean, title?: string, target?: Session, approvalScope: ApprovalScope = "once") {
+  async function control(turn: Turn | null, action: "cancel" | "close" | "resume" | "approval" | "rename", approval?: Record<string, unknown>, allow?: boolean, title?: string, target?: Session, approvalScope: ApprovalScope = "once", approvalFeedback?: string) {
     const who = actorRef.current, member = who?.value.workspaces.find(w => w.workspace_id === workspace);
     const controlled = target ?? session;
     if (!activeRef.current || !who || who.key !== keyRef.current || !controlled || controlled.workspace_id !== workspace || !target && controlled.id !== id || selected.current.id !== id || selected.current.workspace !== workspace) return;
@@ -592,7 +599,8 @@ export function useSession(apiKey: string, active: boolean, fence: { current: nu
       let saved = previous?.[1] ?? values[cacheKey], first = saved === undefined;
       if (!saved) {
         const path = expectedTarget;
-        const body = action === "approval" ? { request_key: crypto.randomUUID(), call_id: approval!.call_id, arguments_hash: approval!.arguments_hash, tool_hash: approval!.tool_hash, allow, ...(allow && approvalScope === "session" ? { scope: "session" } : {}) } : { request_key: crypto.randomUUID(), expected_revision: controlled.revision, ...(action === "rename" ? { title: title!.trim() } : {}) };
+        const trimmedFeedback = !allow && typeof approvalFeedback === "string" ? approvalFeedback.trim() : "";
+        const body = action === "approval" ? { request_key: crypto.randomUUID(), call_id: approval!.call_id, arguments_hash: approval!.arguments_hash, tool_hash: approval!.tool_hash, allow, ...(allow && approvalScope === "session" ? { scope: "session" } : {}), ...(trimmedFeedback ? { feedback: trimmedFeedback } : {}) } : { request_key: crypto.randomUUID(), expected_revision: controlled.revision, ...(action === "rename" ? { title: title!.trim() } : {}) };
         saved = { ...targetScope, target: path, turn_id: turn?.id ?? "", body, rejected: false }; values[cacheKey] = saved; saveControls(values);
       }
       first = first || saved.rejected;

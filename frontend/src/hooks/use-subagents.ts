@@ -133,7 +133,7 @@ export function useSubagents({ chat, apiKey, active, fence }: {
       setFlightTick(value => value + 1);
     }
   };
-  const say = (text: string) => setReceiptState({ identity: identity + ":" + state.selectedId, text });
+  const say = (agentId: string, text: string) => setReceiptState({ identity: identity + ":" + agentId, text });
   const sayApproval = (text: string) => setApprovalReceiptState({ identity: identityRef.current, text });
 
   useEffect(() => {
@@ -225,8 +225,11 @@ export function useSubagents({ chat, apiKey, active, fence }: {
       })();
     }
 
+    const isHidden = () => document.visibilityState === "hidden";
+
     async function tick() {
       if (!current()) return;
+      if (isHidden()) return;
       if (readFlights.current.has(identity)) { schedule(50); return; }
       readFlights.current.add(identity);
       let stopped = false;
@@ -256,7 +259,7 @@ export function useSubagents({ chat, apiKey, active, fence }: {
         stopped = !listError(error);
       } finally {
         readFlights.current.delete(identity);
-        if (!stopped && current()) {
+        if (!stopped && current() && !isHidden()) {
           const busy = rootRunningRef.current || stateRef.current.members.some(member => subagentState(member) === "running");
           schedule(busy ? FAST_INTERVAL : IDLE_INTERVAL);
         }
@@ -272,7 +275,7 @@ export function useSubagents({ chat, apiKey, active, fence }: {
       readFlights.current.delete(identity);
       clearTimeout(timer);
       window.removeEventListener("focus", focus);
-      window.removeEventListener("visibilitychange", focus);
+      document.removeEventListener("visibilitychange", focus);
     };
   }, [identity, enabled, principalId, workspaceId, sessionId, rootRunning, refresh, capture]);
 
@@ -329,13 +332,13 @@ export function useSubagents({ chat, apiKey, active, fence }: {
     const reuse = !!pending && pending.identity === identity && pending.agentId === agentId && pending.text === body && pending.wake === wake;
     const requestKey = reuse && pending ? pending.requestKey : crypto.randomUUID();
     beginFlight("send:" + agentId);
-    if (reuse) say("发送结果未确认，正在用原请求重试…");
+    if (reuse) say(agentId, "发送结果未确认，正在用原请求重试…");
     try {
       const receipt = await sendSubagentMessage(apiKeyRef.current, workspaceRef.current, sessionRef.current, agentId,
         { text: body, wake, request_key: requestKey });
       if (!owns()) return false;
       pendingSend.current = null;
-      say(receipt.delivery === "started" ? "已发送，子代理正在处理"
+      say(agentId, receipt.delivery === "started" ? "已发送，子代理正在处理"
         : receipt.delivery === "queued" ? "已发送，等待当前任务结束后处理" : "已发送，将在下一次输入边界送达");
       reload(); notify();
       return true;
@@ -343,10 +346,10 @@ export function useSubagents({ chat, apiKey, active, fence }: {
       if (!owns()) return false;
       if (definitelyRejected(error)) {
         pendingSend.current = null;
-        say(chatReason(error));
+        say(agentId, chatReason(error));
       } else {
         pendingSend.current = { identity, agentId, text: body, wake, requestKey };
-        say("发送结果未确认，请检查连接后重试原消息");
+        say(agentId, "发送结果未确认，请检查连接后重试原消息");
       }
       return false;
     } finally { endFlight(); }
@@ -364,12 +367,12 @@ export function useSubagents({ chat, apiKey, active, fence }: {
     try {
       await controlSubagent(apiKeyRef.current, workspaceRef.current, sessionRef.current, agentId, action, body);
       if (!owns()) return false;
-      say(action === "interrupt" ? "已请求中断，子代理将在安全边界停止" : "已关闭子代理及其后代");
+      say(agentId, action === "interrupt" ? "已请求中断，子代理将在安全边界停止" : "已关闭子代理及其后代");
       reload(); notify();
       return true;
     } catch (error) {
       if (!owns()) return false;
-      say(error instanceof RequestError ? chatReason(error) : "操作结果未确认，请刷新后检查子代理状态");
+      say(agentId, error instanceof RequestError ? chatReason(error) : "操作结果未确认，请刷新后检查子代理状态");
       return false;
     } finally { endFlight(); }
   }

@@ -42,6 +42,7 @@ class SubagentProfileConfiguration(StrictModel):
     tools: tuple[str, ...] | None = None
     workspace: SubagentWorkspaceMode = "shared_read_only"
     max_depth: int = Field(default=0, ge=0, le=16)
+    max_steps: int | None = Field(default=None, ge=1, le=200)
     context_max_bytes: int | None = Field(default=None, ge=256)
     context_max_messages: int | None = Field(default=None, ge=2)
     max_output_tokens: int | None = Field(default=None, ge=1)
@@ -153,6 +154,47 @@ class SubagentsConfiguration(StrictModel):
 
 DEFAULT_WORKER_PROFILE = SubagentProfileConfiguration()
 """Implicit worker route used when a spawn request names no profile."""
+
+
+STANDALONE_BUILTIN_PROFILES: dict[str, SubagentProfileConfiguration] = {
+    "explorer": SubagentProfileConfiguration(
+        workspace="shared_read_only",
+        max_depth=0,
+        max_steps=20,
+    ),
+    "worker": SubagentProfileConfiguration(
+        workspace="isolated_write",
+        max_depth=0,
+        max_steps=30,
+    ),
+}
+
+
+def standalone_default_subagents(
+    current: SubagentsConfiguration,
+    *,
+    explicit_enabled: bool = False,
+    explicit_profiles: bool = False,
+) -> SubagentsConfiguration:
+    """Apply standalone out-of-the-box subagent defaults without overriding explicit YAML."""
+    enabled = current.enabled if explicit_enabled else True
+    if not enabled:
+        return current
+    profiles = dict(current.profiles) if explicit_profiles else dict(STANDALONE_BUILTIN_PROFILES)
+    if not profiles:
+        profiles = dict(STANDALONE_BUILTIN_PROFILES)
+    default_profile = current.default_profile
+    if default_profile is None and "explorer" in profiles:
+        default_profile = "explorer"
+    return current.model_copy(
+        update={
+            "enabled": True,
+            "profiles": profiles,
+            "default_profile": default_profile,
+            "max_model_requests": max(current.max_model_requests, 6),
+            "max_depth": min(current.max_depth, 1) if not explicit_enabled else current.max_depth,
+        }
+    )
 
 
 def resolve_worker_profile(

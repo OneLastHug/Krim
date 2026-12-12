@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 from sqlalchemy import insert, select
 from sqlalchemy.ext.asyncio import AsyncConnection
 
-from krim_agent.contracts import ServiceError, fingerprint
+from krim_agent.contracts import ServiceError, fingerprint, parse_json
 from krim_agent.security import PrincipalContext
 from krim_agent.storage import interaction as sql
 from krim_agent.storage.interaction_models import interaction_mutations, interaction_requests
@@ -24,23 +24,59 @@ from .contracts import (
     CancelRequest,
     EnterPlanModeArgs,
     ExitPlanModeArgs,
+    ModeChangeRequest,
     RequestPending,
 )
 
 if TYPE_CHECKING:
     from krim_agent.accounts.service import IdentityService
     from krim_agent.storage.sqlite import SQLiteStore
-    from krim_agent.tools.core import ToolSpec
+    from krim_agent.tools.core import Invocation, ToolSpec
 
 T = TypeVar("T")
 AnswerNotifier = Callable[[dict[str, Any]], Awaitable[None]]
 TRUSTED_RESOURCE_NAMES = frozenset({
     "list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"
 })
+PLAN_DOCUMENT_TOOLS = frozenset({"write", "edit", "write_file", "edit_file"})
+PLAN_DOCUMENT_DIR = (".krim", "plans")
 
 
-def plan_allows(spec: ToolSpec, trusted_readonly_names: Collection[str] = ()) -> bool:
-    """Allow host reads, internal planning, and explicitly trusted MCP reads.
+def _is_plan_document_write(spec: ToolSpec, invocation: Invocation | None) -> bool:
+    """Allow plan-mode Markdown writes strictly inside ``.krim/plans/<file>.md``."""
+    if spec.source is not None or spec.name not in PLAN_DOCUMENT_TOOLS or invocation is None:
+        return False
+    try:
+        args = parse_json(invocation.arguments_json)
+    except (ValueError, TypeError):
+        return False
+    if not isinstance(args, dict):
+        return False
+    raw_path = args.get("path")
+    if not isinstance(raw_path, str):
+        return False
+    from krim_agent.sandbox.filesystem import _parts
+
+    try:
+        parts = _parts(raw_path)
+    except ServiceError:
+        return False
+    return (
+        len(parts) == 3
+        and parts[0] == PLAN_DOCUMENT_DIR[0]
+        and parts[1] == PLAN_DOCUMENT_DIR[1]
+        and parts[2].lower().endswith(".md")
+        and len(parts[2]) > 3
+    )
+
+
+def plan_allows(
+    spec: ToolSpec,
+    trusted_readonly_names: Collection[str] = (),
+    *,
+    invocation: Invocation | None = None,
+) -> bool:
+    """Allow host reads, internal planning, plan docs under .krim/plans/*.md, and trusted MCP reads.
 
     The host must bind the allowlist to its current authorized catalog. A
     remote server's read-only annotation alone must never populate this list.
@@ -50,6 +86,8 @@ def plan_allows(spec: ToolSpec, trusted_readonly_names: Collection[str] = ()) ->
         return spec.risk == "read" and spec.name in trusted_readonly_names
     if spec.name in TRUSTED_RESOURCE_NAMES:
         return spec.risk == "read" and spec.name in trusted_readonly_names
+    if _is_plan_document_write(spec, invocation):
+        return True
     if spec.name == "plan_update" and spec.source is None and spec.capability == "plan":
         return True
     if spec.capability == "session_state":
@@ -432,8 +470,14 @@ class InteractionService:
         if item["kind"] == "plan_confirmation":
             if body.confirmed is None or body.answers:
                 raise ServiceError("invalid_input", 422)
-            return {"confirmed": body.confirmed}
-        if body.confirmed is not None:
+            feedback = body.feedback.strip() if isinstance(body.feedback, str) else ""
+            if body.confirmed and feedback:
+                raise ServiceError("invalid_input", 422)
+            result: dict[str, Any] = {"confirmed": body.confirmed}
+            if feedback:
+                result["feedback"] = feedback
+            return result
+        if body.confirmed is not None or (body.feedback is not None and body.feedback.strip()):
             raise ServiceError("invalid_input", 422)
         questions = {q["id"]: q for q in item["payload"]["questions"]}
         if len(body.answers) != len(questions) or {
@@ -619,12 +663,53 @@ class InteractionService:
             {} if before_turn_id is None else {"before_turn_id": before_turn_id}, supersede,
         )
 
+    async def set_mode(
+        self,
+        actor: PrincipalContext,
+        workspace_id: str,
+        session_id: str,
+        body: ModeChangeRequest,
+    ) -> dict[str, Any]:
+        """Allow the session owner to toggle between execute and read-only plan mode."""
+        settled_items: list[dict[str, Any]] = []
+
+        async def change(conn: AsyncConnection) -> dict[str, Any]:
+            current = await sql.mode(conn, session_id)
+            if (
+                body.expected_revision is not None
+                and current["revision"] != body.expected_revision
+            ):
+                raise ServiceError("input_revision_conflict", 409)
+            if body.mode == "execute":
+                for old in await sql.pending(conn, session_id):
+                    if old["kind"] == "plan_confirmation":
+                        settled_items.append(
+                            await sql.settle(conn, old, "superseded", {"reason": "mode_changed"})
+                        )
+            if current["mode"] != body.mode or current["revision"] == 0:
+                await sql.set_mode(conn, session_id, body.mode)
+            return await self._state(conn, session_id)
+
+        result = await self._mutate(
+            actor,
+            workspace_id,
+            session_id,
+            body.request_key,
+            "set_mode",
+            body.model_dump(mode="json"),
+            change,
+        )
+        for item in settled_items:
+            await self._notify_answer(item)
+        return result
+
     async def permits(
         self,
         scope: SessionToolScope,
         spec: ToolSpec,
         *,
         trusted_readonly_names: Collection[str] | None = None,
+        invocation: Invocation | None = None,
     ) -> bool:
         scope.check()
 
@@ -645,7 +730,7 @@ class InteractionService:
             if trusted_readonly_names is None
             else frozenset(trusted_readonly_names)
         )
-        return current["mode"] != "plan" or plan_allows(spec, trusted)
+        return current["mode"] != "plan" or plan_allows(spec, trusted, invocation=invocation)
 
     def bundle(self, resolve: SessionScopeResolver) -> ToolBundle:
         from .tools import interaction_bundle

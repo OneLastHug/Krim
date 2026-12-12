@@ -375,7 +375,9 @@ async def test_membership_change_revokes_grants_and_pending_delivery(domain):
     assert await d.deliveries.claim("worker", now=time.time(), lease_seconds=60) is None
     grant = await d.grant(revision=2)
     statuses = await d.deliveries.list(grant, conversation_id="group")
-    assert statuses == ()  # The public projection follows the current reader segment.
+    # Existing members and owner retain prior delivery visibility after membership changes (C-B4).
+    assert len(statuses) == 2
+    assert all(status["status"] == "cancelled" for status in statuses)
     rows = await d.store.work_read(lambda conn: conn.execute(select(collab_deliveries.c.status)))
     assert all(status == "cancelled" for status in rows.scalars())
     after = await d.accept("after", grant=grant, audience=AudienceRequest(kind="all_agents"))
@@ -391,7 +393,8 @@ async def test_new_member_cannot_read_older_messages_or_events(domain):
     participant = ParticipantRef(kind="human", id="guest")
     conv = await d.conversations.get(LOCAL, "local", "group")
     await d.conversations.set_member(
-        LOCAL, "local", "group", participant, expected_revision=conv.revision
+        LOCAL, "local", "group", participant, expected_revision=conv.revision,
+        share_history=False,
     )
     guest_grant = await d.grant(requester=participant)
     assert (
@@ -401,6 +404,11 @@ async def test_new_member_cannot_read_older_messages_or_events(domain):
     events = await d.messages.events(guest_grant, conversation_id="group", after_seq=0)
     assert all(event.kind != "message.accepted" for event in events)
     assert (await d.conversations.get(guest, "local", "group")).id == "group"
+    # Existing owner still retains access to prior history (C-B4 / A2).
+    owner_grant = await d.grant(revision=2)
+    assert len(await d.messages.messages(
+        owner_grant, conversation_id="group", after_seq=0, through_seq=99,
+    )) == 1
 
 
 async def test_paused_targets_hold_and_resume_without_new_message(domain):
@@ -799,14 +807,25 @@ async def test_join_leave_rejoin_does_not_restore_old_context(domain):
         LOCAL, "local", "group", B, expected_revision=conv.revision, status="left"
     )
     conv = await d.conversations.get(LOCAL, "local", "group")
-    await d.conversations.set_member(LOCAL, "local", "group", B, expected_revision=conv.revision)
-    grant = await d.grant(revision=2)
+    await d.conversations.set_member(
+        LOCAL, "local", "group", B, expected_revision=conv.revision, share_history=False
+    )
+    rejoined_grant = await d.grant(requester=B, revision=2)
     assert (
-        await d.messages.messages(grant, conversation_id="group", after_seq=0, through_seq=99) == ()
+        await d.messages.messages(
+            rejoined_grant, conversation_id="group", after_seq=0, through_seq=99
+        )
+        == ()
     )
     with pytest.raises(ServiceError, match="permission_denied"):
-        await d.accept("quote-old", grant=grant, content=(QuoteBlock(message_id=old.message.id),))
-    current = await d.accept("new", grant=grant, audience=AudienceRequest(kind="all_agents"))
+        await d.accept(
+            "quote-old", grant=rejoined_grant, content=(QuoteBlock(message_id=old.message.id),)
+        )
+    owner_grant = await d.grant(revision=2)
+    assert len(await d.messages.messages(
+        owner_grant, conversation_id="group", after_seq=0, through_seq=99
+    )) == 1
+    current = await d.accept("new", grant=owner_grant, audience=AudienceRequest(kind="all_agents"))
     assert current.message.audience.agent_ids == (A.id, B.id)
 
 
@@ -1466,7 +1485,10 @@ async def test_conversation_project_confirmation_rechecks_after_commit_response_
     calls = []
 
     async def validate_project(conn, actor, project_id, workspace_id):
-        assert d.store.lock.locked() and conn.in_transaction()
+        # First call runs inside work_write (holds store.lock + open tx);
+        # confirmation runs inside WAL work_read.
+        if not calls:
+            assert d.store.lock.locked() and conn.in_transaction()
         calls.append(project_id)
 
     d.conversations.validate_project = validate_project
@@ -1499,7 +1521,8 @@ async def test_conversation_project_revoked_during_confirmation_is_not_returned(
     async def validate_project(conn, actor, project_id, workspace_id):
         nonlocal calls
         calls += 1
-        assert d.store.lock.locked()
+        if calls == 1:
+            assert d.store.lock.locked()
         if not allowed:
             raise ServiceError("permission_denied", 403)
 

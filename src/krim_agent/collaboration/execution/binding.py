@@ -34,7 +34,11 @@ from krim_agent.storage.collaboration_execution_models import (
 from krim_agent.storage.collaboration_execution_models import (
     execution_threads as threads,
 )
-from krim_agent.storage.collaboration_models import collab_agent_versions, collab_messages
+from krim_agent.storage.collaboration_models import (
+    collab_agent_versions,
+    collab_deliveries,
+    collab_messages,
+)
 from krim_agent.storage.models import sessions, turns
 from krim_agent.storage.peer_workspace_models import (
     peer_workspace_actions,
@@ -45,6 +49,97 @@ from . import phases
 from .authority import AuthorityMixin
 from .context_projection import project
 from .workspace_contracts import PeerWorkspaceIntent, workspace_copy_id
+
+_WRITABLE_TOOLS = frozenset({
+    "write",
+    "edit",
+    "remove",
+    "shell",
+    "mkdir",
+    "sandbox_write",
+    "sandbox_remove",
+    "sandbox_mkdir",
+    "sandbox_shell",
+    "apply_patch",
+    "delete_file",
+})
+
+
+def _is_writable_peer(version: AgentVersion, selection: Any | None) -> bool:
+    """Return True if this peer role can mutate project files or run shell commands."""
+    if selection is not None and getattr(selection.request, "access", "write") == "read":
+        return False
+    if version.tools is None:
+        return True
+    return any(name in _WRITABLE_TOOLS or name.startswith("mcp_") for name in version.tools)
+
+
+async def _has_concurrent_writable_peer(
+    conn: AsyncConnection, *, claim: DeliveryClaim, project_id: str,
+) -> bool:
+    """Detect whether another writable peer is concurrently targeting this project.
+
+    Covers two deterministic concurrency cases:
+    1. Same human/agent message addresses >=2 writable peers in parallel.
+    2. Another writable peer is already actively running on the same project.
+    """
+    rows = (
+        await conn.execute(
+            select(
+                collab_deliveries.c.id,
+                collab_deliveries.c.message_id,
+                collab_deliveries.c.target_agent_id,
+                collab_deliveries.c.target_version,
+                collab_deliveries.c.status,
+                collab_deliveries.c.intent,
+            ).where(
+                collab_deliveries.c.id != claim.delivery.id,
+                collab_deliveries.c.status.in_({
+                    "queued",
+                    "held",
+                    "running",
+                    "waiting_input",
+                    "waiting_child",
+                    "waiting_resource",
+                }),
+            )
+        )
+    ).mappings().all()
+    candidates: list[tuple[str, int]] = []
+    for row in rows:
+        intent = row["intent"]
+        if not isinstance(intent, dict):
+            continue
+        grant_doc = intent.get("grant")
+        if not isinstance(grant_doc, dict) or grant_doc.get("project_id") != project_id:
+            continue
+        same_message = row["message_id"] == claim.delivery.message_id
+        # Mid-flight intervention checks only active/running peers on the project.
+        is_active = row["status"] in {
+            "running", "waiting_input", "waiting_child", "waiting_resource",
+        }
+        if not (is_active or same_message):
+            continue
+        candidates.append((row["target_agent_id"], row["target_version"]))
+    if not candidates:
+        return False
+    seen: set[tuple[str, int]] = set()
+    for agent_id, ver_num in candidates:
+        if (agent_id, ver_num) in seen:
+            continue
+        seen.add((agent_id, ver_num))
+        ver_body = await conn.scalar(
+            select(collab_agent_versions.c.body).where(
+                collab_agent_versions.c.agent_id == agent_id,
+                collab_agent_versions.c.version == ver_num,
+            )
+        )
+        if ver_body is None:
+            continue
+        other = AgentVersion.model_validate(ver_body)
+        if _is_writable_peer(other, None):
+            return True
+    return False
 
 
 class BindingMixin(AuthorityMixin):
@@ -204,10 +299,12 @@ class BindingMixin(AuthorityMixin):
                 raise ServiceError("permission_denied", 403)
             version = AgentVersion.model_validate(body)
             project_revision = None
+            project_writable = False
             if grant.project_id is not None:
                 access = await resolve_project_access(conn, actor, grant.project_id)
                 access.require()
                 project_revision = access.revision
+                project_writable = access.access == "write"
             selection = await self._workspace_lifecycle().selection(
                 conn, grant, claim.delivery.conversation_id, version.agent.agent_id,
             )
@@ -227,7 +324,7 @@ class BindingMixin(AuthorityMixin):
                             and incoming.get("reply_to") is not None
                             and incoming.get("correlation_id") is None)
                 if not response:
-                    requested_mode = "auto"
+                    requested_mode = self.collaboration.configuration.default_work_mode
             planning = (not notice and not discussion_only and not continuation
                         and grant.project_id is not None
                         and grant.requester.kind in {"human", "agent"}
@@ -236,9 +333,34 @@ class BindingMixin(AuthorityMixin):
                     and grant.requester.kind not in {"human", "agent"}
                     and requested_mode == "auto"):
                 raise ServiceError("workspace_contract_required")
-            effective_mode = ("shared" if planning or discussion_only or notice else
-                              selection.request.effective_mode if selection is not None else
-                              "isolated" if requested_mode == "isolated" else "shared")
+            writable_peer = project_writable and _is_writable_peer(version, selection)
+            adaptive_baseline: str | None = None
+            if (
+                requested_mode == "adaptive"
+                and not notice
+                and not discussion_only
+                and not continuation
+                and grant.project_id is not None
+            ):
+                if not writable_peer:
+                    effective_mode = "shared"
+                elif (
+                    environment.kind == "development"
+                    and self.workspace_host is not None
+                    and await _has_concurrent_writable_peer(
+                        conn, claim=claim, project_id=grant.project_id,
+                    )
+                ):
+                    effective_mode = "isolated"
+                    adaptive_baseline = "git_head"
+                else:
+                    effective_mode = "shared"
+            else:
+                effective_mode = (
+                    "shared" if planning or discussion_only or notice
+                    else selection.request.effective_mode if selection is not None
+                    else "isolated" if requested_mode == "isolated" else "shared"
+                )
             if effective_mode == "isolated" and (
                 environment.kind != "development" or grant.project_id is None
                 or self.workspace_host is None
@@ -404,10 +526,25 @@ class BindingMixin(AuthorityMixin):
                 raise ServiceError("facts_corrupt")
             if notice is not None:
                 cutoff = notice["cutoff_seq"]
+            # Delta context projection: when reusing an existing segment Session,
+            # only project messages newer than its last completed delivery cutoff (C-P3).
+            prev_cutoff = 0
+            if (segment is not None and segment["session_id"] is not None
+                    and not continuation and notice is None):
+                prior_max = await conn.scalar(select(func.max(executions.c.cutoff_seq)).where(
+                    executions.c.segment_id == identity,
+                    executions.c.status == "completed",
+                ))
+                if isinstance(prior_max, int) and 0 < prior_max < cutoff:
+                    prev_cutoff = prior_max
             record = await self._workspace_lifecycle().for_segment(conn, identity)
             return {"segment_id": identity, "thread_id": thread_id,
-                    "agent": version, "cutoff": cutoff, "environment": environment,
+                    "agent": version, "cutoff": cutoff, "after_seq": prev_cutoff,
+                    "environment": environment,
                     "selection": selection, "effective_mode": effective_mode,
+                    "requested_mode": requested_mode,
+                    "adaptive_baseline": adaptive_baseline,
+                    "writable_peer": writable_peer,
                     "planning": planning, "generation": generation,
                     "notice": notice,
                     "record": record, "workspace": segment["workspace"] if segment else None}
@@ -418,6 +555,42 @@ class BindingMixin(AuthorityMixin):
         prepared = await self.store.work_write(prepare, confirm_prepare)
         if "launch" in prepared:
             return cast(TurnLaunch, prepared["launch"])
+        try:
+            return await self._finish_bind(
+                claim=claim, initial_claim=initial_claim, grant=grant, actor=actor,
+                prepared=prepared, continuation=continuation,
+            )
+        except BaseException:
+            # Always release preparing_delivery_id on post-prepare bind failure (C-B6).
+            async def release_prep(conn: AsyncConnection) -> None:
+                await conn.execute(
+                    update(threads).where(
+                        threads.c.id == prepared["thread_id"],
+                        threads.c.preparing_delivery_id == claim.delivery.id,
+                        threads.c.preparing_epoch == claim.epoch,
+                    ).values(
+                        preparing_delivery_id=None,
+                        preparing_epoch=None,
+                        preparing_until=None,
+                    )
+                )
+
+            try:
+                await self.store.work_write(release_prep, lambda: asyncio.sleep(0, result=None))
+            except Exception:
+                pass
+            raise
+
+    async def _finish_bind(
+        self: Any,
+        *,
+        claim: DeliveryClaim,
+        initial_claim: DeliveryClaim,
+        grant: GrantContext,
+        actor: Any,
+        prepared: dict[str, Any],
+        continuation: bool,
+    ) -> TurnLaunch:
         segment_id, version = prepared["segment_id"], prepared["agent"]
         environment: EnvironmentDecision = prepared["environment"]
         workspace = (WorkspaceBinding.model_validate(prepared["workspace"])
@@ -448,21 +621,6 @@ class BindingMixin(AuthorityMixin):
                         )
                         if selected != selection:
                             raise ServiceError("revision_conflict")
-                        if (selection is not None
-                                and selection.request.baseline_source == "working_tree"):
-                            from krim_agent.collaboration.work_modes import current_user_preference
-
-                            message_id = selection.request.source_message_id
-                            if message_id is None:
-                                raise ServiceError("permission_denied", 403)
-                            message_hook = getattr(self, "_work_mode_message", None)
-                            if message_hook is None:
-                                raise ServiceError("workspace_contract_required")
-                            message = await message_hook(
-                                conn, grant, message_id, require_latest=True,
-                            )
-                            if current_user_preference(message).baseline_source != "working_tree":
-                                raise ServiceError("permission_denied", 403)
                     await self.store.work_read(read)
 
                 from krim_agent.collaboration.workspaces.git_snapshot_adapter import (
@@ -470,6 +628,15 @@ class BindingMixin(AuthorityMixin):
                 )
 
                 await check_baseline()
+                chosen_baseline = (
+                    prepared["adaptive_baseline"]
+                    if prepared.get("adaptive_baseline") is not None
+                    else (
+                        selection.request.baseline_source
+                        if selection is not None and selection.request.baseline_source is not None
+                        else "git_head"
+                    )
+                )
                 assignment, baseline = await DevelopmentGitSnapshotAdapter(self).assign(
                     actor=actor, project_id=grant.project_id, environment=environment,
                     initialize_git=(
@@ -478,10 +645,7 @@ class BindingMixin(AuthorityMixin):
                                 for ceiling in (grant.tools, version.tools))
                     ),
                     check=check_baseline, agent_id=copy_id, input_version=1,
-                    baseline_source=(selection.request.baseline_source
-                                     if selection is not None
-                                     and selection.request.baseline_source is not None
-                                     else "git_head"),
+                    baseline_source=chosen_baseline,
                 )
                 await check_baseline()
                 if baseline.truncated:
@@ -504,8 +668,11 @@ class BindingMixin(AuthorityMixin):
                 WorkspaceRequest(
                     request_key="peer-" + segment_id, project_id=grant.project_id,
                     agent_id=version.agent.agent_id, requested_mode="shared",
-                    access=("read" if prepared["planning"] or prepared["notice"] else
-                            selection.request.access if selection is not None else "read"),
+                    access=(
+                        "read" if prepared["planning"] or prepared["notice"]
+                        else selection.request.access if selection is not None
+                        else ("write" if prepared.get("writable_peer") else "read")
+                    ),
                     reason="Peer execution in the authorized conversation project.",
                 ), grant=grant, activate=not (prepared["planning"] or prepared["notice"]),
             )
@@ -513,6 +680,8 @@ class BindingMixin(AuthorityMixin):
             await self.collaboration.workspaces.recheck(workspace, grant=grant)
         projection = await project(
             self.messages, claim, grant, prepared["cutoff"], notice=prepared["notice"],
+            after_seq=prepared.get("after_seq", 0),
+            max_bytes=self.application.settings.max_input_bytes,
         )
         session_service = self.application.sessions
         if session_service is None:

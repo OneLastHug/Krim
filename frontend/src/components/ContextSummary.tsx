@@ -8,7 +8,7 @@ export const contextCount = (value: number | null) => formatCount(value);
 const labels: Record<ObsCategory, string> = { system: "系统消息", tools: "工具定义", files: "项目文件", tool_result: "工具结果", memory: "记忆文件", history: "对话历史", summary: "历史摘要", unknown: "未归属" };
 
 export function ContextSummary({ context, onTrace, compactView = false, dark = document.documentElement.classList.contains("dark") }: { context: SessionContextState; onTrace?: () => void; dark?: boolean; compactView?: boolean }) {
-  const { manifest, used, limit, reported } = context;
+  const { manifest, used, limit, compactionLimit, reported } = context;
   const initialLoading = context.loading && !context.data && !manifest && !reported;
   const ratio = used !== null && limit ? used / limit : null;
   const tokenMode = !!manifest && manifest.estimated_tokens !== null && manifest.items.every(item => item.estimated_tokens !== null);
@@ -31,9 +31,8 @@ export function ContextSummary({ context, onTrace, compactView = false, dark = d
   if (reported?.reasoning !== null && reported?.reasoning !== undefined) reportedRows.push(["推理输出", reported.reasoning]);
   return <div className="context-summary" aria-label="上下文用量与来源">
     <div className="g-context-overview"><strong>{ratio === null ? "输入预估" : `${(ratio * 100).toFixed(1)}% 预估`}</strong><span title={`上次请求输入预估${manifest ? ` · ${manifest.counter_version}` : ""}`}>{contextCount(used)} / {contextCount(limit)}</span></div>
-    {initialLoading && <p className="dev-context-note" role="status">正在读取上下文用量…</p>}
     {context.error && <div role="status" className="dev-context-note">{context.error}<Button variant="ghost" size="sm" onClick={context.refresh}>重试</Button></div>}
-    {!context.turnId && <div className="g-context-empty-track" aria-hidden="true"><span /></div>}
+    {!manifest && <div className="g-context-empty-track" aria-hidden="true"><span /></div>}
     {!context.turnId && <p className="dev-context-note">发送首条消息后更新</p>}
     {manifest && <>
       <svg className="context-composition dev-context-bar" viewBox="0 0 300 7" preserveAspectRatio="none" role="img" aria-label={tokenMode ? "上次请求输入来源预估占窗口容量；右侧灰色为剩余空间" : "来源 token 明细未提供，字节明细见下表"}>
@@ -48,7 +47,7 @@ export function ContextSummary({ context, onTrace, compactView = false, dark = d
       <table className="g-context-table" aria-label="上次请求上报用量"><tbody>{reportedRows.map(([label, value]) => <tr key={label}><td>{label}</td><td>{formatReportedTokens(value)}</td><td>tokens</td></tr>)}</tbody></table>
     </div>}
     {!reported && context.turnId && !initialLoading && !context.error && <p className="dev-context-note">上次请求未上报用量。</p>}
-    {!compactView && used !== null && limit !== null && <p className="dev-context-note">距自动整理预估余 {contextCount(Math.max(0, limit - used))} tokens</p>}
+    {!compactView && used !== null && (compactionLimit ?? limit) !== null && <p className="dev-context-note">距自动整理预估余 {contextCount(Math.max(0, (compactionLimit ?? limit)! - used))} tokens</p>}
     {!compactView && !!context.turnId && onTrace && <Button variant="ghost" size="sm" onClick={onTrace}>查看完整上下文</Button>}
   </div>;
 }

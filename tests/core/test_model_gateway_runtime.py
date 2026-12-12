@@ -444,29 +444,46 @@ async def test_model_null_host_runs_configured_gateway_sessions(tmp_path):
 
 
 async def test_unconfigured_gateway_keeps_legacy_binding_admission_and_drift(tmp_path):
-    """默认未配置网关：旧宿主binding跨重启照常准入；宿主漂移仍按descriptor拒绝。"""
+    """宿主与自定义网关会话在服务端升级提示词/工具后，空闲新 turn 平滑升级且不丢模型选择。"""
     async with HTTPFixture() as fixture:
         app = await _open_app(tmp_path, fixture, name="legacy-gateway-drift")
         async with app:
             session = await _create(app, "s1")
             frozen = await _frozen_target(app, session.id)
             assert "model_gateway" not in frozen["provider"]["config"]
+            await app.model_gateways.update(
+                "local", _update(expected=0, key="cfg-upgrade", base_url=fixture.url)
+            )
+            custom_session = await _create(app, "s-custom", selection=dict(_SELECTION))
         # 同配置重启：无标记冻结目标仍按宿主binding准入并完成。
         async with await _open_app(tmp_path, fixture, name="legacy-gateway-drift") as reopened:
             view = await _submit(reopened, session, "t1", 0)
             assert view.status == "completed"
             assert fixture.requests[-1]["body"]["model"] == "base-model"
-        # 宿主system_prompt漂移后重启：冻结descriptor不再匹配现行binding，
-        # 派发按完整descriptor比较拒绝，不静默换用漂移后的binding。
+        # 宿主 system_prompt 升级后重启：空闲新消息平滑升级，不再阻断旧对话。
         async with await open_application(
             tmp_path / "legacy-gateway-drift.sqlite",
-            settings=Settings(system_prompt="漂移后的提示词"),
+            settings=Settings(system_prompt="升级后的提示词"),
             http_config=OpenAICompatibleConfig(base_url=fixture.url, model="base-model"),
-        ) as drifted:
-            turn = await drifted.sessions.submit(
+        ) as upgraded:
+            turn = await upgraded.sessions.submit(
                 LOCAL, "local", session.id,
                 TurnRequest(request_key="t2", text="你好", expected_revision=1),
             )
-            finished = await drifted.sessions.wait(LOCAL, "local", session.id, turn.id)
-            assert finished.status == "failed"
-            assert finished.code == "target_binding_changed"
+            finished = await upgraded.sessions.wait(LOCAL, "local", session.id, turn.id)
+            assert finished.status == "completed"
+            assert fixture.requests[-1]["body"]["model"] == "base-model"
+
+            # 自定义网关会话也同步升级 base 提示词，同时严格保留原选定的自定义模型 m1。
+            custom_turn = await upgraded.sessions.submit(
+                LOCAL, "local", custom_session.id,
+                TurnRequest(request_key="tc1", text="继续", expected_revision=0),
+            )
+            custom_done = await upgraded.sessions.wait(
+                LOCAL, "local", custom_session.id, custom_turn.id
+            )
+            assert custom_done.status == "completed"
+            assert fixture.requests[-1]["body"]["model"] == "m1"
+            upgraded_custom = await _frozen_target(upgraded, custom_session.id)
+            assert upgraded_custom["system_prompt"] == "升级后的提示词"
+            assert upgraded_custom["provider"]["config"]["model_gateway"]["selection"] == _SELECTION

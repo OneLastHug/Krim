@@ -2,7 +2,7 @@ import "./styles/account-identity.css";
 import { useScrollbars } from "./hooks/use-scrollbars";
 import { AppearanceSettings } from "./components/AppearanceSettings";
 import { useCallback, useEffect, useRef, useState, type ReactNode, lazy, Suspense } from "react";
-import { object, request } from "./api";
+import { object, request, RequestError } from "./api";
 import { readLoginState, saveLoginState } from "./lib/login-state";
 import type { AccountTab } from "./components/AccountSettings";
 import { ModelGatewaysProvider } from "./hooks/use-model-gateways";
@@ -143,7 +143,7 @@ export function App() {
       if (current && key === liveKey.current) {
         setIdentity(null);
         setIdentityLoading(false);
-        setIdentityError(chatReason(error));
+        setIdentityError(error instanceof RequestError && error.status === 401 && !key ? "" : chatReason(error));
       }
     });
     return () => { current = false; controller.abort(); };

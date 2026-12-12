@@ -620,7 +620,17 @@ class RunService:
         if isinstance(declared, str) and declared.startswith("subagent:"):
             if snapshot.request.target in RETIRED_TARGETS:
                 return None
-            return self.delegates.get(declared)
+            frozen = {
+                key: value for key, value in snapshot.target.items() if key != "context"
+            }
+            if _custom_model_marker(frozen) is None:
+                return self.delegates.get(declared)
+            if self.model_gateway is None:
+                return None
+            try:
+                return await self.model_gateway.for_target(declared, frozen)
+            except ServiceError:
+                return None
         frozen = {
             key: value for key, value in snapshot.target.items() if key != "context"
         }
@@ -695,7 +705,14 @@ class RunService:
             # 子代理路由按宿主持久化描述符key选内部binding；模型可填的
             # RunRequest.target不参与选择，完整descriptor必须逐字节一致。
             route = delegate.target.get("key") if isinstance(delegate.target, dict) else None
-            binding = self.delegates.get(route) if isinstance(route, str) else None
+            if (
+                isinstance(route, str)
+                and self.model_gateway is not None
+                and _custom_model_marker(delegate.target) is not None
+            ):
+                binding = await self.model_gateway.for_target(route, delegate.target)
+            else:
+                binding = self.delegates.get(route) if isinstance(route, str) else None
             if binding is None:
                 raise ServiceError("provider_not_configured", 503)
         else:
@@ -1490,6 +1507,41 @@ class RunService:
                     continue
         return resumed
 
+    async def _registry_for_run(
+        self, snapshot: RunSnapshot, binding: RunBinding,
+    ) -> ToolRegistry:
+        registry = binding.loop.executor.registry
+        if not isinstance(binding.loop, DevelopmentSDKLoop):
+            return registry
+        try:
+            directory = await binding.loop._invocation_directory(snapshot.run.id)
+        except ServiceError:
+            return registry
+        if directory is None:
+            return registry
+        subagents = binding.loop.subagents
+        child = (
+            await subagents.workspace_facts_for_run(
+                snapshot.run.id, prepared=True, for_approval=True,
+            )
+            if subagents is not None
+            else None
+        )
+        if child is not None:
+            from krim_agent.subagents.child_tools import child_view_executor
+
+            async def recheck_child(subagents: Any = subagents, child: Any = child) -> None:
+                current = await subagents.workspace_facts_for_run(
+                    snapshot.run.id, prepared=True, for_approval=True,
+                )
+                if current != child:
+                    raise ServiceError("target_binding_changed")
+
+            return child_view_executor(binding.loop.executor, child, recheck_child).registry
+        from krim_agent.subagents.isolated_tools import isolated_registry
+
+        return isolated_registry(registry, directory)
+
     async def _policy_wake_run(self, run_id: str, session_id: str) -> int:
         snapshot = await self.store.snapshot(run_id)
         if (snapshot.run.status != "awaiting" or snapshot.run.stop_requested
@@ -1500,7 +1552,7 @@ class RunService:
         binding = await self._binding_for_run(snapshot)
         if binding is None or snapshot.request.target in RETIRED_TARGETS:
             return 0
-        registry = binding.loop.executor.registry
+        registry = await self._registry_for_run(snapshot, binding)
         for request in self._unanswered_requests(snapshot):
             if not await self._policy_allow_request(
                 session_id, run_id, request, registry,
@@ -1666,24 +1718,29 @@ class RunService:
         if reconcile is not None:
             from krim_agent.storage.collaboration_execution_models import execution_continuations
 
-            async def resolve_actions(conn: Any) -> list[str]:
-                candidates = list((await conn.execute(select(runs.c.id).join(
+            async def find_candidates(conn: Any) -> list[str]:
+                return list((await conn.execute(select(runs.c.id).join(
                     execution_continuations,
                     execution_continuations.c.consumer_run_id == runs.c.id,
                 ).where(runs.c.status == "awaiting", runs.c.stop_requested == 0,
                         execution_continuations.c.consumer_state.in_(("waiting", "admitted"))))
                 ).scalars())
-                resolved = []
-                for candidate in candidates:
-                    if await reconcile(conn, candidate) is not None:
-                        resolved.append(candidate)
-                return resolved
 
-            from krim_agent.storage.sqlite import SQLiteStore
+            candidates = await self.store.work_read(find_candidates)
+            if candidates:
+                async def resolve_actions(conn: Any) -> list[str]:
+                    live = await find_candidates(conn)
+                    resolved = []
+                    for candidate in live:
+                        if await reconcile(conn, candidate) is not None:
+                            resolved.append(candidate)
+                    return resolved
 
-            run_ids.update(await cast(SQLiteStore, self.store).work_write(
-                resolve_actions, lambda: asyncio.sleep(0, result=[]),
-            ))
+                from krim_agent.storage.sqlite import SQLiteStore
+
+                run_ids.update(await cast(SQLiteStore, self.store).work_write(
+                    resolve_actions, lambda: asyncio.sleep(0, result=[]),
+                ))
         for run_id in run_ids:
             snapshot = await self.store.snapshot(run_id)
             if self._all_waits_answered(snapshot):
@@ -1790,6 +1847,7 @@ class RunService:
                 raw = previous.get("reply")
                 prior = dict(raw) if isinstance(raw, dict) else {}
                 prior.setdefault("scope", "once")  # 旧账本无scope字段，按缺省once比对
+                prior.setdefault("feedback", None)  # 旧账本无feedback字段，按缺省None比对
                 if prior != body:
                     raise ServiceError("approval_conflict")
                 # Replays still require the current reader and original child

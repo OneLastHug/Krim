@@ -92,19 +92,33 @@ async def test_contract_drift_keeps_frozen_and_fails_dispatch(tmp_path, wire):
         first = await app.sessions.wait(LOCAL, "local", session.id, first.id)
         assert first.status == "completed"
         current = json.loads(app.service.bindings["target-http"].descriptor_json)
-        stale = copy.deepcopy(current)
-        stale["system_prompt"] = "旧系统提示"
-        await _freeze_target(app, session.id, stale)
 
+        # Prompt/tool/limits updates across releases seamlessly upgrade on the next idle user turn.
+        upgraded_prompt = copy.deepcopy(current)
+        upgraded_prompt["system_prompt"] = "旧系统提示"
+        await _freeze_target(app, session.id, upgraded_prompt)
         second = await app.sessions.submit(
             LOCAL, "local", session.id, TurnRequest(
                 request_key="t2", text="hi", expected_revision=1,
             )
         )
         second = await app.sessions.wait(LOCAL, "local", session.id, second.id)
-        assert second.status == "failed" and second.code == "target_binding_changed"
-        assert await _session_target(app, session.id) == stale
-        assert len(wire.requests) == 2
+        assert second.status == "completed"
+        assert await _session_target(app, session.id) == current
+
+        # Cross-target_key drift must still be rejected (no silent execution-mode switch).
+        wrong_key = copy.deepcopy(current)
+        wrong_key["key"] = "target-development"
+        await _freeze_target(app, session.id, wrong_key)
+        third = await app.sessions.submit(
+            LOCAL, "local", session.id, TurnRequest(
+                request_key="t3", text="hi", expected_revision=2,
+            )
+        )
+        third = await app.sessions.wait(LOCAL, "local", session.id, third.id)
+        assert third.status == "failed" and third.code == "target_binding_changed"
+        assert await _session_target(app, session.id) == wrong_key
+        assert len(wire.requests) == 3
 
 
 async def test_replay_and_busy_fence_never_upgrade(tmp_path, wire):

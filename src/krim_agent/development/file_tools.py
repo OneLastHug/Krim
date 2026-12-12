@@ -46,14 +46,45 @@ class RemoveInput(FileInput):
     expected_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
-class EditInput(FileInput):
+class EditHunk(StrictModel):
     old_string: str = Field(min_length=1)
     new_string: str
-    expected_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     replace_all: bool = False
 
     @model_validator(mode="after")
+    def changed_hunk(self) -> EditHunk:
+        if self.old_string == self.new_string:
+            raise ValueError("replacement must differ")
+        return self
+
+
+class EditInput(FileInput):
+    expected_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    old_string: str | None = Field(default=None, min_length=1)
+    new_string: str | None = None
+    replace_all: bool = False
+    edits: list[EditHunk] | None = Field(
+        default=None,
+        min_length=1,
+        max_length=64,
+        description=(
+            "Batch of ordered exact replacements applied atomically in a single call. "
+            "Provide either (old_string + new_string) or edits, not both."
+        ),
+    )
+
+    @model_validator(mode="after")
     def changed_edit(self) -> EditInput:
+        has_single = self.old_string is not None or self.new_string is not None
+        has_batch = self.edits is not None
+        if has_single and has_batch:
+            raise ValueError("specify either old_string/new_string or edits, not both")
+        if has_batch:
+            if self.replace_all:
+                raise ValueError("set replace_all on each item in edits")
+            return self
+        if self.old_string is None or self.new_string is None:
+            raise ValueError("old_string and new_string are required")
         if self.old_string == self.new_string:
             raise ValueError("replacement must differ")
         return self

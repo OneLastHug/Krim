@@ -111,6 +111,51 @@ def _decode_trace_cursor(cursor: str | None, scope: str) -> tuple[float, str] | 
         raise ServiceError("invalid_cursor", 416) from None
 
 
+def resolve_session_context_policy(settings: Settings, binding: Any) -> ContextPolicy:
+    """Resolve effective session ContextPolicy from model config, settings, and defaults."""
+    provider = binding.loop.provider
+    is_oai = isinstance(provider, OpenAICompatibleProvider)
+    output = provider.config.max_output_tokens if is_oai else 2048
+    model_window = provider.config.context_window_tokens if is_oai else None
+    model_trigger = provider.config.compaction_trigger_tokens if is_oai else None
+    capacity = binding.settings.request_capacity(provider)
+    configured_bytes = settings.context_max_bytes
+    default_policy = ContextPolicy()
+
+    configured_window = getattr(settings, "context_window_tokens", None)
+    if isinstance(model_window, int) and not isinstance(model_window, bool):
+        window_tokens = model_window
+    elif isinstance(configured_window, int) and not isinstance(configured_window, bool):
+        window_tokens = configured_window
+    else:
+        window_tokens = default_policy.max_tokens
+
+    configured_trigger = getattr(settings, "context_compaction_trigger_tokens", None)
+    if isinstance(model_trigger, int) and not isinstance(model_trigger, bool):
+        raw_trigger = model_trigger
+    elif isinstance(configured_trigger, int) and not isinstance(configured_trigger, bool):
+        raw_trigger = configured_trigger
+    elif window_tokens != default_policy.max_tokens:
+        raw_trigger = max(1, int(window_tokens * 0.88))
+    else:
+        raw_trigger = default_policy.compaction_trigger_tokens
+
+    reserved_floor = settings.context_reserved_output_tokens or 0
+    reserved_default = output or default_policy.reserved_output_tokens
+    max_reserved = max(1, window_tokens - 1)
+    reserved_output = min(max(reserved_floor, min(reserved_default, max(1, window_tokens // 2))),
+                          max_reserved)
+    max_trigger = max(1, window_tokens - reserved_output)
+    trigger_tokens = min(raw_trigger, max_trigger)
+    return ContextPolicy(
+        max_bytes=minimum_limit(capacity, configured_bytes),
+        max_messages=settings.context_max_messages,
+        max_tokens=window_tokens,
+        compaction_trigger_tokens=trigger_tokens,
+        reserved_output_tokens=reserved_output,
+    )
+
+
 def _encode_trace_cursor(scope: str, item: TraceIndexItem) -> str:
     payload = {
         "version": 1,
@@ -212,11 +257,13 @@ class SessionService:
         goals: GoalService | None = None,
         dispatch_ready: asyncio.Event | None = None,
         environments: ExecutionEnvironmentResolver | None = None,
+        development: Any | None = None,
     ) -> None:
         self.store, self.runs, self.settings = store, runs, settings
         # 统一执行环境解析：未显式指定目标的会话由它按项目与授权决定。
         # 缺少解析器的宿主只接受显式目标，不猜测环境。
         self.environments = environments
+        self.development = development
         # 稳定身份服务引用；托管模式由composition注入，legacy保持None。
         self.identities = identities
         self.account_mcp = account_mcp
@@ -381,12 +428,59 @@ class SessionService:
             if self.environments is None:
                 raise ServiceError("environment_not_configured", 503)
             if decision is None:
-                decision = await self.environments.decide_for_session(
-                    principal=principal, workspace=workspace, requested_project=body.project_id,
-                    use_default_project=use_default_project,
-                    requested=(body.environment if body.environment is not None
-                               else "development" if explicit_development else None),
+                requested_env = (
+                    body.environment if body.environment is not None
+                    else "development" if explicit_development else None
                 )
+                try:
+                    decision = await self.environments.decide_for_session(
+                        principal=principal, workspace=workspace,
+                        requested_project=body.project_id,
+                        use_default_project=use_default_project,
+                        requested=requested_env,
+                    )
+                except ServiceError as error:
+                    development = self.development
+                    can_auto_prepare = (
+                        self.settings.auto_prepare_development
+                        and development is not None
+                        and (
+                            error.code in {"environment_not_prepared", "environment_not_ready"}
+                            or (
+                                error.code == "environment_project_not_ready"
+                                and requested_env == "development"
+                            )
+                        )
+                    )
+                    if not can_auto_prepare or development is None:
+                        raise
+                    target_project = body.project_id
+                    if target_project is None and use_default_project:
+                        from krim_agent.storage.project_sessions import effective_project
+
+                        target_project = await sql.read(
+                            self.store,
+                            lambda conn: effective_project(
+                                conn, principal.principal_id, workspace, None,
+                                use_default_project=True, materialize_default=False,
+                            ),
+                        )
+                    if target_project is None:
+                        raise
+                    prepare_key = "auto-prepare-" + fingerprint({
+                        "actor": principal.principal_id,
+                        "project": target_project,
+                        "request_key": body.request_key,
+                    })[:48]
+                    await development.prepare_project(
+                        principal, target_project, request_key=prepare_key,
+                    )
+                    decision = await self.environments.decide_for_session(
+                        principal=principal, workspace=workspace,
+                        requested_project=body.project_id,
+                        use_default_project=use_default_project,
+                        requested=requested_env,
+                    )
             target_key: str = decision.target_key
         else:
             if body.environment is not None or decision is not None:
@@ -399,10 +493,13 @@ class SessionService:
             # 每会话模型选择：显式选择或账号默认冻结进descriptor；无默认且
             # 无选择时保持宿主绑定，错误语义与直连bindings完全一致。
             binding = await gateway.for_create(
-                principal.principal_id, target_key, body.model_selection
+                principal.principal_id,
+                target_key,
+                body.model_selection,
+                reasoning_effort=body.reasoning_effort,
             )
         else:
-            if body.model_selection is not None:
+            if body.model_selection is not None or body.reasoning_effort is not None:
                 raise ServiceError("provider_not_configured", 503)
             binding = self.runs.bindings.get(target_key)
             if binding is None:
@@ -410,31 +507,23 @@ class SessionService:
                     raise ServiceError("provider_not_configured", 503)
                 raise ServiceError("invalid_input", 422)
         binding.assert_current()
-        output = (
-            binding.loop.provider.config.max_output_tokens
-            if isinstance(binding.loop.provider, OpenAICompatibleProvider)
-            else 2048
-        )
-        capacity = binding.settings.request_capacity(binding.loop.provider)
-        configured_bytes = self.settings.context_max_bytes
+        inherited = resolve_session_context_policy(self.settings, binding)
         default_policy = ContextPolicy()
-        configured_trigger = getattr(self.settings, "context_compaction_trigger_tokens", None)
-        trigger_tokens = (
-            configured_trigger
-            if isinstance(configured_trigger, int) and not isinstance(configured_trigger, bool)
-            else default_policy.compaction_trigger_tokens
-        )
-        output_headroom = max(1, default_policy.max_tokens - trigger_tokens)
-        inherited = ContextPolicy(
-            max_bytes=minimum_limit(capacity, configured_bytes),
-            max_messages=self.settings.context_max_messages,
-            compaction_trigger_tokens=trigger_tokens,
-            reserved_output_tokens=max(
-                self.settings.context_reserved_output_tokens or 0,
-                min(output or default_policy.reserved_output_tokens, output_headroom),
-            ),
-        )
         policy = upgrade_to_token_window(body.context_policy) if body.context_policy else inherited
+        if (
+            body.context_policy is not None
+            and policy.max_tokens == default_policy.max_tokens
+            and inherited.max_tokens != default_policy.max_tokens
+        ):
+            policy = policy.model_copy(
+                update={
+                    "max_tokens": inherited.max_tokens,
+                    "compaction_trigger_tokens": min(
+                        policy.compaction_trigger_tokens,
+                        inherited.compaction_trigger_tokens,
+                    ),
+                }
+            )
         if (
             body.context_policy is not None
             and policy.compaction_trigger_tokens == default_policy.compaction_trigger_tokens
@@ -528,6 +617,12 @@ class SessionService:
 
         async def accept() -> TurnView:
             async with self._input_lock:
+                upgrade_target = await self._boundary_target_upgrade(
+                    session_id,
+                    accepted_session.target_key,
+                    accepted_session.owner_id,
+                    selected_binding,
+                )
                 result = await sql.submit(
                     self.store,
                     session_id,
@@ -544,7 +639,8 @@ class SessionService:
                         else None,
                     ),
                     account_mcp_service=getattr(self, "account_mcp", None),
-                    upgrade_target=self._boundary_target_upgrade(selected_binding),
+                    upgrade_target=upgrade_target,
+                    environment_resolver=self.environments,
                 )
                 await self._supersede_inputs(principal, workspace, result)
                 await self._supersede_goal_turns(principal, workspace, result)
@@ -555,29 +651,53 @@ class SessionService:
         # input fence; finish admission/cleanup first and then propagate cancel.
         return await settled(accept())
 
-    async def _gateway_frozen_target(self, session_id: str) -> bool:
-        """会话冻结目标是否带网关标记；公共binding缺失时submit的豁免判据。"""
-        from krim_agent.model_gateway.runtime import frozen_gateway_marker
-
+    async def _read_frozen_target(self, session_id: str) -> dict[str, JsonValue] | None:
         async def read(conn: Any) -> Any:
             row = await sql.session_row(conn, session_id)
             target = row["target"]
             return target if isinstance(target, dict) else None
 
         target = await self.store.work_read(read)
+        return cast(dict[str, JsonValue], target) if isinstance(target, dict) else None
+
+    async def _gateway_frozen_target(self, session_id: str) -> bool:
+        """会话冻结目标是否带网关标记；公共binding缺失时submit的豁免判据。"""
+        from krim_agent.model_gateway.runtime import frozen_gateway_marker
+
+        target = await self._read_frozen_target(session_id)
         return target is not None and frozen_gateway_marker(target) is not None
 
-    def _boundary_target_upgrade(self, binding: RunBinding | None) -> dict[str, JsonValue] | None:
-        """binding当前一致时返回现行目标描述符；否则None保持冻结target。
+    async def _boundary_target_upgrade(
+        self,
+        session_id: str,
+        target_key: str,
+        owner_id: str,
+        binding: RunBinding | None,
+    ) -> dict[str, JsonValue] | None:
+        """新用户消息空闲边界的现行目标描述符；保留每会话自定义模型标记。
 
-        显式新用户消息才到达此处；内部续接走enqueue，不经过本方法。
-        assert_current失败（含工具/绑定身份漂移）即返回None。冻结行与现行
-        描述符的同异、白名单（仅实现摘要漂移）与busy栅栏全部由storage在
-        升级事务内按实时冻结行核对，service不读快照对比，避免读取后漂移。
-        每会话自定义模型的冻结target带网关标记，provider身份与base绑定必然
-        不同，storage按implementation_only_upgrade拒绝候选，冻结行不会
-        被换回base（见tests/core/test_model_gateway_runtime.py冻结测试）。
+        显式新用户消息才到达此处；内部续接走 enqueue，不经过本方法。
+        - 若冻结目标带每会话 model_gateway 标记，按原标记在现行服务端 base 上
+          重建绑定（保留所选模型与版本，同步新工具/提示词/镜像）；重建失败则
+          返回 None，绝不静默退回宿主默认。
+        - 若冻结目标无网关标记，采用当前 target_key 的宿主 binding 描述符。
+        - 事务内再经 boundary_target_upgrade_allowed + busy 栅栏核对。
         """
+        from krim_agent.model_gateway.runtime import frozen_gateway_marker
+
+        frozen = await self._read_frozen_target(session_id)
+        if frozen is not None and frozen_gateway_marker(frozen) is not None:
+            gateway = getattr(self.runs, "model_gateway", None)
+            if gateway is None:
+                return None
+            try:
+                rebuilt = await gateway.for_target(
+                    target_key, frozen, owner_id=owner_id, allow_base_upgrade=True,
+                )
+                rebuilt.assert_current()
+            except ServiceError:
+                return None
+            return cast(dict[str, JsonValue], parse_json(rebuilt.descriptor_json))
         if binding is None:
             return None
         try:

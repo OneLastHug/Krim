@@ -54,6 +54,10 @@ export interface ObsConfiguration {
   model: string | null;
   reasoning_effort: string | null;
   thinking: string | null;
+  gateway_id?: string | null;
+  gateway_revision?: number | null;
+  wire_api?: string | null;
+  execution_environment?: string | null;
   endpoint_fingerprint: string | null;
   prompt_fingerprint: string | null;
   limits_fingerprint: string | null;
@@ -95,11 +99,15 @@ function parseConfiguration(raw: unknown): ObsConfiguration | null {
   if (raw === null) return null;
   const value = object(raw);
   const fields = ["key", "version", "provider_behavior_version", "provider_implementation_digest", "model", "reasoning_effort", "thinking", "endpoint_fingerprint", "prompt_fingerprint", "limits_fingerprint", "max_output_tokens"] as const;
-  if (Object.keys(value).length !== fields.length || !fields.every(field => field in value)) throw new Error("运行配置结构无效");
-  const textOrNull = (field: typeof fields[number]) => value[field] === null || idText(value[field], 256);
+  const optionalFields = ["gateway_id", "gateway_revision", "wire_api", "execution_environment"] as const;
+  const allowed = new Set<string>([...fields, ...optionalFields]);
+  if (!fields.every(field => field in value) || Object.keys(value).some(key => !allowed.has(key))) throw new Error("运行配置结构无效");
+  const textOrNull = (field: string) => value[field] === undefined || value[field] === null || idText(value[field], 256);
   if (!textOrNull("key") || !textOrNull("version")
     || !textOrNull("provider_behavior_version") || !textOrNull("provider_implementation_digest")
     || !textOrNull("model") || !textOrNull("reasoning_effort") || !textOrNull("thinking")
+    || !textOrNull("gateway_id") || !textOrNull("wire_api") || !textOrNull("execution_environment")
+    || (value.gateway_revision !== undefined && value.gateway_revision !== null && !nonNegativeInt(value.gateway_revision))
     || !textOrNull("endpoint_fingerprint") || !textOrNull("prompt_fingerprint") || !textOrNull("limits_fingerprint")
     || (value.max_output_tokens !== null && !nonNegativeInt(value.max_output_tokens))) throw new Error("运行配置字段无效");
   return value as unknown as ObsConfiguration;
@@ -295,6 +303,8 @@ export interface ObsToolRecord {
   status: "ok" | "denied" | "failed" | "cancelled" | "unknown";
   code: string | null;
   decision: string | null;
+  failure_origin?: string | null;
+  failure_disposition?: string | null;
   executor_started: boolean | null;
   result_available: boolean | null;
   /** 真实读取来源（仅 snapshot.work 的 workspace/artifact 成功读取）：历史 revision、路径与字节范围，无正文。 */
@@ -303,6 +313,8 @@ export interface ObsToolRecord {
   ended_at: number | null;
   duration_ms: number | null;
   duration_source: "mono" | "wall_clock" | null;
+  approval_wait_ms?: number | null;
+  exec_ms?: number | null;
 }
 
 export interface ObsCompactionRecord {
@@ -356,6 +368,7 @@ export interface ObsTurnObservations {
   usage: { totals: ObsUsage | null; usage_complete: boolean; steps_with_usage: number; steps_missing_usage: number };
   cost: null;
   cost_status: string;
+  diagnostics?: Record<string, unknown> | null;
 }
 
 export interface ObservationsIndexItem {
@@ -525,6 +538,7 @@ function parseRequestRecord(raw: unknown): ObsRequestRecord {
 }
 
 const toolFields = ["id", "call_id", "provider_call_id", "step_index", "name", "status", "code", "decision", "executor_started", "result_available", "source", "started_at", "ended_at", "duration_ms", "duration_source"] as const;
+const toolOptionalFields = ["failure_origin", "failure_disposition", "approval_wait_ms", "exec_ms"] as const;
 const toolStatuses = ["ok", "denied", "failed", "cancelled", "unknown"];
 
 function parseToolSource(raw: unknown): ObsToolRecord["source"] {
@@ -542,17 +556,22 @@ function parseToolSource(raw: unknown): ObsToolRecord["source"] {
 
 function parseToolRecord(raw: unknown): ObsToolRecord {
   const value = object(raw);
-  if (toolFields.some(field => !(field in value)) || Object.keys(value).length !== toolFields.length) {
+  const allowed = new Set<string>([...toolFields, ...toolOptionalFields]);
+  if (toolFields.some(field => !(field in value)) || Object.keys(value).some(key => !allowed.has(key))) {
     throw new Error("工具对象结构无效");
   }
   if (!idText(value.id) || !idText(value.call_id) || !optionalIdText(value.provider_call_id)
     || !integerOrNull(value.step_index)
     || (value.name !== null && !idText(value.name, 128)) || !toolStatuses.includes(String(value.status))
     || (value.code !== null && !idText(value.code, 64)) || (value.decision !== null && !idText(value.decision, 64))
+    || (value.failure_origin !== undefined && value.failure_origin !== null && !idText(value.failure_origin, 64))
+    || (value.failure_disposition !== undefined && value.failure_disposition !== null && !idText(value.failure_disposition, 64))
     || (value.executor_started !== null && typeof value.executor_started !== "boolean")
     || (value.result_available !== null && typeof value.result_available !== "boolean")
     || !timeValue(value.started_at) || (value.ended_at !== null && !timeValue(value.ended_at))
-    || !durationMsOrNull(value.duration_ms) || ![null, "mono", "wall_clock"].includes(value.duration_source as string | null)) {
+    || !durationMsOrNull(value.duration_ms) || ![null, "mono", "wall_clock"].includes(value.duration_source as string | null)
+    || (value.approval_wait_ms !== undefined && !durationMsOrNull(value.approval_wait_ms))
+    || (value.exec_ms !== undefined && !durationMsOrNull(value.exec_ms))) {
     throw new Error("工具对象数值无效");
   }
   return { ...(value as unknown as ObsToolRecord), source: parseToolSource(value.source) };
@@ -598,10 +617,12 @@ function parseCoverage(raw: unknown): ObsCoverage {
 }
 
 const detailFields = ["session_id", "turn_id", "run", "trace", "configuration", "requests", "tools", "compactions", "coverage", "usage", "cost", "cost_status"] as const;
+const detailOptionalFields = ["diagnostics"] as const;
 
 export function parseTurnObservations(raw: unknown, item: Pick<ObservationsIndexItem, "session_id" | "turn_id"> & Partial<Pick<ObservationsIndexItem, "run_id" | "trace_id">>): ObsTurnObservations {
   const value = object(raw);
-  if (detailFields.some(field => !(field in value)) || Object.keys(value).length !== detailFields.length) {
+  const allowedDetail = new Set<string>([...detailFields, ...detailOptionalFields]);
+  if (detailFields.some(field => !(field in value)) || Object.keys(value).some(key => !allowedDetail.has(key))) {
     throw new Error("观测详情结构无效");
   }
   if (value.session_id !== item.session_id || value.turn_id !== item.turn_id) throw new Error("观测详情来源不匹配");
@@ -652,6 +673,7 @@ export function parseTurnObservations(raw: unknown, item: Pick<ObservationsIndex
     usage: { totals, usage_complete: usage.usage_complete as boolean, steps_with_usage: usage.steps_with_usage as number, steps_missing_usage: usage.steps_missing_usage as number },
     cost: null,
     cost_status: value.cost_status as string,
+    ...("diagnostics" in value ? { diagnostics: value.diagnostics === null ? null : object(value.diagnostics) } : {}),
   };
 }
 

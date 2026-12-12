@@ -15,7 +15,7 @@ from krim_agent.contracts import StrictModel
 class CollaborationConfiguration(StrictModel):
     enabled: bool = True
     channels_enabled: bool = False
-    default_work_mode: RequestedWorkMode = "auto"
+    default_work_mode: RequestedWorkMode = "adaptive"
     max_active_deliveries: int = Field(default=8, ge=1)
     delivery_lease_seconds: float = Field(default=30.0, gt=0, le=300)
     max_message_bytes: int = Field(default=262144, ge=256)

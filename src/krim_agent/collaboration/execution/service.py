@@ -64,11 +64,33 @@ class ExecutionService(WorkspaceConsumerMixin, WorkModeLifecycleMixin, BindingMi
         self.lease_seconds = collaboration.configuration.delivery_lease_seconds
         self.tasks: dict[str, asyncio.Task[None]] = {}
         self._run_wakes: dict[str, asyncio.Event] = {}
+        self._non_peer_runs: set[str] = set()
         self._worker: asyncio.Task[None] | None = None
         self._tick = asyncio.Lock()
         self._lifecycle = asyncio.Lock()
         self._close_task: asyncio.Task[None] | None = None
         self.wake = asyncio.Event()
+
+    async def is_peer_run(self, run_id: str) -> bool:
+        """Fast check whether a run belongs to collaboration peer execution (C-P5).
+
+        Non-collaboration solo runs are cached in memory after a single check so
+        per-step host_boundary/resume hooks avoid repeated SQLite queries.
+        """
+        if run_id in self._non_peer_runs:
+            return False
+        if run_id in self._run_wakes:
+            return True
+
+        async def read(conn: AsyncConnection) -> bool:
+            return await self._execution_for_run(conn, run_id) is not None
+
+        matched = await self.store.work_read(read)
+        if not matched:
+            if len(self._non_peer_runs) >= 512:
+                self._non_peer_runs.clear()
+            self._non_peer_runs.add(run_id)
+        return matched
 
     async def start(self) -> None:
         async with self._lifecycle:
@@ -84,7 +106,9 @@ class ExecutionService(WorkspaceConsumerMixin, WorkModeLifecycleMixin, BindingMi
         while not self.closed:
             self.wake.clear()
             try:
-                await self.run_once()
+                # Drain queued deliveries immediately for instant multi-agent fan-out (C-P1).
+                while not self.closed and await self.run_once():
+                    pass
             except asyncio.CancelledError:
                 raise
             except Exception as error:
@@ -92,7 +116,7 @@ class ExecutionService(WorkspaceConsumerMixin, WorkModeLifecycleMixin, BindingMi
                 logger.error("Peer dispatch failed: code=%s type=%s", self.failure,
                              type(error).__name__)
             try:
-                await asyncio.wait_for(self.wake.wait(), timeout=0.1)
+                await asyncio.wait_for(self.wake.wait(), timeout=2.0)
             except TimeoutError:
                 pass
 
@@ -105,14 +129,15 @@ class ExecutionService(WorkspaceConsumerMixin, WorkModeLifecycleMixin, BindingMi
             # Waiting on the same thread/project does not consume an execution
             # slot. The transaction in bind() enforces the durable active limit.
             claim = await self.deliveries.claim(
-                self.worker_id, now=time.time(), lease_seconds=self.lease_seconds,
+                self.worker_id,
+                now=time.time(),
+                lease_seconds=self.lease_seconds,
+                exclude_delivery_ids=set(self.tasks),
             )
             if claim is None:
                 return False
             identity = claim.delivery.id
             if identity in self.tasks:
-                # A live supervisor whose lease expired must not be replaced by
-                # a second producer. The new epoch fences it until reconciliation.
                 return False
             task = asyncio.create_task(self._supervise(claim), name="krim-peer-" + identity)
             self.tasks[identity] = task
@@ -285,7 +310,7 @@ class ExecutionService(WorkspaceConsumerMixin, WorkModeLifecycleMixin, BindingMi
                         claim = await self._refresh_binding_claim(claim)
                         launch = advanced
                         continue
-                    if turn.status == "completed":
+                    if turn.status == "completed" and await self._wants_consumer_phase(claim):
                         from .consumer_binding import bind_workspace_consumer
 
                         try:
@@ -308,20 +333,64 @@ class ExecutionService(WorkspaceConsumerMixin, WorkModeLifecycleMixin, BindingMi
         except ServiceError as error:
             if error.code in {"permission_denied", "unauthorized", "revision_conflict",
                               "not_found", "cancelled", "closed", "target_binding_changed",
-                              "context_binding_changed", "project_readonly",
-                              "workspace_unavailable", "environment_binding_changed",
-                              "environment_not_configured", "environment_not_prepared",
-                              "environment_not_ready", "environment_project_not_ready"}:
+                              "context_binding_changed"}:
                 if await self._fence_delivery(claim.delivery.id, error.code, claim=claim):
                     await self._cancel_execution(claim.delivery.id)
                 return
-            if launch is None:
-                await self.deliveries.finish(claim, "failed", code=error.code)
-                return
-            raise
+            if error.code == "storage_unavailable":
+                raise
+            # Converge deterministic / environment / post-launch failures into
+            # terminal `failed` instead of looping every 30s lease expiry (C-B1, C-B7).
+            await self._fail_delivery(claim, error.code)
+            return
+        except Exception as error:
+            logger.error(
+                "Peer delivery supervisor crashed: delivery=%s type=%s",
+                claim.delivery.id,
+                type(error).__name__,
+            )
+            await self._fail_delivery(claim, "execution_error")
+            return
         finally:
             if bound_run_id is not None and self._run_wakes.get(bound_run_id) is wake:
                 del self._run_wakes[bound_run_id]
+
+    async def _wants_consumer_phase(self, claim: DeliveryClaim) -> bool:
+        """Adaptive mode stays single-Session (no Phase 2); legacy auto/isolated retains it."""
+        if getattr(self.collaboration.configuration, "default_work_mode", "auto") != "adaptive":
+            return True
+
+        async def read(conn: AsyncConnection) -> bool:
+            selection = await self._workspace_lifecycle().selection(
+                conn,
+                claim.delivery.grant,
+                claim.delivery.conversation_id,
+                claim.delivery.target.agent_id,
+            )
+            return selection is not None and selection.request.mode == "auto"
+
+        return await self.store.work_read(read)
+
+    async def _fail_delivery(self, claim: DeliveryClaim, code: str) -> None:
+        try:
+            await self.deliveries.finish(claim, "failed", code=code)
+        except ServiceError:
+            await self._fence_delivery(claim.delivery.id, code, claim=claim)
+        try:
+            async def mark(conn: AsyncConnection) -> bool:
+                await conn.execute(
+                    update(executions)
+                    .where(
+                        executions.c.delivery_id == claim.delivery.id,
+                        executions.c.status == "active",
+                    )
+                    .values(status="failed")
+                )
+                return True
+
+            await self.store.work_write(mark, lambda: asyncio.sleep(0, result=None))
+        except Exception:
+            pass
 
     async def _advance_work_mode(self, claim: DeliveryClaim, turn: Any) -> Any:
         from krim_agent.storage.collaboration_execution_models import execution_continuations
@@ -416,11 +485,23 @@ class ExecutionService(WorkspaceConsumerMixin, WorkModeLifecycleMixin, BindingMi
                 status, code = "failed", "work_mode_selection_required"
         reply_id = None
         if status == "completed" and turn.run_id is not None:
+            # Skip duplicate auto-reply if the agent already posted a reply via collab_send (C-B10).
+            already_posted = await self._run_already_published(
+                turn.run_id,
+                claim.delivery.conversation_id,
+                claim.delivery.topic_id,
+                addressed_message_id=claim.delivery.message_id,
+            )
             snapshot = await self.store.snapshot(turn.run_id)
             transcript = builder.transcript(snapshot)
             text = next((item.content for item in reversed(transcript)
                          if item.role == "assistant" and not item.tool_calls), "")
-            if text.strip():
+            if text.strip() and not already_posted:
+                if len(text) > 260_000:
+                    text = text[:259_960] + "\n\n...(回复超出长度上限已截断)"
+                if claim.expires_at - time.time() < 10.0:
+                    claim = await self.deliveries.renew(claim, lease_seconds=self.lease_seconds)
+                    await self._save_claim(claim)
                 current = asyncio.current_task()
                 if current is None:
                     raise ServiceError("permission_denied", 403)
@@ -445,6 +526,12 @@ class ExecutionService(WorkspaceConsumerMixin, WorkModeLifecycleMixin, BindingMi
                 finally:
                     permit.active = False
                     _COMPLETION.reset(token)
+        if claim.expires_at - time.time() < 5.0:
+            try:
+                claim = await self.deliveries.renew(claim, lease_seconds=self.lease_seconds)
+                await self._save_claim(claim)
+            except ServiceError:
+                pass
         await self.deliveries.finish(claim, status, code=code, reply_message_id=reply_id)
 
         async def save(conn: AsyncConnection) -> bool:
@@ -534,7 +621,59 @@ class ExecutionService(WorkspaceConsumerMixin, WorkModeLifecycleMixin, BindingMi
         for identity in await self.store.work_read(read):
             await self._cancel_execution(identity)
 
+    async def _run_already_published(
+        self,
+        run_id: str,
+        conversation_id: str,
+        topic_id: str | None,
+        *,
+        addressed_message_id: str | None = None,
+    ) -> bool:
+        from krim_agent.storage.collaboration_execution_models import execution_publications
+
+        async def read(conn: AsyncConnection) -> bool:
+            rows = (
+                await conn.execute(
+                    select(execution_publications.c.request).where(
+                        execution_publications.c.run_id == run_id,
+                    ).limit(20)
+                )
+            ).scalars().all()
+            for req in rows:
+                if not isinstance(req, dict):
+                    continue
+                if (
+                    req.get("conversation_id") != conversation_id
+                    or req.get("topic_id") != topic_id
+                ):
+                    continue
+                audience = req.get("audience")
+                kind = audience.get("kind") if isinstance(audience, dict) else None
+                if kind in {None, "none", "all"} or (
+                    addressed_message_id is not None
+                    and req.get("reply_to") == addressed_message_id
+                ):
+                    return True
+            return False
+
+        return await self.store.work_read(read)
+
     async def _reconcile_terminals(self) -> None:
+        async def has_pending(conn: AsyncConnection) -> bool:
+            found = await conn.scalar(
+                select(executions.c.delivery_id)
+                .join(collab_deliveries, executions.c.delivery_id == collab_deliveries.c.id)
+                .where(
+                    executions.c.status == "active",
+                    collab_deliveries.c.status.in_(("completed", "failed")),
+                )
+                .limit(1)
+            )
+            return found is not None
+
+        if not await self.store.work_read(has_pending):
+            return
+
         async def reconcile(conn: AsyncConnection) -> bool:
             rows = (await conn.execute(select(
                 executions.c.delivery_id, collab_deliveries.c.status,

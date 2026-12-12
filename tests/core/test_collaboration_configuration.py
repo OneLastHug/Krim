@@ -24,9 +24,10 @@ def test_default_config_enables_local_collaboration_but_not_channels(tmp_path: P
     assert loaded.collaboration == CollaborationConfiguration()
     assert loaded.collaboration.enabled is True
     assert loaded.collaboration.channels_enabled is False
-    assert loaded.collaboration.default_work_mode == "auto"
+    assert loaded.collaboration.default_work_mode == "adaptive"
     assert loaded.snapshot["collaboration"] == loaded.collaboration.model_dump(mode="json")
-    assert loaded.subagents.enabled is False
+    assert loaded.subagents.enabled is True
+    assert set(loaded.subagents.profiles) == {"explorer", "worker"}
 
 
 def test_peer_switches_do_not_change_subagent_profiles_or_model_config(tmp_path: Path) -> None:
@@ -38,13 +39,16 @@ collaboration:
   max_active_deliveries: 3
   delivery_lease_seconds: 45.0
 """)
+    baseline = load_configuration(
+        config_file(tmp_path / "base.yaml", "schema_version: 1\n"), environment={},
+    )
     loaded = load_configuration(path, environment={})
     assert loaded.collaboration.enabled
     assert loaded.collaboration.channels_enabled
     assert loaded.collaboration.max_active_deliveries == 3
     assert loaded.collaboration.delivery_lease_seconds == 45.0
     assert loaded.model is None
-    assert not loaded.subagents.enabled
+    assert loaded.subagents == baseline.subagents
     assert "api_key" not in json.dumps(loaded.snapshot["collaboration"])
 
 

@@ -13,7 +13,7 @@ from functools import lru_cache
 from typing import TYPE_CHECKING, Any, cast
 
 from pydantic import JsonValue
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from krim_agent.contracts import ServiceError, fingerprint, parse_json
@@ -317,6 +317,95 @@ class ExecutionEnvironmentResolver:
             if access.revision != body["project_access_revision"]:
                 raise ServiceError("environment_binding_changed", 409)
         return decision
+
+    async def refresh_runtime_snapshot_in_transaction(
+        self,
+        conn: AsyncConnection,
+        principal: PrincipalContext,
+        session_id: str,
+        target: dict[str, JsonValue],
+    ) -> None:
+        """新用户空闲 turn 升级 target 时同步刷新运行时环境指纹。
+
+        仅刷新 ``decision.identity.runtime`` 与 ``target_fingerprint``；项目归属、
+        执行模式（sandbox/development）、偏好版本、容器 generation 及 ACL 全部保持
+        严格一致，任何跨模式/跨项目/权限变更均不刷新，仍由 check_session 拒绝。
+        """
+        if self.store.schema_version < 26:
+            return
+        saved = session_execution_environments
+        row = (
+            await conn.execute(
+                select(
+                    saved.c.snapshot,
+                    saved.c.fingerprint,
+                    sessions.c.owner_id,
+                    sessions.c.target_key,
+                )
+                .select_from(saved.join(sessions, sessions.c.id == saved.c.session_id))
+                .where(saved.c.session_id == session_id)
+            )
+        ).mappings().first()
+        if row is None:
+            return
+        body = row["snapshot"]
+        if not isinstance(body, dict) or fingerprint(body) != row["fingerprint"]:
+            return
+        if row["owner_id"] != principal.principal_id:
+            return
+        old = EnvironmentDecision.model_validate(body["decision"])
+        if old.target_key != row["target_key"]:
+            return
+        try:
+            if old.identity.get("discussion_only") is True:
+                if old.project_id is None or old.unavailable is None:
+                    return
+                live = await self.discussion_in_transaction(
+                    conn,
+                    principal=principal,
+                    project_id=old.project_id,
+                    requested=old.requested,
+                    unavailable=old.unavailable,
+                )
+            else:
+                live = await self.decide_in_transaction(
+                    conn,
+                    principal=principal,
+                    project_id=old.project_id,
+                    requested=old.requested,
+                )
+        except ServiceError:
+            return
+        if (
+            live.kind != old.kind
+            or live.target_key != old.target_key
+            or live.mode != old.mode
+            or live.selection_source != old.selection_source
+            or live.project_id != old.project_id
+            or live.requested != old.requested
+            or live.revision != old.revision
+            or live.unavailable != old.unavailable
+        ):
+            return
+        old_non_runtime = {k: v for k, v in old.identity.items() if k != "runtime"}
+        live_non_runtime = {k: v for k, v in live.identity.items() if k != "runtime"}
+        if old_non_runtime != live_non_runtime:
+            return
+        updated_decision = old.model_copy(
+            update={"identity": {**old.identity, "runtime": live.identity.get("runtime")}}
+        )
+        refreshed = {
+            **body,
+            "decision": updated_decision.model_dump(mode="json"),
+            "target_fingerprint": runtime_target_fingerprint(target),
+        }
+        if refreshed == body:
+            return
+        await conn.execute(
+            update(saved)
+            .where(saved.c.session_id == session_id)
+            .values(snapshot=refreshed, fingerprint=fingerprint(refreshed))
+        )
 
     async def check_scope_in_transaction(
         self, conn: AsyncConnection, scope: SessionToolScope,

@@ -54,6 +54,8 @@ class ModelConfiguration(StrictModel):
     wire_api: str = "chat_completions"
     api_key: SecretReference | None = None
     max_output_tokens: int | None = Field(default=None, ge=1)
+    context_window_tokens: int | None = Field(default=None, ge=1024)
+    compaction_trigger_tokens: int | None = Field(default=None, ge=512)
     reasoning_effort: str | None = None
     thinking: str | None = None
     connect_timeout_seconds: float | None = Field(default=10.0, gt=0)
@@ -97,13 +99,17 @@ class ExecutionConfiguration(StrictModel):
     session_queue_timeout: float | None = Field(default=None, gt=0)
     context_max_bytes: int | None = Field(default=None, ge=256)
     context_max_messages: int | None = Field(default=None, ge=2)
+    context_window_tokens: int | None = Field(default=272_000, ge=1024)
     context_reserved_output_tokens: int | None = Field(default=None, ge=1)
-    context_compaction_trigger_tokens: int | None = Field(default=120_000, ge=1)
+    context_compaction_trigger_tokens: int | None = Field(default=None, ge=1)
     context_pruning_enabled: bool = True
     context_pruning_keep_steps: int = Field(default=4, ge=0, le=32)
     context_pruning_min_bytes: int = Field(default=2048, ge=256)
     context_counter: str = "approx-utf8/1"
     history_compaction: bool = True
+    auto_prepare_development: bool | None = None
+    default_standard_dependencies: bool | None = None
+    slim_core_tools: bool | None = None
     goal_continuation: GoalContinuationConfiguration = Field(
         default_factory=GoalContinuationConfiguration
     )
@@ -262,6 +268,7 @@ class ConfigurationError(ServiceError):
 
 class _RootConfiguration(StrictModel):
     schema_version: int = Field(default=1, ge=1, le=1)
+    deployment_mode: Literal["standalone", "multi_tenant"] = "standalone"
     model: ModelConfiguration | None = None
     execution: ExecutionConfiguration = Field(default_factory=ExecutionConfiguration)
     environment: EnvironmentConfiguration = Field(default_factory=EnvironmentConfiguration)
@@ -630,6 +637,32 @@ def load_configuration(
         access_key = _resolve_secret(root.access.api_key, environment) or SecretStr("")
         tools = _parse_tools(root.tools, environment)
         execution = root.execution
+        standalone_preset = root.deployment_mode == "standalone"
+        auto_prepare_development = (
+            execution.auto_prepare_development
+            if execution.auto_prepare_development is not None
+            else standalone_preset
+        )
+        default_standard_dependencies = (
+            execution.default_standard_dependencies
+            if execution.default_standard_dependencies is not None
+            else standalone_preset
+        )
+        slim_core_tools = (
+            execution.slim_core_tools
+            if execution.slim_core_tools is not None
+            else standalone_preset
+        )
+        raw_subagents = raw.get("subagents") if isinstance(raw.get("subagents"), dict) else {}
+        effective_subagents = root.subagents
+        if standalone_preset:
+            from krim_agent.subagents.configuration import standalone_default_subagents
+
+            effective_subagents = standalone_default_subagents(
+                root.subagents,
+                explicit_enabled="enabled" in raw_subagents,
+                explicit_profiles=bool(raw_subagents.get("profiles")),
+            )
         settings = Settings(
             database=root.storage.database,
             provider="http",
@@ -660,6 +693,7 @@ def load_configuration(
             session_queue_timeout=execution.session_queue_timeout,
             context_max_bytes=execution.context_max_bytes,
             context_max_messages=execution.context_max_messages,
+            context_window_tokens=execution.context_window_tokens,
             context_reserved_output_tokens=execution.context_reserved_output_tokens,
             context_compaction_trigger_tokens=execution.context_compaction_trigger_tokens,
             context_pruning_enabled=execution.context_pruning_enabled,
@@ -668,6 +702,10 @@ def load_configuration(
             context_counter=execution.context_counter,
             history_compaction=execution.history_compaction,
             development_history_compaction=execution.history_compaction,
+            deployment_mode=root.deployment_mode,
+            auto_prepare_development=auto_prepare_development,
+            default_standard_dependencies=default_standard_dependencies,
+            slim_core_tools=slim_core_tools,
         )
 
         observability_pricing: PricingTable | None = None
@@ -702,9 +740,10 @@ def load_configuration(
         # also preserves exactly the explicit references used by the snapshot.
         snapshot = {
             "schema_version": root.schema_version,
+            "deployment_mode": root.deployment_mode,
             "model": root.model.model_dump(mode="json") if root.model is not None else None,
             "models": {name: route.model_dump(mode="json") for name, route in root.models.items()},
-            "subagents": root.subagents.model_dump(mode="json"),
+            "subagents": effective_subagents.model_dump(mode="json"),
             "collaboration": root.collaboration.model_dump(mode="json"),
             "execution": execution.model_dump(mode="json"),
             "environment": {
@@ -744,7 +783,7 @@ def load_configuration(
             snapshot=snapshot,
             legacy_environment_variables=legacy,
             models=models,
-            subagents=root.subagents,
+            subagents=effective_subagents,
             collaboration=root.collaboration,
             observability=observability_config,
         )

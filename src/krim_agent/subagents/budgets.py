@@ -298,10 +298,79 @@ class RequestBudgets:
 
         return await self._submit(operation, confirm)
 
+    async def reset_for_turn(
+        self, tree_id: str, limit: int | None, initial_spent: int = 0
+    ) -> dict[str, Any]:
+        """Reset tree-level request budget when a new user turn binds the tree."""
+        _check_limit(limit)
+        _check_count(initial_spent)
+        now = time.time()
+
+        async def operation(conn: AsyncConnection) -> dict[str, Any]:
+            await _tree_exists(conn, tree_id)
+            row = await _budget_opt(conn, tree_id)
+            if row is None:
+                await conn.execute(
+                    insert(subagent_budgets).values(
+                        tree_id=tree_id,
+                        request_limit=limit,
+                        spent=initial_spent,
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+            else:
+                await conn.execute(
+                    update(subagent_budgets)
+                    .where(subagent_budgets.c.tree_id == tree_id)
+                    .values(request_limit=limit, spent=initial_spent, updated_at=now)
+                )
+                await conn.execute(
+                    update(subagent_budget_leases)
+                    .where(
+                        subagent_budget_leases.c.tree_id == tree_id,
+                        subagent_budget_leases.c.status == LEASE_ACTIVE,
+                    )
+                    .values(status=LEASE_RELEASED, released_at=now)
+                )
+            fresh = await _budget(conn, tree_id)
+            sums = await _grant_sums(conn, tree_id)
+            return {
+                "tree_id": fresh["tree_id"],
+                "limit": fresh["request_limit"],
+                "spent": fresh["spent"],
+                "remaining": _tree_remaining(fresh, sums),
+                "created": row is None,
+            }
+
+        async def confirm() -> dict[str, Any] | None:
+            async def read(conn: AsyncConnection) -> Any:
+                row = await _budget_opt(conn, tree_id)
+                if row is None:
+                    return None
+                sums = await _grant_sums(conn, tree_id)
+                return {
+                    "tree_id": row["tree_id"],
+                    "limit": row["request_limit"],
+                    "spent": row["spent"],
+                    "remaining": _tree_remaining(row, sums),
+                    "created": False,
+                }
+
+            return await self._query(read)
+
+        return await self._submit(operation, confirm)
+
     # ---------- 租约划拨 ----------
 
     async def reserve(
-        self, tree_id: str, key: str, requested: int | None, parent_key: str | None = None
+        self,
+        tree_id: str,
+        key: str,
+        requested: int | None,
+        parent_key: str | None = None,
+        *,
+        shared_pool: bool = False,
     ) -> dict[str, Any]:
         """预留子租约；返回 {'key','limit','remaining',...}。
 
@@ -340,7 +409,16 @@ class RequestBudgets:
                 pool = _tree_remaining(budget, sums)
             else:
                 pool = _lease_remaining(parent, sums)
-            if pool is not None:
+            if shared_pool:
+                if budget["request_limit"] is not None:
+                    tree_left = int(budget["request_limit"]) - int(budget["spent"])
+                    if tree_left < 1:
+                        raise _capacity(
+                            ids,
+                            f"树总预算已用尽（剩余 {tree_left}）；结束运行或提高上限",
+                        )
+                grant = requested
+            elif pool is not None:
                 grant = requested if requested is not None else _default_grant(pool, ids)
                 if grant > pool:
                     raise _capacity(
@@ -419,6 +497,9 @@ class RequestBudgets:
                         ids | {"lease_key": lease_key}, "预算租约已释放；不得再计费"
                     )
                 pool = _lease_remaining(lease, await _grant_sums(conn, tree_id))
+                if budget["request_limit"] is not None:
+                    tree_left = int(budget["request_limit"]) - int(budget["spent"])
+                    pool = tree_left if pool is None else min(pool, tree_left)
             if pool is not None and pool < 1:
                 raise _step_limit(
                     ids,

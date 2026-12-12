@@ -157,7 +157,8 @@ if os.path.lexists(target):
     sys.exit(0)
 if head:
     done = subprocess.run(
-        ["git", "worktree", "add", "--detach", target, head],
+        ["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+         "worktree", "add", "--detach", target, head],
         capture_output=True, text=True, timeout=40,
     )
     if done.returncode == 0:
@@ -167,28 +168,88 @@ if mode == "copy":
 copied = 0
 skipped = 0
 truncated = False
-for root, dirs, files in os.walk("."):
-    dirs[:] = [d for d in dirs if d not in skip]
-    for name in files:
-        src = os.path.join(root, name)
-        rel = os.path.relpath(src, ".")
-        if copied >= max_files:
-            truncated = True
-            break
-        dst = os.path.join(target, rel)
-        try:
-            if os.path.getsize(src) > max_file_bytes:
-                skipped += 1
+if mode == "worktree":
+    # Worktree already checked out all clean tracked files regardless of repo
+    # size; only overlay uncommitted/untracked/deleted working-tree changes.
+    status_done = subprocess.run(
+        ["git", "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-z",
+         "--untracked-files=all", "--ignore-submodules=none"],
+        capture_output=True, timeout=40,
+    )
+    if status_done.returncode == 0:
+        records = status_done.stdout.split(b"\\0")
+        idx = 0
+        while idx < len(records) and records[idx]:
+            rec = records[idx]
+            idx += 1
+            if len(rec) < 4 or rec[2:3] != b" ":
                 continue
-            parent = os.path.dirname(dst)
-            if parent:
-                os.makedirs(parent, exist_ok=True)
-            shutil.copyfile(src, dst)
-            copied += 1
-        except OSError:
-            skipped += 1
-    if truncated:
-        break
+            flags = rec[:2].decode("ascii", "replace")
+            rel = rec[3:].decode("utf-8", "surrogateescape")
+            if flags[0] in {"R", "C"} and idx < len(records):
+                old_rel = records[idx].decode("utf-8", "surrogateescape")
+                idx += 1
+                old_dst = os.path.join(target, old_rel)
+                if (
+                    not any(part in skip for part in old_rel.split("/"))
+                    and os.path.lexists(old_dst)
+                ):
+                    try:
+                        os.unlink(old_dst)
+                    except OSError:
+                        pass
+            if any(part in skip for part in rel.split("/")):
+                continue
+            src = os.path.join(".", rel)
+            dst = os.path.join(target, rel)
+            if not os.path.lexists(src):
+                if os.path.lexists(dst):
+                    try:
+                        os.unlink(dst)
+                    except OSError:
+                        skipped += 1
+                continue
+            if os.path.isdir(src) and not os.path.islink(src):
+                continue
+            if copied >= max_files:
+                truncated = True
+                break
+            try:
+                if os.path.getsize(src) > max_file_bytes:
+                    skipped += 1
+                    continue
+                parent = os.path.dirname(dst)
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
+                shutil.copyfile(src, dst)
+                copied += 1
+            except OSError:
+                skipped += 1
+    else:
+        skipped += 1
+else:
+    for root, dirs, files in os.walk("."):
+        dirs[:] = [d for d in dirs if d not in skip]
+        for name in files:
+            src = os.path.join(root, name)
+            rel = os.path.relpath(src, ".")
+            if copied >= max_files:
+                truncated = True
+                break
+            dst = os.path.join(target, rel)
+            try:
+                if os.path.getsize(src) > max_file_bytes:
+                    skipped += 1
+                    continue
+                parent = os.path.dirname(dst)
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
+                shutil.copyfile(src, dst)
+                copied += 1
+            except OSError:
+                skipped += 1
+        if truncated:
+            break
 manifest = {
     "mode": mode, "head": head, "copied": copied,
     "skipped": skipped, "truncated": truncated,
@@ -197,6 +258,13 @@ if not truncated and skipped == 0:
     with open(marker + ".tmp", "x") as destination:
         json.dump({**manifest, "directory": target, "version": 1}, destination)
     os.replace(marker + ".tmp", marker)
+else:
+    if mode == "worktree":
+        subprocess.run(
+            ["git", "-c", "core.fsmonitor=false", "worktree", "remove", "--force", target],
+            capture_output=True, timeout=20,
+        )
+    shutil.rmtree(target, ignore_errors=True)
 print(json.dumps(manifest))
 """
 

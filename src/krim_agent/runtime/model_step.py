@@ -78,6 +78,7 @@ class ModelStep:
                  request_slot: Callable[[int], AbstractAsyncContextManager[None]] | None = None,
                  stream_check: Callable[[], None] | None = None,
                  authorize_request: Callable[[], Awaitable[None]] | None = None,
+                 wind_down_final_step: bool = False,
                  ) -> None:
         self.provider, self.emit, self.check = provider, emit, check
         self.stream_check = stream_check if stream_check is not None else check
@@ -85,6 +86,7 @@ class ModelStep:
         self.request_slot = request_slot
         self.authorize_request = authorize_request
         self.max_steps, self.max_output = max_steps, max_output
+        self.wind_down_final_step = wind_down_final_step
         self.deadline, self.workspace = deadline, workspace
         self.execution_budget = execution_budget
         self.index = self.output_bytes = 0
@@ -109,16 +111,26 @@ class ModelStep:
             limits.append(provider_cap)
         # None means this request admits the full returned batch; only configured
         # limits narrow it, and none are folded into a default ceiling.
-        max_this_step = 0 if purpose == "summary" else min(limits) if limits else None
+        # Subagents with a finite step budget wind down gracefully on their
+        # final step by disabling tools and asking for a structured report.
+        wind_down = (
+            self.wind_down_final_step
+            and purpose == "task"
+            and self.max_steps is not None
+            and self.max_steps >= 2
+            and remaining_steps == 1
+        )
+        max_this_step = (
+            0 if (purpose == "summary" or wind_down) else min(limits) if limits else None
+        )
         return ModelRequestBudget(
             remaining_steps=remaining_steps,
             remaining_tool_calls=remaining_tools,
             max_tool_calls_this_step=max_this_step,
         )
 
-    @staticmethod
     def with_budget_prompt(
-        messages: list[Message], budget: ModelRequestBudget
+        self, messages: list[Message], budget: ModelRequestBudget
     ) -> list[Message]:
         result = list(messages)
         prompt = _BUDGET_PROMPT.format(
@@ -128,6 +140,19 @@ class ModelStep:
             step_tools=(budget.max_tool_calls_this_step
                         if budget.max_tool_calls_this_step is not None else "unlimited"),
         )
+        if self.wind_down_final_step and self.max_steps is not None and self.max_steps >= 2:
+            if budget.remaining_steps == 1 and budget.max_tool_calls_this_step == 0:
+                prompt += (
+                    "\n\n[FINAL STEP — WIND DOWN] You have reached your final step and tools are "
+                    "disabled. Do not attempt tool calls. Synthesize all findings, completed "
+                    "changes, exact file paths, and remaining gaps into a clear report for the "
+                    "coordinator."
+                )
+            elif budget.remaining_steps == 2 and self.max_steps >= 4:
+                prompt += (
+                    "\n\n[BUDGET NOTICE] Only 2 steps remain (tools will be disabled on the "
+                    "final step for reporting). Finish any critical check now."
+                )
         if result and result[0].role == "system":
             system = result[0]
             result[0] = system.model_copy(

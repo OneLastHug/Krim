@@ -91,6 +91,7 @@ test("旧 dev_shell 显示新名 shell，回调与调用标识保持原名", asy
   expect(decision).toHaveBeenCalledExactlyOnceWith(true);
   await render({ ...base, name: "dev_shell", state: "ok" });
   expect(host.querySelector(".chat-tool")?.getAttribute("data-call-id")).toBe("call-1");
-  expect(host.querySelector("summary")?.textContent).toContain("shell");
+  expect(host.querySelector(".chat-tool-name")?.getAttribute("title")).toBe("shell");
+  expect(host.querySelector("summary")?.textContent).toContain("运行命令");
   expect(host.querySelector("summary")?.textContent).not.toContain("dev_shell");
 });

@@ -73,6 +73,7 @@ class DeliveryService:
         *,
         now: float,
         lease_seconds: float,
+        exclude_delivery_ids: set[str] | frozenset[str] = frozenset(),
     ) -> DeliveryClaim | None:
         if (
             not worker_id
@@ -85,23 +86,39 @@ class DeliveryService:
             or not math.isfinite(now + lease_seconds)
         ):
             raise ServiceError("invalid_input", 422)
+
+        # Fast work_read pre-check avoids acquiring SQLite write lock when idle (C-P1).
+        async def has_candidates(conn: AsyncConnection) -> bool:
+            cond = or_(
+                collab_deliveries.c.status.in_(("queued", "held")),
+                (collab_deliveries.c.status == "running")
+                & (collab_deliveries.c.expires_at <= now),
+            )
+            query = select(collab_deliveries.c.id).where(cond)
+            if exclude_delivery_ids:
+                query = query.where(collab_deliveries.c.id.not_in(exclude_delivery_ids))
+            return (await conn.scalar(query.limit(1))) is not None
+
+        if not await self.store.work_read(has_candidates):
+            return None
         selected: DeliveryClaim | None = None
 
         async def operation(conn: AsyncConnection) -> DeliveryClaim | None:
             nonlocal selected
             # Store serializes writers. The predicate still fences stale row snapshots.
+            query = select(collab_deliveries).where(
+                or_(
+                    collab_deliveries.c.status.in_(("queued", "held")),
+                    (collab_deliveries.c.status == "running")
+                    & (collab_deliveries.c.expires_at <= now),
+                ),
+            )
+            if exclude_delivery_ids:
+                query = query.where(collab_deliveries.c.id.not_in(exclude_delivery_ids))
             rows = (
                 (
                     await conn.execute(
-                        select(collab_deliveries)
-                        .where(
-                            or_(
-                                collab_deliveries.c.status.in_(("queued", "held")),
-                                (collab_deliveries.c.status == "running")
-                                & (collab_deliveries.c.expires_at <= now),
-                            ),
-                        )
-                        .order_by(collab_deliveries.c.created_at, collab_deliveries.c.id)
+                        query.order_by(collab_deliveries.c.created_at, collab_deliveries.c.id)
                     )
                 )
                 .mappings()
@@ -136,15 +153,16 @@ class DeliveryService:
                     )
                     continue
                 if not runnable:
-                    # Never revoke a still-live worker merely because a role was paused.
-                    await conn.execute(
-                        update(collab_deliveries)
-                        .where(
-                            collab_deliveries.c.id == row["id"],
-                            collab_deliveries.c.epoch == row["epoch"],
+                    # Avoid redundant UPDATE writes when already held (C-P1).
+                    if row["status"] != "held":
+                        await conn.execute(
+                            update(collab_deliveries)
+                            .where(
+                                collab_deliveries.c.id == row["id"],
+                                collab_deliveries.c.epoch == row["epoch"],
+                            )
+                            .values(status="held", worker_id=None, expires_at=None)
                         )
-                        .values(status="held", worker_id=None, expires_at=None)
-                    )
                     continue
                 epoch = row["epoch"] + 1
                 await conn.execute(
@@ -633,10 +651,7 @@ class DeliveryService:
                             collab_messages.c.body["output_audience"][
                                 "visibility_revision"
                             ].as_integer()
-                            >= max(
-                                member["joined_visibility_revision"],
-                                grant.output_audience.visibility_revision,
-                            ),
+                            >= member["joined_visibility_revision"],
                         )
                         .order_by(collab_deliveries.c.id)
                         .limit(limit)
@@ -648,22 +663,45 @@ class DeliveryService:
             # Public status projection intentionally omits grant snapshots and worker ownership.
             from krim_agent.storage.collaboration_execution_models import execution_continuations
 
+            delivery_ids = [row["id"] for row in rows]
+            continuations_by_delivery: dict[str, Any] = {}
+            if delivery_ids:
+                cont_rows = (await conn.execute(select(execution_continuations).where(
+                    execution_continuations.c.delivery_id.in_(delivery_ids),
+                ))).mappings().all()
+                continuations_by_delivery = {c["delivery_id"]: c for c in cont_rows}
+            failed_turn_ids = [
+                (continuations_by_delivery.get(row["id"]) or {}).get("next_launch") or row["launch"]
+                for row in rows
+                if row["status"] in {"failed", "cancelled"}
+            ]
+            turn_id_list = [
+                launch["turn_id"] for launch in failed_turn_ids
+                if isinstance(launch, dict) and launch.get("turn_id")
+            ]
+            runs_by_turn: dict[str, str] = {}
+            if turn_id_list:
+                from krim_agent.storage.models import turns
+
+                turn_rows = (await conn.execute(select(turns.c.id, turns.c.run_id).where(
+                    turns.c.id.in_(turn_id_list),
+                ))).mappings().all()
+                runs_by_turn = {
+                    t["id"]: t["run_id"] for t in turn_rows if t["run_id"] is not None
+                }
+
             projected = []
             for row in rows:
-                continuation = (await conn.execute(select(execution_continuations).where(
-                    execution_continuations.c.delivery_id == row["id"],
-                ))).mappings().one_or_none()
+                continuation = continuations_by_delivery.get(row["id"])
                 next_launch = continuation["next_launch"] if continuation else None
                 failure_stage = None
                 if row["status"] in {"failed", "cancelled"}:
-                    from krim_agent.storage.models import run_events, turns
+                    from krim_agent.storage.models import run_events
 
                     launch = next_launch or row["launch"]
                     failure_stage = "workspace_binding"
                     if launch is not None:
-                        run_id = await conn.scalar(select(turns.c.run_id).where(
-                            turns.c.id == launch["turn_id"],
-                        ))
+                        run_id = runs_by_turn.get(launch["turn_id"])
                         failure_stage = "execution_admission"
                         if run_id is not None:
                             last_tool = await conn.scalar(select(run_events.c.data).where(

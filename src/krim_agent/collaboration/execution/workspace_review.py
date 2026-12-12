@@ -53,8 +53,8 @@ async def _delivery(
     message = (await conn.execute(select(collab_messages).where(
         collab_messages.c.id == row["message_id"],
     ))).mappings().one()
-    if message["body"]["output_audience"]["visibility_revision"] < max(
-        member["joined_visibility_revision"], grant.output_audience.visibility_revision,
+    if message["body"]["output_audience"]["visibility_revision"] < (
+        member["joined_visibility_revision"]
     ):
         raise ServiceError("not_found", 404)
     # A fresh page read cannot revive an old/revoked execution context.

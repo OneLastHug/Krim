@@ -79,6 +79,8 @@
 :is(.workbench-shell,.mobile-drawer-content) .g-file-address .g-file-crumb { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 :is(.workbench-shell,.mobile-drawer-content) .g-file-address .g-file-actions { display:flex; align-items:center; flex-shrink:0; }
 :is(.workbench-shell,.mobile-drawer-content) .g-file-view > .code-block:first-child { margin-top:0; }
+:is(.workbench-shell,.mobile-drawer-content) .chat-tool > summary > .chat-tool-name { margin-left:0; color:var(--foreground); font-weight:500; font-size:13px; }
+:is(.workbench-shell,.mobile-drawer-content) .chat-notice[data-tone="info"] { border-color:var(--border); background:var(--muted); color:var(--foreground); }
 :is(.workbench-shell,.mobile-drawer-content) .chat-tool-target { margin-left:0; min-width:0; }
 :is(.workbench-shell,.mobile-drawer-content) .chat-tool-name { min-width:0; max-width:45%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 :is(.workbench-shell,.mobile-drawer-content) .chat-tool-bar [data-slot="button"] { height:auto; min-height:0; }

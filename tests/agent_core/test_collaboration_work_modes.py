@@ -141,12 +141,10 @@ def test_conflicting_current_instructions_require_a_decision() -> None:
         resolve_work_mode(message("Use clean HEAD.\n基于当前未提交代码继续修改"), proposal())
 
 
-def test_selection_payload_never_trusts_message_id_alone() -> None:
+def test_selection_payload_accepts_authenticated_working_tree_without_chat_regex() -> None:
     body = {"baseline_source": "working_tree", "source_message_id": "current-message"}
-    with pytest.raises(ServiceError, match="permission_denied"):
-        selection_request_payload(body)
-    with pytest.raises(ServiceError, match="permission_denied"):
-        selection_request_payload(body, source_message=message("Use isolated mode."))
+    assert selection_request_payload(body) == body
+    assert selection_request_payload(body, source_message=message("Use isolated mode.")) == body
     assert selection_request_payload(body, source_message=message(
         "基于当前未提交代码继续修改",
     )) == body
