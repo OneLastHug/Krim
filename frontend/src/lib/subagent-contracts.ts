@@ -9,7 +9,7 @@ export type SubagentMemberStatus = "active" | "closed";
 export type SubagentDelivery = "next_input_boundary" | "queued" | "started";
 
 /** 列表成员的展示状态派生。 */
-export type SubagentState = "running" | "approval" | "completed" | "error" | "idle" | "closed";
+export type SubagentState = "running" | "waiting" | "approval" | "completed" | "error" | "idle" | "closed";
 export type SubagentTaskStatus = "accepted" | "running" | "waiting_input" | "awaiting_approval" | "completed" | "aborted" | "error" | "max_tokens" | "refusal" | "interrupted";
 
 export interface SubagentActivation { activation_id: string; instance: number; status: string }
@@ -135,7 +135,7 @@ function parseTaskRef(raw: unknown): SubagentTaskRef | null {
   exact(value, ["task_id", "status", "run_id", "ordinal", "input"]);
   if (!TASK_STATUSES.includes(String(value.status))) fail("子代理任务状态无效");
   const input = value.input;
-  if (typeof input !== "object" || input === null || Array.isArray(input)) fail("子代理任务无效");
+  if (input !== null && (typeof input !== "object" || Array.isArray(input))) fail("子代理任务无效");
   return {
     task_id: bounded(value.task_id, 256),
     status: value.status as SubagentTaskStatus,
@@ -360,7 +360,7 @@ export function parseSubagentApprovalReply(raw: unknown): Record<string, unknown
 const TASK_STATES: Record<string, SubagentState> = {
   accepted: "running",
   running: "running",
-  waiting_input: "running",
+  waiting_input: "waiting",
   awaiting_approval: "approval",
   completed: "completed",
   aborted: "idle",

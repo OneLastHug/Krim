@@ -20,7 +20,6 @@ from pydantic import JsonValue, ValidationError
 from sqlalchemy import func, select
 
 from krim_agent.agent_sdk.model import host_messages
-from krim_agent.config import minimum_limit
 from krim_agent.contracts import Message, RunRequest, ServiceError, encoded, fingerprint
 from krim_agent.storage.subagent_models import (
     subagent_activations,
@@ -226,6 +225,7 @@ class SubagentService:
                     )
 
                 prior_id = await self.store.work_read(latest)
+                rebound_root = False
                 if prior_id is not None:
                     tree = await self.repository.tree(prior_id)
                     if tree["root_run_id"] != invocation.run_id:
@@ -234,56 +234,60 @@ class SubagentService:
                             prior_id,
                             expected_input_version=tree["input_version"],
                         )
+                        rebound_root = True
                 else:
                     tree = await self.repository.ensure_tree(host_scope)
-            snapshot = await self.store.snapshot(invocation.run_id)
-            limits = snapshot.target.get("limits", {})
-            configured_steps = limits.get("max_steps") if isinstance(limits, dict) else None
-            initial_spent = sum(event.kind == "model_start" for event in snapshot.events)
-            await self.budgets.ensure(
-                tree["tree_id"],
-                minimum_limit(
-                    configured_steps if type(configured_steps) is int else None,
-                    self.configuration.max_requests_per_tree,
-                ),
-                initial_spent=initial_spent,
-            )
+                snapshot = await self.store.snapshot(invocation.run_id)
+                initial_spent = sum(event.kind == "model_start" for event in snapshot.events)
+                tree_limit = self.configuration.max_requests_per_tree
+                if rebound_root:
+                    await self.budgets.reset_for_turn(
+                        tree["tree_id"],
+                        tree_limit,
+                        initial_spent=initial_spent,
+                    )
+                else:
+                    await self.budgets.ensure(
+                        tree["tree_id"],
+                        tree_limit,
+                        initial_spent=initial_spent,
+                    )
 
-            async def root_member(conn: Any) -> str | None:
-                return await conn.scalar(
-                    select(subagent_members.c.id).where(
-                        subagent_members.c.tree_id == tree["tree_id"],
-                        subagent_members.c.role == "root",
+                async def root_member(conn: Any) -> str | None:
+                    return await conn.scalar(
+                        select(subagent_members.c.id).where(
+                            subagent_members.c.tree_id == tree["tree_id"],
+                            subagent_members.c.role == "root",
+                        )
                     )
-                )
 
-            root_member_id = await self.store.work_read(root_member)
-            if root_member_id is None:
-                reservation = await self.repository.reserve_agent(
-                    ReserveAgent(
-                        tree_id=tree["tree_id"],
-                        path="lead",
-                        role="root",
-                        provider="sdk_session",
-                        profile="root",
-                        provider_version=fingerprint(snapshot.target),
-                        profile_version="root/1",
-                        request_key="root:" + invocation.run_id,
+                root_member_id = await self.store.work_read(root_member)
+                if root_member_id is None:
+                    reservation = await self.repository.reserve_agent(
+                        ReserveAgent(
+                            tree_id=tree["tree_id"],
+                            path="lead",
+                            role="root",
+                            provider="sdk_session",
+                            profile="root",
+                            provider_version=fingerprint(snapshot.target),
+                            profile_version="root/1",
+                            request_key="root:" + invocation.run_id,
+                        )
                     )
-                )
-                root_member_id = reservation["agent"]["agent_id"]
-            member = await self.repository.get_agent(root_member_id)
-            activation = member.get("activation")
-            if activation is not None and activation["status"] == "starting":
-                try:
-                    await self.repository.transition_activation(
-                        activation["activation_id"],
-                        expected_status="starting",
-                        status="resident",
-                    )
-                except ServiceError as error:
-                    if error.code != "revision_conflict":
-                        raise
+                    root_member_id = reservation["agent"]["agent_id"]
+                member = await self.repository.get_agent(root_member_id)
+                activation = member.get("activation")
+                if activation is not None and activation["status"] == "starting":
+                    try:
+                        await self.repository.transition_activation(
+                            activation["activation_id"],
+                            expected_status="starting",
+                            status="resident",
+                        )
+                    except ServiceError as error:
+                        if error.code != "revision_conflict":
+                            raise
         tree = await self.repository.tree(member["tree_id"])
         if (
             tree["owner_id"] != scope.actor.principal_id
@@ -498,6 +502,18 @@ class SubagentService:
                 return replay
         root = await self.store.snapshot(caller.tree["root_run_id"])
         key, profile, registration = self._profile(request.profile, family=root.request.target)
+        # Plan mode permits read-only exploration workers, never write/process workers.
+        if (
+            profile.workspace != "shared_read_only" or profile.provider == "process"
+        ) and await self._is_plan_mode(caller.tree["session_id"]):
+            raise SubagentError(
+                "permission_denied",
+                accepted=False,
+                action=(
+                    "Plan mode only permits shared_read_only subagents; "
+                    "switch out of plan mode to spawn write/process workers."
+                ),
+            )
         try:
             registration.capabilities.require(
                 fork=request.context == "fork",
@@ -525,7 +541,7 @@ class SubagentService:
         if request.context == "fork":
             snapshot = fork_context(
                 await self._fork_source(invocation.run_id),
-                "\n\n".join(part for part in (notice, request.task) if part),
+                "\n\n".join(part for part in (notice, request.background, request.task) if part),
                 source_run_id=invocation.run_id,
                 system_prompt=system,
                 prefix_end=request.prefix_end,
@@ -627,7 +643,11 @@ class SubagentService:
                 parent_task = await self.repository.task(caller.member["current_task_id"])
                 parent_key = parent_task["input"].get("budget_key")
             await self.budgets.reserve(
-                caller.tree["tree_id"], budget_key, None, parent_key=parent_key
+                caller.tree["tree_id"],
+                budget_key,
+                profile.max_steps,
+                parent_key=parent_key,
+                shared_pool=True,
             )
             budget_reserved = True
             payload["budget_key"] = budget_key
@@ -739,9 +759,13 @@ class SubagentService:
                     raise
                 return None
             finally:
-                parent = (await self.repository.get_agent(agent_id))["parent_id"]
-                if parent is not None:
-                    await self.wakeups.publish(parent)
+                try:
+                    if self.store.healthy and not self.store.closed:
+                        parent = (await self.repository.get_agent(agent_id))["parent_id"]
+                        if parent is not None:
+                            await self.wakeups.publish(parent)
+                except Exception:
+                    _LOG.debug("Subagent startup finally notify skipped", exc_info=True)
 
         job = asyncio.create_task(launch(), name="krim-subagent-start-" + task["task_id"])
         self._launches[task["task_id"]] = job
@@ -805,13 +829,22 @@ class SubagentService:
                 parsed = parse_json(override.descriptor_json)
                 if isinstance(parsed, dict):
                     target = cast(dict[str, JsonValue], parsed)
+        root_target_name = "target-http"
+        try:
+            root_run_id = tree.get("root_run_id")
+            if isinstance(root_run_id, str) and root_run_id:
+                root_snap = await self.store.snapshot(root_run_id)
+                if isinstance(root_snap.request.target, str) and root_snap.request.target:
+                    root_target_name = root_snap.request.target
+        except ServiceError:
+            pass
         return await registration.provider.start(
             StartTask(
                 agent_id=agent_id,
                 task_id=task["task_id"],
                 activation_id=activation["activation_id"],
                 request=RunRequest(
-                    text=text, request_key="ac-child." + task["task_id"], target="target-http"
+                    text=text, request_key="ac-child." + task["task_id"], target=root_target_name
                 ),
                 target=target,
                 owner_turn_id=tree["root_turn_id"],
@@ -986,10 +1019,20 @@ class SubagentService:
         if not isinstance(current.provider, SdkSessionProvider):
             raise rejected
         snapshot = await self.store.snapshot(task["run_id"])
-        prior = {key: value for key, value in snapshot.target.items() if key != "context"}
-        if (snapshot.run.status not in TERMINAL
-                or fingerprint(prior) != member["provider_version"]
-                or not implementation_only_upgrade(prior, current.provider.descriptor)):
+        prior = {
+            key: value
+            for key, value in snapshot.target.items()
+            if key not in {"context", "model_gateway"}
+        }
+        prior_full = {key: value for key, value in snapshot.target.items() if key != "context"}
+        if (
+            snapshot.run.status not in TERMINAL
+            or (
+                fingerprint(prior_full) != member["provider_version"]
+                and fingerprint(prior) != member["provider_version"]
+            )
+            or not implementation_only_upgrade(prior, current.provider.descriptor)
+        ):
             raise rejected
         return current
 
@@ -1395,7 +1438,11 @@ class SubagentService:
                 parent_task = await self.repository.task(caller.member["current_task_id"])
                 parent_key = parent_task["input"].get("budget_key")
             await self.budgets.reserve(
-                caller.tree["tree_id"], budget_key, None, parent_key=parent_key
+                caller.tree["tree_id"],
+                budget_key,
+                profile.max_steps,
+                parent_key=parent_key,
+                shared_pool=True,
             )
             body["budget_key"] = budget_key
             budget_reserved = True
@@ -1539,7 +1586,8 @@ class SubagentService:
                 "subagent_tree_closed", accepted=False,
                 action="Tree admission is closed; new work is not accepted.",
             )
-        await self._root_live(tree)
+        if not allow_closed_root:
+            await self._root_live(tree)
 
     async def _target_host(self, caller: Caller, target: str) -> dict[str, Any]:
         if caller.scope is None:
@@ -1574,15 +1622,28 @@ class SubagentService:
             seconds=request.seconds,
             check=caller.scope.check,
         )
+        formatted_items: list[dict[str, Any]] = []
+        for item in rows:
+            entry: dict[str, Any] = {
+                key: value
+                for key, value in item.items()
+                if key in {"kind", "message_id", "notification_id", "task_id", "seq"}
+            }
+            if item.get("kind") == "result" and isinstance(item.get("task_id"), str):
+                res = await self.repository.result(item["task_id"])
+                if res is not None:
+                    entry["stop_reason"] = res.get("stop_reason")
+                    out = res.get("output") if isinstance(res.get("output"), dict) else {}
+                    raw_text = out.get("text")
+                    if isinstance(raw_text, str) and raw_text:
+                        entry["summary"] = (
+                            raw_text[:2000] + "…" if len(raw_text) > 2000 else raw_text
+                        )
+                    if isinstance(out.get("artifact"), dict):
+                        entry["artifact"] = out["artifact"]
+            formatted_items.append(entry)
         return {
-            "items": [
-                {
-                    key: value
-                    for key, value in item.items()
-                    if key in {"kind", "message_id", "notification_id", "task_id", "seq"}
-                }
-                for item in rows
-            ],
+            "items": formatted_items,
             "delivery": "next_input_boundary",
             "timed_out": not rows,
             "after_seq": max(
@@ -1836,9 +1897,25 @@ class SubagentService:
         from .types import TERMINAL_TASK_STATUS
 
         async def finished_leases(conn: Any) -> list[tuple[str, str]]:
+            from krim_agent.storage.subagent_budget_models import subagent_budget_leases
+
+            active_rows = (
+                await conn.execute(
+                    select(
+                        subagent_budget_leases.c.tree_id,
+                        subagent_budget_leases.c.key,
+                    ).where(subagent_budget_leases.c.status == "active")
+                )
+            ).all()
+            if not active_rows:
+                return []
+            active_by_tree: dict[str, set[str]] = {}
+            for tid, key in active_rows:
+                active_by_tree.setdefault(str(tid), set()).add(str(key))
             rows = (
                 await conn.execute(
                     select(subagent_tasks.c.tree_id, subagent_tasks.c.input).where(
+                        subagent_tasks.c.tree_id.in_(list(active_by_tree)),
                         subagent_tasks.c.status.in_(TERMINAL_TASK_STATUS),
                     )
                 )
@@ -1846,7 +1923,9 @@ class SubagentService:
             return [
                 (str(tree_id), payload["budget_key"])
                 for tree_id, payload in rows
-                if isinstance(payload, dict) and isinstance(payload.get("budget_key"), str)
+                if isinstance(payload, dict)
+                and isinstance(payload.get("budget_key"), str)
+                and payload["budget_key"] in active_by_tree.get(str(tree_id), ())
             ]
 
         for tree_id, key in await self.store.work_read(finished_leases):
@@ -1930,6 +2009,33 @@ class SubagentService:
             return bool(tasks or starting or notices or messages)
 
         return await self.store.work_read(read)
+
+    async def _is_plan_mode(self, session_id: str) -> bool:
+        try:
+            from krim_agent.storage.interaction_models import interaction_modes
+
+            async def read(conn: Any) -> str | None:
+                return await conn.scalar(
+                    select(interaction_modes.c.mode).where(
+                        interaction_modes.c.session_id == session_id
+                    )
+                )
+
+            return await self.store.work_read(read) == "plan"
+        except Exception:
+            return False
+
+    async def save_settled_history(self, run_id: str, history: list[sdk.Message]) -> None:
+        member = await self.member_for_run(run_id)
+        if member is None:
+            return
+        complete = host_messages(history)
+        if not complete:
+            return
+        await self.repository.save_history(
+            member["agent_id"],
+            {"messages": [message.model_dump(mode="json") for message in complete]},
+        )
 
     async def finish_or_continue(
         self,
@@ -2060,7 +2166,10 @@ class SubagentService:
                 "kind": "workspace_patch",
                 "run_id": run_id,
                 "event_seq": patch_event.seq,
-                "fingerprint": patch_event.data.get("fingerprint"),
+                "fingerprint": (
+                    patch_event.data.get("fingerprint")
+                    or patch_event.data.get("patch_fingerprint")
+                ),
             }
         process_result = next(
             (event.data for event in reversed(snapshot.events) if event.kind == "process_finished"),
@@ -2549,6 +2658,17 @@ class SubagentService:
         self._activations.pop(activation_id, None)
         if member["role"] != "root":
             await self._reparent(member["agent_id"])
+            cleanup_fn = getattr(self.sandbox_service, "cleanup_subagent_workspace", None)
+            if callable(cleanup_fn):
+                try:
+                    tree = await self.repository.tree(member["tree_id"])
+                    project_id = tree.get("project_id")
+                    if project_id:
+                        from krim_agent.workspace_isolation.paths import workspace_directory
+
+                        await cleanup_fn(project_id, workspace_directory(member["agent_id"]))
+                except Exception:
+                    _LOG.debug("Subagent workspace cleanup skipped", exc_info=True)
         if (member.get("activation") or {}).get("activation_id") == activation_id:
             await self.wakeups.close(member["agent_id"])
         return {"activation_id": activation_id, "released": True}
@@ -2573,10 +2693,21 @@ class SubagentService:
             )
 
         activation_ids = await self.store.work_read(read)
-        cleanup: list[dict[str, Any]] = []
-        for identity in reversed(activation_ids):
-            cleanup.append(await self.dispose(identity))
-        return cleanup
+        if close_members:
+            for descendant_id in identities:
+                try:
+                    desc = await self.repository.get_agent(descendant_id)
+                    if desc.get("status") != "closed":
+                        await self.repository.close_member(
+                            descendant_id, expected_revision=int(desc["revision"]),
+                        )
+                except ServiceError:
+                    pass
+        if not activation_ids:
+            return []
+        return list(
+            await asyncio.gather(*(self.dispose(identity) for identity in reversed(activation_ids)))
+        )
 
     async def drain(self) -> list[dict[str, Any]]:
         self._closed = True
@@ -2611,7 +2742,6 @@ class SubagentService:
         launches = list(self._launches.values())
         if launches:
             await asyncio.gather(*launches, return_exceptions=True)
-        result = []
-        for activation_id in activations:
-            result.append(await self.dispose(activation_id))
-        return result
+        if not activations:
+            return []
+        return list(await asyncio.gather(*(self.dispose(aid) for aid in activations)))

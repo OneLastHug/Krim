@@ -14,6 +14,7 @@ applied/skipped/pending suffix consumed by remainder/review_current recovery.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 import difflib
@@ -221,6 +222,7 @@ async def _walk(
     manifest: dict[str, FileEntry] = {}
     truncated = False
     pending = [root]
+    file_paths: list[str] = []
     while pending and not truncated:
         prefix = pending.pop(0)
         offset = 0
@@ -247,17 +249,26 @@ async def _walk(
                     continue
                 if entry.get("type") != "file":
                     continue
-                if len(manifest) >= limits.max_files:
+                if len(file_paths) >= limits.max_files:
                     truncated = True
                     continue
-                page_info = await port.read(project_id, path, offset=0, limit=1)
-                manifest[path] = FileEntry(
-                    path=path, sha256=str(page_info["sha256"]), size=int(page_info["size"])
-                )
+                file_paths.append(path)
             next_offset = page.get("next_offset")
             if truncated or next_offset is None:
                 break
             offset = int(next_offset)
+    if file_paths:
+        gate = asyncio.Semaphore(16)
+
+        async def _stat_file(path: str) -> tuple[str, FileEntry]:
+            async with gate:
+                page_info = await port.read(project_id, path, offset=0, limit=1)
+            return path, FileEntry(
+                path=path, sha256=str(page_info["sha256"]), size=int(page_info["size"]),
+            )
+
+        for path, entry in await asyncio.gather(*(_stat_file(item) for item in file_paths)):
+            manifest[path] = entry
     return manifest, truncated
 
 
@@ -666,17 +677,26 @@ async def integrate_patch(
             patch_fingerprint=patch.fingerprint,
             code="patch_artifact_changed",
         )
+    # Legacy summary-only workspace_patch events decode with changes=().
+    # Once _artifact_matches verifies fresh matches the frozen fingerprint,
+    # materialize changes from fresh instead of silently applying zero files.
+    effective_patch = (
+        patch.model_copy(update={"changes": fresh.changes})
+        if (not patch.changes and fresh.changes)
+        else patch
+    )
     if versioned:
-        conflicts = await _conflicting_paths(port, patch, limits=limits)
+        conflicts = await _conflicting_paths(port, effective_patch, limits=limits)
         if conflicts:
-            return _conflict_outcome(patch, conflicts=conflicts)
+            return _conflict_outcome(effective_patch, conflicts=conflicts)
     applied: list[str] = []
     skipped: list[str] = []
-    source = patch.source_project_id
+    applied_changes: list[FileChange] = []
+    source = effective_patch.source_project_id
     position = 0
     # Apply the frozen artifact. A newly rendered review diff is not authority
     # to change the approved content or its fingerprint.
-    for change in patch.changes:
+    for change in effective_patch.changes:
         position += 1
         if change.kind != "removed" and change.content is None:
             skipped.append(change.path)
@@ -693,6 +713,13 @@ async def integrate_patch(
                     if existing is not None:
                         raise ServiceError("input_revision_conflict")
                 assert change.content is not None
+                if "/" in change.path:
+                    parent_dir = change.path.rsplit("/", 1)[0]
+                    try:
+                        await port.make_directory(source, parent_dir)
+                    except ServiceError as mk_error:
+                        if mk_error.code not in {"already_exists", "conflict", "exists"}:
+                            raise
                 # Native write(expected_sha256=None) is create-only. In V2 it
                 # closes the race after the absence preflight without reading
                 # a newly-created, potentially large concurrent file.
@@ -703,16 +730,16 @@ async def integrate_patch(
                     source, change.path, change.content, expected_sha256=change.base_sha256
                 )
         except ServiceError as error:
-            pending = tuple(item.path for item in patch.changes[position - 1:])
+            pending = tuple(item.path for item in effective_patch.changes[position - 1:])
             if versioned and error.code in {"artifact_conflict", "input_revision_conflict",
                                             "source_changed", "not_found"}:
                 return _conflict_outcome(
-                    patch, conflicts=(change.path,), applied=tuple(applied),
+                    effective_patch, conflicts=(change.path,), applied=tuple(applied),
                     skipped=tuple(skipped), pending=pending,
                 )
             return IntegrationOutcome(
                 state="failed",
-                patch_fingerprint=patch.fingerprint,
+                patch_fingerprint=effective_patch.fingerprint,
                 applied=tuple(applied),
                 skipped=tuple(skipped),
                 # pending includes the failed path and preserves the suffix
@@ -721,19 +748,45 @@ async def integrate_patch(
                 code=error.code,
             )
         applied.append(change.path)
-    post: WorkspaceBaseline | None = None
+        applied_changes.append(change)
+    post_fingerprint: str | None = None
     try:
-        post = await capture_current_baseline(
-            port, baseline, input_version=patch.input_version + 1, limits=limits,
-        )
+        if not versioned:
+            # Whole-tree baseline matched before apply; compute post_fingerprint
+            # incrementally without re-walking the entire repository over RPC.
+            next_manifest = {item.path: item for item in baseline.manifest}
+            for change in applied_changes:
+                if change.kind == "removed":
+                    next_manifest.pop(change.path, None)
+                elif change.result_sha256 is not None:
+                    next_manifest[change.path] = FileEntry(
+                        path=change.path,
+                        sha256=change.result_sha256,
+                        size=change.size,
+                    )
+            entries = [next_manifest[path] for path in sorted(next_manifest)]
+            head = await port.git_head(source)
+            post_fingerprint = _manifest_fingerprint(
+                mode=baseline.mode,
+                project_id=baseline.project_id,
+                input_version=effective_patch.input_version + 1,
+                entries=entries,
+                head=head,
+                truncated=False,
+            )
+        else:
+            post = await capture_current_baseline(
+                port, baseline, input_version=effective_patch.input_version + 1, limits=limits,
+            )
+            post_fingerprint = post.fingerprint
     except ServiceError:
-        post = None
+        post_fingerprint = None
     return IntegrationOutcome(
         state="integrated",
-        patch_fingerprint=patch.fingerprint,
+        patch_fingerprint=effective_patch.fingerprint,
         applied=tuple(applied),
         skipped=tuple(skipped),
-        post_fingerprint=post.fingerprint if post is not None else None,
+        post_fingerprint=post_fingerprint,
     )
 
 

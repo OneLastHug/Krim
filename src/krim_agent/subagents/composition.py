@@ -91,8 +91,10 @@ def prepare(
         "its agent, task and source_input_version; do not act on results that do not "
         "belong to the current input version."
     )
+    base_prompts: dict[str, str] = {}
     for key, binding in roots:
         loop = binding.loop
+        base_prompts[key] = loop.settings.system_prompt
         if id(loop) not in seen:
             seen.add(id(loop))
             loop.subagents = service
@@ -154,7 +156,12 @@ def prepare(
                     "max_output_bytes": minimum_limit(
                         base.settings.max_output_bytes, profile.max_output_bytes
                     ),
-                    "system_prompt": base.settings.system_prompt
+                    "max_steps": (
+                        profile.max_steps
+                        if profile.max_steps is not None
+                        else base.settings.max_steps
+                    ),
+                    "system_prompt": base_prompts.get(family, base.settings.system_prompt)
                     + (
                         "\n\nYou are a background worker in the current collaboration tree. "
                         "Complete the delegated task and report concrete findings "
@@ -235,6 +242,7 @@ def prepare(
                     descriptor,
                     images=isinstance(worker.provider, OpenAICompatibleProvider)
                     and worker.provider.config.allow_images,
+                    structured_output=profile.structured_output,
                     # 仅 development 家族真实持有隔离沙箱工作区；其余 SDK 路由
                     # 不得对外宣称 workspace 隔离。
                     workspace_isolation=isinstance(worker, DevelopmentSDKLoop),

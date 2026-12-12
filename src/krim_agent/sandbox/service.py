@@ -1447,3 +1447,32 @@ class SandboxService:
                 max_regex_line_chars=None,
             )
         return response
+
+    async def cleanup_subagent_workspace(self, project_id: str, directory: str) -> bool:
+        """Best-effort host cleanup for a released `.krim/subagent-workspaces/<id>` worktree."""
+        if self.filesystem is None:
+            return False
+
+        async def lookup(conn: AsyncConnection) -> str | None:
+            row = (
+                (
+                    await conn.execute(
+                        select(projects.c.environment_id).where(
+                            projects.c.id == project_id,
+                        )
+                    )
+                )
+                .mappings()
+                .first()
+            )
+            return str(row["environment_id"]) if row is not None else None
+
+        try:
+            env_id = await self.store.work_read(lookup)
+            if not env_id:
+                return False
+            return await asyncio.to_thread(
+                self.filesystem.remove_managed_workspace, env_id, project_id, directory,
+            )
+        except ServiceError:
+            return False

@@ -620,6 +620,7 @@ class DevelopmentSDKLoop(AgentLoop):
                 if resume_facts_hook is not None else None
             ),
             subagents=self.subagents,
+            wind_down_final_step=child_context is not None,
             host_boundary=(
                 (lambda boundary, checkpoint: boundary_hook(run_id, boundary, checkpoint))
                 if boundary_hook is not None else None
@@ -645,7 +646,9 @@ class DevelopmentSDKLoop(AgentLoop):
                 sandbox_service, actor,
             )).collect(assignment, baseline)
             assert_target_current()
-            await emit("workspace_patch", {
+            patch_dump = patch.model_dump(mode="json")
+            payload: dict[str, Any] = {
+                "fingerprint": patch.fingerprint,
                 "patch_fingerprint": patch.fingerprint,
                 "baseline_fingerprint": patch.baseline_fingerprint,
                 "source_project_id": patch.source_project_id,
@@ -655,4 +658,7 @@ class DevelopmentSDKLoop(AgentLoop):
                 "changes": [{"path": change.path, "kind": change.kind,
                     "base_sha256": change.base_sha256, "result_sha256": change.result_sha256,
                     "size": change.size, "binary": change.binary} for change in patch.changes],
-            })
+            }
+            if len(encoded(patch_dump).encode("utf-8")) <= 524_288:
+                payload["patch"] = patch_dump
+            await emit("workspace_patch", payload)

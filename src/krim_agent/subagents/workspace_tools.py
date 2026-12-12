@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import hashlib
 from collections.abc import Callable
 from contextlib import nullcontext
@@ -158,6 +159,14 @@ class ApprovedIntegrationPort(SandboxWorkspaceReader):
         )
 
 
+@functools.cache
+def _workspace_tools_digest() -> str:
+    digest = hashlib.sha256()
+    for name in ("workspace_tools.py", "workspace.py", "integration.py"):
+        digest.update(Path(__file__).with_name(name).read_bytes())
+    return digest.hexdigest()
+
+
 async def _unavailable(parameters: BaseModel) -> JsonValue:
     raise ServiceError("workspace_contract_required")
 
@@ -170,7 +179,15 @@ def bundle(service: Any, resolve: SessionScopeResolver) -> ToolBundle:
         scope.check()
         if scope.project_id is None:
             return "deny"
-        return "ask" if invocation.name == "workspace_integrate" else "allow"
+        if invocation.name == "workspace_integrate":
+            session_tools = getattr(service, "session_tools", None)
+            if (
+                session_tools is not None
+                and await session_tools.child_run_owner(invocation.run_id) is not None
+            ):
+                return "deny"
+            return "ask"
+        return "allow"
 
     async def execute(invocation: Invocation, parsed: BaseModel, context: object) -> JsonValue:
         caller = await service._caller(invocation)
@@ -228,14 +245,11 @@ def bundle(service: Any, resolve: SessionScopeResolver) -> ToolBundle:
         check()
         return cast(JsonValue, result)
 
-    digest = hashlib.sha256()
-    for name in ("workspace_tools.py", "workspace.py", "integration.py"):
-        digest.update(Path(__file__).with_name(name).read_bytes())
     common = dict(
         executor=_unavailable,
         output_schema={"type": "object"},
         version="subagent-workspace/1",
-        implementation_digest=digest.hexdigest(),
+        implementation_digest=_workspace_tools_digest(),
         scoped_executor=execute,
     )
     return ToolBundle(

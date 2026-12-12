@@ -105,6 +105,26 @@ async def _prior_prepared(
     if (end is None or end.data.get("status") != "ok"
             or end.data.get("result_available") is not True or not isinstance(value, dict)):
         raise ServiceError("facts_corrupt")
+    if value.get("state") in {"accepted", "running"}:
+        from krim_agent.workspace_isolation.evidence import BOOTSTRAP_RESULT_KIND
+
+        # Async bootstrap shell stores its exit-0 output in bootstrap_result.
+        evidence = next(
+            (item.data for item in reversed(old.events)
+             if item.kind == BOOTSTRAP_RESULT_KIND
+             and isinstance(item.data, dict)
+             and item.data.get("call_id") == event.get("call_id")),
+            None,
+        )
+        if evidence is None:
+            raise ServiceError("facts_corrupt")
+        value = {
+            "state": evidence.get("state"),
+            "exit_code": evidence.get("exit_code"),
+            "output": evidence.get("output"),
+            "environment": evidence.get("environment"),
+            "ownership": evidence.get("ownership"),
+        }
     manifest = _verified_result(value)
     if (value.get("environment") != environment.model_dump(mode="json")
             or value.get("ownership") != ownership.model_copy(
@@ -188,6 +208,7 @@ async def _await_exit_and_collect(
         deadline = cap
     state: Any = None
     exit_code: Any = None
+    interval = POLL_INTERVAL_SECONDS
     while True:
         status = await _invoke_read(
             executor, context, "process_status", {"process_id": process_id},
@@ -201,7 +222,8 @@ async def _await_exit_and_collect(
             break
         if loop.time() >= deadline:
             raise ServiceError("execution_unknown")
-        await asyncio.sleep(POLL_INTERVAL_SECONDS)
+        await asyncio.sleep(min(interval, max(0.05, deadline - loop.time())))
+        interval = min(interval * 1.8, 1.0)
     if state != "exited" or exit_code != 0:
         raise ServiceError("subagent_capability")
     chunks: list[str] = []

@@ -123,11 +123,32 @@ def fork_context(
     original = [message.model_dump(mode="json") for message in history[:prefix_end]]
     system = Message(role="system", content=system_prompt)
     request = Message(role="user", content=task)
+    # Pre-compute per-turn byte sizes once so trimming is O(T) instead of O(T^2).
+    overhead_bytes = _size((system, request))
+    turn_sizes = [
+        sum(len(encoded(m.model_dump(mode="json")).encode("utf-8")) for m in history[start:end])
+        + (end - start)
+        for start, end in selected
+    ]
+    turn_counts = [end - start for start, end in selected]
+    total_bytes = overhead_bytes + sum(turn_sizes)
+    total_msgs = 2 + sum(turn_counts)
     omitted = 0
+    start_idx = 0
+    while start_idx < len(selected):
+        bytes_ok = max_bytes is None or total_bytes <= max_bytes
+        msgs_ok = max_messages is None or total_msgs <= max_messages
+        if bytes_ok and msgs_ok:
+            break
+        total_bytes -= turn_sizes[start_idx]
+        total_msgs -= turn_counts[start_idx]
+        start_idx += 1
+        omitted += 1
+    trimmed = selected[start_idx:]
     while True:
         copied = [
             message.model_copy(deep=True)
-            for start, end in selected
+            for start, end in trimmed
             for message in history[start:end]
         ]
         result = (system, *copied, request)
@@ -142,7 +163,7 @@ def fork_context(
                 fingerprint(original),
                 omitted,
             )
-        if not selected:
+        if not trimmed:
             raise ValueError("delegated input exceeds the worker context limit")
-        selected.pop(0)
+        trimmed.pop(0)
         omitted += 1

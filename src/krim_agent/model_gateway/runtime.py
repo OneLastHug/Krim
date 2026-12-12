@@ -356,7 +356,7 @@ class GatewayRuntime:
         ):
             return None
         mode, config, selection, revision = await self.gateways.resolve_subagent(owner_id)
-        if mode == "host":
+        if mode == "host" and not isinstance(base.loop.provider, UnconfiguredProvider):
             return None
         if mode == "custom":
             if config is None or selection is None or revision is None:
@@ -365,6 +365,18 @@ class GatewayRuntime:
                 delegate_key, base, owner_id, revision, selection, config,
             )
         if parent_target is None:
+            if isinstance(base.loop.provider, UnconfiguredProvider):
+                # Standalone `model: null` setups fall back to the account's
+                # default gateway selection when no parent target was supplied.
+                try:
+                    default_cfg, default_sel, default_rev = await self.gateways.resolve(
+                        owner_id, None
+                    )
+                except ServiceError:
+                    return None
+                return await self._binding(
+                    delegate_key, base, owner_id, default_rev, default_sel, default_cfg,
+                )
             return None
         marker = frozen_gateway_marker(parent_target)
         parent_family = parent_target.get("key")

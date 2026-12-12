@@ -159,12 +159,11 @@ async def evaluate_execution_policy(
 # Low-frequency tools deferred to on-demand ``tool_search`` activation when
 # ``Settings.slim_core_tools`` is enabled for standalone code sessions.
 _STANDALONE_DEFERRED_TOOLS = frozenset({
-    "spawn_agent",
-    "send_message",
-    "wait_agent",
     "list_agents",
     "interrupt_agent",
     "close_agent",
+    "workspace_diff",
+    "workspace_integrate",
     "goal_status",
     "goal_update",
     "compact_context",
@@ -220,7 +219,12 @@ def build_run_tool_factory(
                     process_child = child_binding is not None and isinstance(
                         child_binding.loop, ProcessAgentLoop,
                     )
-                excluded = frozenset({"plan_update", "goal_update", "compact_context"})
+                excluded = frozenset({
+                    "plan_update",
+                    "goal_update",
+                    "compact_context",
+                    "workspace_integrate",
+                })
 
         def child_allows(spec: ToolSpec, readonly: frozenset[str]) -> bool:
             if child_profile is None:

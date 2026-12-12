@@ -1507,6 +1507,41 @@ class RunService:
                     continue
         return resumed
 
+    async def _registry_for_run(
+        self, snapshot: RunSnapshot, binding: RunBinding,
+    ) -> ToolRegistry:
+        registry = binding.loop.executor.registry
+        if not isinstance(binding.loop, DevelopmentSDKLoop):
+            return registry
+        try:
+            directory = await binding.loop._invocation_directory(snapshot.run.id)
+        except ServiceError:
+            return registry
+        if directory is None:
+            return registry
+        subagents = binding.loop.subagents
+        child = (
+            await subagents.workspace_facts_for_run(
+                snapshot.run.id, prepared=True, for_approval=True,
+            )
+            if subagents is not None
+            else None
+        )
+        if child is not None:
+            from krim_agent.subagents.child_tools import child_view_executor
+
+            async def recheck_child(subagents: Any = subagents, child: Any = child) -> None:
+                current = await subagents.workspace_facts_for_run(
+                    snapshot.run.id, prepared=True, for_approval=True,
+                )
+                if current != child:
+                    raise ServiceError("target_binding_changed")
+
+            return child_view_executor(binding.loop.executor, child, recheck_child).registry
+        from krim_agent.subagents.isolated_tools import isolated_registry
+
+        return isolated_registry(registry, directory)
+
     async def _policy_wake_run(self, run_id: str, session_id: str) -> int:
         snapshot = await self.store.snapshot(run_id)
         if (snapshot.run.status != "awaiting" or snapshot.run.stop_requested
@@ -1517,7 +1552,7 @@ class RunService:
         binding = await self._binding_for_run(snapshot)
         if binding is None or snapshot.request.target in RETIRED_TARGETS:
             return 0
-        registry = binding.loop.executor.registry
+        registry = await self._registry_for_run(snapshot, binding)
         for request in self._unanswered_requests(snapshot):
             if not await self._policy_allow_request(
                 session_id, run_id, request, registry,

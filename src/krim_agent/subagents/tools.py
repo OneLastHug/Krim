@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import hashlib
 from pathlib import Path
 from typing import Any, cast
@@ -21,7 +22,33 @@ async def _unavailable(parameters: BaseModel) -> JsonValue:
     raise ServiceError("workspace_contract_required")
 
 
+@functools.cache
+def _tools_implementation_digest() -> str:
+    digest = hashlib.sha256()
+    for name in ("service.py", "types.py", "storage.py", "tool_models.py", "tools.py"):
+        digest.update(Path(__file__).with_name(name).read_bytes())
+    return digest.hexdigest()
+
+
+def _profile_catalog_hint(service: Any) -> str:
+    cfg = getattr(service, "configuration", None)
+    profiles = getattr(cfg, "profiles", None)
+    if not isinstance(profiles, dict) or not profiles:
+        return ""
+    default_name = getattr(cfg, "default_profile", None)
+    parts: list[str] = []
+    for name, profile in profiles.items():
+        ws = getattr(profile, "workspace", "shared_read_only")
+        steps = getattr(profile, "max_steps", None)
+        tag = f"{name} ({ws}" + (f", {steps} steps" if steps else "") + ")"
+        if name == default_name:
+            tag += " [default]"
+        parts.append(tag)
+    return " Available profiles: " + ", ".join(parts) + "."
+
+
 def bundle(service: Any, resolve: SessionScopeResolver) -> ToolBundle:
+    profile_hint = _profile_catalog_hint(service)
     declarations: tuple[tuple[str, type[BaseModel], str, str, str], ...] = (
         (
             "spawn_agent",
@@ -31,7 +58,8 @@ def bundle(service: Any, resolve: SessionScopeResolver) -> ToolBundle:
             "Start an independent background worker using a configured profile. Returns stable "
             "agent/task identities, not the final answer. Continue your own work; results arrive "
             "at a safe input boundary. Fresh sends only task/background; fork copies a fixed "
-            "completed parent prefix. Profiles control model, tools, depth and workspace.",
+            "completed parent prefix. Profiles control model, tools, depth and workspace."
+            + profile_hint,
         ),
         (
             "send_message",
@@ -119,10 +147,7 @@ def bundle(service: Any, resolve: SessionScopeResolver) -> ToolBundle:
         # the worker. Do not re-run the source tool after an uncertain response.
         return cast(JsonValue, {"ok": True, **result})
 
-    digest = hashlib.sha256()
-    for name in ("service.py", "types.py", "storage.py", "tool_models.py", "tools.py"):
-        digest.update(Path(__file__).with_name(name).read_bytes())
-    implementation = digest.hexdigest()
+    implementation = _tools_implementation_digest()
     specs = tuple(
         ToolSpec(
             name=name,

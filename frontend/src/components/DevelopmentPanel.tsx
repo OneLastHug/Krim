@@ -229,7 +229,7 @@ export function DevelopmentPanel({ chat, apiKey, active, fence, development, dar
       else if (source.action === "open-file" && source.path) {
         addTab({ id: "file:" + source.path, type: "document", title: lastSegment(source.path), path: source.path }, 0);
       }
-      else if (source.action === "subagents" && subagents?.available) {
+      else if (source.action === "subagents" && subagents && (subagents.available || subagents.loading)) {
         if (source.agentId) subagents.select(source.agentId);
         addTab({ id: "subagents", type: "subagents", title: "后台任务" }, 0);
       }

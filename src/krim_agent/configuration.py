@@ -653,6 +653,16 @@ def load_configuration(
             if execution.slim_core_tools is not None
             else standalone_preset
         )
+        raw_subagents = raw.get("subagents") if isinstance(raw.get("subagents"), dict) else {}
+        effective_subagents = root.subagents
+        if standalone_preset:
+            from krim_agent.subagents.configuration import standalone_default_subagents
+
+            effective_subagents = standalone_default_subagents(
+                root.subagents,
+                explicit_enabled="enabled" in raw_subagents,
+                explicit_profiles=bool(raw_subagents.get("profiles")),
+            )
         settings = Settings(
             database=root.storage.database,
             provider="http",
@@ -733,7 +743,7 @@ def load_configuration(
             "deployment_mode": root.deployment_mode,
             "model": root.model.model_dump(mode="json") if root.model is not None else None,
             "models": {name: route.model_dump(mode="json") for name, route in root.models.items()},
-            "subagents": root.subagents.model_dump(mode="json"),
+            "subagents": effective_subagents.model_dump(mode="json"),
             "collaboration": root.collaboration.model_dump(mode="json"),
             "execution": execution.model_dump(mode="json"),
             "environment": {
@@ -773,7 +783,7 @@ def load_configuration(
             snapshot=snapshot,
             legacy_environment_variables=legacy,
             models=models,
-            subagents=root.subagents,
+            subagents=effective_subagents,
             collaboration=root.collaboration,
             observability=observability_config,
         )

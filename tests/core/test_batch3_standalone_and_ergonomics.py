@@ -219,13 +219,25 @@ def test_standalone_core_tool_classifier() -> None:
     def spec(name: str) -> ToolSpec:
         return ToolSpec(name, EditHunk, noop, {"type": "object"}, "v1", "d" * 64)
 
-    for core in ("read", "write", "edit", "shell", "preview_status", "ask_user", "custom_echo"):
+    for core in (
+        "read",
+        "write",
+        "edit",
+        "shell",
+        "preview_status",
+        "ask_user",
+        "plan_read",
+        "spawn_agent",
+        "wait_agent",
+        "send_message",
+        "custom_echo",
+    ):
         assert _is_standalone_core_tool(spec(core)) is True
     for hidden in (
         "remove",
         "collab_create_agent",
-        "spawn_agent",
-        "plan_read",
+        "workspace_diff",
+        "workspace_integrate",
         "goal_status",
         "memory_list",
         "git_push",
@@ -274,7 +286,7 @@ async def test_slim_core_tools_and_hide_view_image_when_disallowed(
                             "type": "function",
                             "function": {
                                 "name": "tool_search",
-                                "arguments": json.dumps({"names": ["plan_read"]}),
+                                "arguments": json.dumps({"names": ["goal_status"]}),
                             },
                         }
                     ]
@@ -337,19 +349,19 @@ async def test_slim_core_tools_and_hide_view_image_when_disallowed(
         result = await app.sessions.wait(LOCAL, "local", session.id, turn.id)
         assert result.status == "completed", result.code
 
-        # Step 0 tool schemas: view_image, remove, collab_* hidden; plan_read deferred
+        # Step 0 tool schemas: view_image, remove, collab_* hidden; goal_status deferred
         step0_tools = {item["function"]["name"] for item in requests[0].get("tools", [])}
         assert "tool_search" in step0_tools
         assert "ask_user" in step0_tools
+        assert "plan_read" in step0_tools
         assert "view_image" not in step0_tools
         assert "remove" not in step0_tools
         assert not any(name.startswith("collab_") for name in step0_tools)
-        assert "plan_read" not in step0_tools
         assert "goal_status" not in step0_tools
 
-        # Step 1: plan_read was activated on demand via tool_search!
+        # Step 1: goal_status was activated on demand via tool_search!
         step1_tools = {item["function"]["name"] for item in requests[1].get("tools", [])}
-        assert "plan_read" in step1_tools
+        assert "goal_status" in step1_tools
 
         # Session-level reasoning_effort override ("medium" instead of host "xhigh")
         assert requests[0].get("reasoning_effort") == "medium"

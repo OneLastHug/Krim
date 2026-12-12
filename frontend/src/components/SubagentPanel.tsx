@@ -17,19 +17,21 @@ import { runReason } from "../lib/copy";
 import "./subagent-panel.css";
 
 export type SubagentsState = ReturnType<typeof useSubagents>;
-const labels = { running: "运行中", approval: "等待批准", completed: "已完成", error: "失败", idle: "空闲", closed: "已关闭" };
+const labels = { running: "运行中", waiting: "待回复", approval: "等待批准", completed: "已完成", error: "失败", idle: "空闲", closed: "已关闭" };
 
 export function SubagentStatus({ member }: { member: SubagentMember }) {
   const state = subagentState(member);
-  const Icon = state === "running" ? LoaderCircle : state === "approval" ? Shield : state === "completed" ? Check : state === "error" ? X : Clock3;
+  const Icon = state === "running" ? LoaderCircle : state === "approval" || state === "waiting" ? Shield : state === "completed" ? Check : state === "error" ? X : Clock3;
   return <Icon aria-hidden="true" className={state === "running" ? "sa-spin" : undefined}/>;
 }
 
 export function SubagentSummary({ state, chat }: { state: SubagentsState; chat: SessionState }) {
   if (!state.available || (!state.members.length && !state.error)) return null;
   const running = state.members.filter(member => subagentState(member) === "running").length;
+  const waiting = state.members.filter(member => subagentState(member) === "waiting").length;
   const approvals = state.members.filter(member => subagentState(member) === "approval").length;
-  return <div className="sa-task-strip"><button type="button" className="sa-task-toggle" onClick={() => openDevelopmentPanel(chat, "subagents")}><GitFork aria-hidden="true"/><strong>后台任务</strong><span>{state.error && !state.members.length ? "暂时无法读取" : running ? `${running} 运行中${approvals ? ` · ${approvals} 等待批准` : ""}` : approvals ? `${approvals} 等待批准` : `${state.members.length} 个子代理`}</span><ChevronRight aria-hidden="true"/></button></div>;
+  const pending = approvals + waiting;
+  return <div className="sa-task-strip"><button type="button" className="sa-task-toggle" onClick={() => openDevelopmentPanel(chat, "subagents")}><GitFork aria-hidden="true"/><strong>后台任务</strong><span>{state.error && !state.members.length ? "暂时无法读取" : running ? `${running} 运行中${pending ? ` · ${pending} 待处理` : ""}` : approvals ? `${approvals} 等待批准` : waiting ? `${waiting} 待回复` : `${state.members.length} 个子代理`}</span><ChevronRight aria-hidden="true"/></button></div>;
 }
 
 function textOf(value: unknown): string {
