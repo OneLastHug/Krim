@@ -73,6 +73,9 @@ class CollaborationApplication:
         )
         self.messages = MessageService(self.store, self.authorizer)
         self.deliveries = DeliveryService(self.store, self.authorizer)
+        self.messages.on_enqueued = self.notify_execution
+        self.conversations.on_activity = self.notify_execution
+        self.agents.on_activity = self.notify_execution
         from krim_agent.collaboration.workspaces.action_execution import (
             PeerWorkspaceActionExecution,
         )
@@ -211,6 +214,10 @@ class CollaborationApplication:
         host.model_ready_in_transaction = model_ready
         self.store.turn_role_prompt = self.execution.role_prompt_in_transaction
 
+    def notify_execution(self) -> None:
+        if self.execution is not None:
+            self.execution.wake.set()
+
     async def start(self) -> None:
         self._live()
         if self.execution is not None:
@@ -232,7 +239,9 @@ class CollaborationApplication:
             "actor": actor.principal_id, "conversation": conversation_id,
         })[:56]
 
-        async def resolve(connection: AsyncConnection) -> GrantContext:
+        async def inspect(
+            connection: AsyncConnection,
+        ) -> tuple[GrantContext, bool, tuple[str, ...] | None]:
             self.validate_actor(actor)
             conv = await self.repository.conversation_in_transaction(connection, conversation_id)
             if conv["workspace_id"] != workspace_id:
@@ -286,13 +295,35 @@ class CollaborationApplication:
                     if previous is not None else self.application.subagents is not None
                 ),
             )
-            if previous is not None and previous["context"] != grant_body(grant):
+            changed = previous is None or previous["context"] != grant_body(grant)
+            if previous is not None and changed:
                 grant = grant.model_copy(update={"revision": revision + 1})
-            allowed = previous["allowed_agent_ids"] if previous is not None else None
-            await self.repository.put_grant_in_transaction(
-                connection, grant,
-                allowed_agent_ids=tuple(allowed) if allowed is not None else None,
+            allowed = (
+                tuple(previous["allowed_agent_ids"])
+                if previous is not None and previous["allowed_agent_ids"] is not None
+                else None
             )
+            return grant, changed, allowed
+
+        # Read-only fast path: skip work_write when the grant is unchanged (C-P4).
+        async def fast_read(connection: AsyncConnection) -> GrantContext | None:
+            grant, changed, _ = await inspect(connection)
+            if changed:
+                return None
+            await self.authorizer.recheck(grant, connection=connection)
+            self.validate_actor(actor)
+            return grant
+
+        existing = await self.store.work_read(fast_read)
+        if existing is not None:
+            return existing
+
+        async def resolve(connection: AsyncConnection) -> GrantContext:
+            grant, changed, allowed = await inspect(connection)
+            if changed:
+                await self.repository.put_grant_in_transaction(
+                    connection, grant, allowed_agent_ids=allowed,
+                )
             await self.authorizer.recheck(grant, connection=connection)
             self.validate_actor(actor)
             return grant

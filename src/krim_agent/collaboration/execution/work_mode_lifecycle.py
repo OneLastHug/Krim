@@ -201,16 +201,8 @@ class WorkModeLifecycleMixin:
                 raise ServiceError("permission_denied", 403)
         else:
             raise ServiceError("permission_denied", 403)
-        if require_latest and message.sender.kind == "human":
-            latest = await conn.scalar(select(collab_messages.c.id).where(
-                collab_messages.c.conversation_id == message.conversation_id,
-                collab_messages.c.topic_id == message.topic_id,
-                collab_messages.c.body["sender"]["kind"].as_string() == "human",
-                collab_messages.c.body["sender"]["id"].as_string() == message.sender.id,
-                collab_messages.c.body["origin"]["source"].as_string() == "krim",
-            ).order_by(collab_messages.c.seq.desc()).limit(1))
-            if latest != message_id:
-                raise ServiceError("source_changed")
+        # Sending a second human message in a group chat must never break an
+        # in-flight delivery addressed by an earlier message (C-B2).
         await self._check_grant_chain(conn, grant)
         return message
 
@@ -255,10 +247,25 @@ class WorkModeLifecycleMixin:
         prior_source = (getattr(selection.request, "baseline_source", None)
                         if selection is not None else None)
         if preference.mode is None and preference.baseline_source is None:
-            if prior_source == "working_tree":
-                # Today's dirty files need today's instruction. A saved mode
-                # does not authorize a new snapshot of uncommitted changes.
-                raise ServiceError("permission_denied", 403)
+            if prior_source == "working_tree" and selection is not None:
+                # working_tree is a single-delivery opt-in; revert cleanly to
+                # git_head on subsequent ordinary messages instead of 403-bricking (C-B3).
+                fallback_req = PeerWorkspaceSelectionRequest.model_validate({
+                    "request_key": "user-mode-reset-" + claim.delivery.id,
+                    "expected_revision": selection.revision,
+                    "mode": selection.request.mode,
+                    "suggested_mode": selection.request.suggested_mode,
+                    "access": selection.request.access,
+                    "reason": "Reset single-delivery working_tree baseline to git_head.",
+                    "baseline_source": "git_head",
+                    "source_message_id": message.id,
+                    "selection_source": "default",
+                })
+                result = await self._workspace_lifecycle().set_selection(
+                    conn, grant, claim.delivery.conversation_id,
+                    claim.delivery.target.agent_id, fallback_req,
+                )
+                return cast(PeerWorkspaceSelection, result)
             return selection
         mode = (preference.mode or (selection.request.mode if selection is not None
                                     else self.collaboration.configuration.default_work_mode))

@@ -6,11 +6,14 @@ origin or output endpoint list in client bodies. Trace links reuse existing APIs
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+import asyncio
+import time
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, Literal, cast
 
 from fastapi import APIRouter, FastAPI, Query, Request
+from fastapi.responses import StreamingResponse
 from pydantic import Field, field_validator
 
 from krim_agent.collaboration.agents import AgentConfiguration, AgentService
@@ -26,8 +29,8 @@ from krim_agent.collaboration.contracts import (
 from krim_agent.collaboration.conversations import ConversationCreate, ConversationService
 from krim_agent.collaboration.deliveries import DeliveryService
 from krim_agent.collaboration.messages import MessageEdit, MessageService
-from krim_agent.collaboration.work_modes import WorkModeService, selection_request_payload
-from krim_agent.contracts import ServiceError, StrictModel
+from krim_agent.collaboration.work_modes import selection_request_payload
+from krim_agent.contracts import ServiceError, StrictModel, encoded
 from krim_agent.security import PrincipalContext
 
 from .sessions import principal
@@ -66,10 +69,16 @@ class ConversationCreateBody(StrictModel):
     conversation: ConversationCreate
 
 
+class ConversationUpdateBody(StrictModel):
+    title: str = Field(min_length=1, max_length=256)
+    expected_revision: int = Field(ge=1)
+
+
 class MemberBody(StrictModel):
     participant: ParticipantRef
     expected_revision: int = Field(ge=1)
     status: Literal["active", "paused", "left"] = "active"
+    share_history: bool | None = None
 
 
 class ConversationProjectBody(StrictModel):
@@ -86,7 +95,7 @@ class TopicBody(StrictModel):
 class PeerWorkspaceSelectionBody(StrictModel):
     request_key: Key
     expected_revision: int = Field(ge=0)
-    mode: Literal["auto", "shared", "isolated"]
+    mode: Literal["adaptive", "auto", "shared", "isolated"]
     suggested_mode: Literal["shared", "isolated"] = "shared"
     stable_input: bool = False
     access: Literal["read", "write"] = "write"
@@ -233,6 +242,31 @@ def mount_collaboration(
             expected_version=body.expected_version,
         )
 
+    @router.delete("/agents/{agent_id}")
+    async def delete_agent(
+        request: Request,
+        workspace_id: str,
+        agent_id: str,
+        expected_version: int | None = Query(default=None, ge=1),
+    ) -> Any:
+        actor = principal(request)
+        agents = current(request).agents
+        view = await agents.get(actor, workspace_id, agent_id)
+        version = (
+            expected_version
+            if expected_version is not None
+            else view.configuration.agent.version
+        )
+        if view.status == "archived" and view.configuration.agent.version == version:
+            return view
+        return await agents.set_status(
+            actor,
+            workspace_id,
+            agent_id,
+            "archived",
+            expected_version=version,
+        )
+
     @router.get("/subagent-profiles")
     async def list_subagent_profiles(request: Request, workspace_id: str) -> Any:
         actor = principal(request)
@@ -302,6 +336,21 @@ def mount_collaboration(
             principal(request), workspace_id, conversation_id
         )
 
+    @router.patch("/conversations/{conversation_id}")
+    async def update_conversation(
+        request: Request,
+        workspace_id: str,
+        conversation_id: str,
+        body: ConversationUpdateBody,
+    ) -> Any:
+        return await current(request).conversations.rename(
+            principal(request),
+            workspace_id,
+            conversation_id,
+            body.title,
+            expected_revision=body.expected_revision,
+        )
+
     @router.get("/conversations/{conversation_id}/profiles")
     async def get_profiles(request: Request, workspace_id: str, conversation_id: str) -> Any:
         items = await current(request).conversations.profiles(
@@ -342,7 +391,20 @@ def mount_collaboration(
             body.participant,
             expected_revision=body.expected_revision,
             status=body.status,
+            share_history=body.share_history,
         )
+
+    @router.get("/conversations/{conversation_id}/topics")
+    async def list_topics(
+        request: Request,
+        workspace_id: str,
+        conversation_id: str,
+        limit: int = Query(default=100, ge=1, le=200),
+    ) -> Any:
+        items = await current(request).conversations.list_topics(
+            principal(request), workspace_id, conversation_id, limit=limit,
+        )
+        return {"items": list(items)}
 
     @router.post("/conversations/{conversation_id}/topics")
     async def create_topic(
@@ -430,6 +492,77 @@ def mount_collaboration(
             grant, conversation_id=conversation_id, after_seq=after_seq, limit=limit
         )
 
+    @router.get("/conversations/{conversation_id}/events/stream")
+    async def stream_events(
+        request: Request,
+        workspace_id: str,
+        conversation_id: str,
+        after_seq: int = Query(default=0, ge=0),
+        heartbeat_seconds: float = Query(default=15.0, ge=1.0, le=60.0),
+        follow: bool = Query(default=True),
+    ) -> StreamingResponse:
+        active_domain = current(request)
+        grant = await grant_for(request, workspace_id, conversation_id, "read")
+
+        async def frames() -> AsyncIterator[str]:
+            cursor = after_seq
+            last_heartbeat = time.monotonic()
+            recheck_at = last_heartbeat + 5.0
+            current_grant = grant
+            try:
+                while True:
+                    if await request.is_disconnected():
+                        return
+                    now = time.monotonic()
+                    if now >= recheck_at:
+                        try:
+                            current_grant = await grant_for(
+                                request, workspace_id, conversation_id, "read",
+                            )
+                        except ServiceError as err:
+                            yield (
+                                "event: error\ndata: "
+                                + encoded({"code": err.code})
+                                + "\n\n"
+                            )
+                            return
+                        recheck_at = now + 5.0
+                    batch = await active_domain.messages.events(
+                        current_grant,
+                        conversation_id=conversation_id,
+                        after_seq=cursor,
+                        limit=200,
+                    )
+                    if batch:
+                        for event in batch:
+                            cursor = max(cursor, event.seq)
+                            yield (
+                                f"id: {event.seq}\n"
+                                f"event: {event.kind}\n"
+                                f"data: {encoded(event.model_dump(mode='json'))}\n\n"
+                            )
+                        last_heartbeat = time.monotonic()
+                        continue
+                    if not follow:
+                        return
+                    now = time.monotonic()
+                    if now - last_heartbeat >= heartbeat_seconds:
+                        yield ": heartbeat\n\n"
+                        last_heartbeat = now
+                    await asyncio.sleep(0.25)
+            except asyncio.CancelledError:
+                raise
+            except ServiceError as err:
+                yield "event: error\ndata: " + encoded({"code": err.code}) + "\n\n"
+            except Exception:
+                yield 'event: error\ndata: {"code":"storage_unavailable"}\n\n'
+
+        return StreamingResponse(
+            frames(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+        )
+
     @router.get("/conversations/{conversation_id}/deliveries")
     async def get_deliveries(
         request: Request,
@@ -451,7 +584,11 @@ def mount_collaboration(
         delivery_id: str,
     ) -> Any:
         grant = await grant_for(request, workspace_id, conversation_id, "control")
-        await current(request).deliveries.cancel(grant, delivery_id)
+        exec_svc = getattr(collaboration(request), "execution", None)
+        if exec_svc is not None and hasattr(exec_svc, "stop_delivery"):
+            await exec_svc.stop_delivery(grant, delivery_id)
+        else:
+            await current(request).deliveries.cancel(grant, delivery_id)
         return {"cancelled": True}
 
     def execution_service(request: Request) -> Any:
@@ -480,26 +617,10 @@ def mount_collaboration(
 
         grant = await grant_for(request, workspace_id, conversation_id, "control")
         execution = execution_service(request)
-        source_message = None
-        if body.baseline_source == "working_tree":
-            if body.source_message_id is None:
-                raise ServiceError("permission_denied", 403)
-            source_message = await WorkModeService(execution).selection_message(
-                grant, body.source_message_id,
-            )
-        payload = selection_request_payload(
-            body.model_dump(mode="json"), source_message=source_message,
-        )
+        payload = selection_request_payload(body.model_dump(mode="json"))
         if any(key not in PeerWorkspaceSelectionRequest.model_fields for key in payload):
             raise ServiceError("workspace_contract_required")
         selection = PeerWorkspaceSelectionRequest.model_validate(payload)
-        if body.baseline_source == "working_tree":
-            # The final source-message check must share the selection write
-            # transaction. A preliminary read is not authority across this await.
-            atomic_select = getattr(execution, "set_workspace_selection_from_message", None)
-            if atomic_select is None:
-                raise ServiceError("workspace_contract_required")
-            return await atomic_select(grant, conversation_id, agent_id, selection)
         return await execution.set_workspace_selection(
             grant, conversation_id, agent_id, selection,
         )

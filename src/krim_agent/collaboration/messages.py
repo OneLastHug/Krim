@@ -108,6 +108,7 @@ class MessageService:
         self.origin_admission = origin_admission
         self.agent_origin_admission = agent_origin_admission
         self.repository = CollaborationRepository(store)
+        self.on_enqueued: Any = None
 
     async def _check(self, conn: AsyncConnection, grant: GrantContext) -> None:
         await self.repository.check_grant_in_transaction(conn, grant)
@@ -180,6 +181,7 @@ class MessageService:
                 })
             return {
                 "conversation_id": conversation_id, "conversation_kind": conversation["kind"],
+                "conversation_revision": conversation["revision"],
                 "membership_revision": conversation["membership_revision"], "members": members,
                 "next_after_agent_id": members[-1]["agent_id"] if len(rows) > limit else None,
             }
@@ -215,8 +217,6 @@ class MessageService:
             grant.requester,
         )
         minimum = member["joined_visibility_revision"]
-        if current_segment:
-            minimum = max(minimum, grant.output_audience.visibility_revision)
         if minimum > message.output_audience.visibility_revision:
             raise ServiceError("permission_denied", 403)
         return message
@@ -510,7 +510,10 @@ class MessageService:
                 await self.publication.enqueue_in_transaction(conn, message)
             return result
 
-        return await self.store.work_write(operation, lambda: self.store.work_read(existing))
+        accepted = await self.store.work_write(operation, lambda: self.store.work_read(existing))
+        if accepted.deliveries and self.on_enqueued is not None:
+            self.on_enqueued()
+        return accepted
 
     async def messages(
         self,
@@ -538,12 +541,11 @@ class MessageService:
             )
             if topic_id is not None:
                 query = query.where(collab_messages.c.topic_id == topic_id)
-            # Filter in SQL so hidden history never consumes the page size.
+            # Filter by member's own joined_visibility_revision so existing
+            # members and owner never lose prior history when membership changes (C-B4).
             query = query.where(
                 collab_messages.c.body["output_audience"]["visibility_revision"].as_integer()
-                >= max(
-                    member["joined_visibility_revision"], grant.output_audience.visibility_revision
-                ),
+                >= member["joined_visibility_revision"],
             )
             rows = (
                 await conn.execute(query.order_by(collab_messages.c.seq).limit(limit))
@@ -575,10 +577,7 @@ class MessageService:
                         collab_events.c.conversation_id == conversation_id,
                         collab_events.c.seq > after_seq,
                         collab_events.c.visibility_revision
-                        >= max(
-                            member["joined_visibility_revision"],
-                            grant.output_audience.visibility_revision,
-                        ),
+                        >= member["joined_visibility_revision"],
                     )
                     .order_by(collab_events.c.seq)
                     .limit(limit)

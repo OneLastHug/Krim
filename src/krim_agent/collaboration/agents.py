@@ -76,6 +76,7 @@ class AgentService:
         self.store = store
         self.validate_actor = validate_actor
         self.validate_model = validate_model
+        self.on_activity: Callable[[], None] | None = None
 
     def _actor(self, actor: PrincipalContext, workspace_id: str, *, write: bool = False) -> None:
         if self.validate_actor is not None:
@@ -221,7 +222,24 @@ class AgentService:
             rows = (
                 (
                     await conn.execute(
-                        select(collab_agents)
+                        select(
+                            collab_agents.c.id,
+                            collab_agents.c.workspace_id,
+                            collab_agents.c.owner_id,
+                            collab_agents.c.status,
+                            collab_agents.c.created_at,
+                            collab_agent_versions.c.body.label("version_body"),
+                        )
+                        .select_from(
+                            collab_agents.join(
+                                collab_agent_versions,
+                                (collab_agents.c.id == collab_agent_versions.c.agent_id)
+                                & (
+                                    collab_agents.c.current_version
+                                    == collab_agent_versions.c.version
+                                ),
+                            )
+                        )
                         .where(
                             collab_agents.c.workspace_id == workspace_id,
                             collab_agents.c.owner_id == actor.principal_id,
@@ -234,7 +252,16 @@ class AgentService:
                 .mappings()
                 .all()
             )
-            return tuple([await self._view(conn, row) for row in rows])
+            return tuple(
+                AgentView(
+                    workspace_id=row["workspace_id"],
+                    owner_id=row["owner_id"],
+                    status=row["status"],
+                    configuration=AgentVersion.model_validate(row["version_body"]),
+                    created_at=row["created_at"],
+                )
+                for row in rows
+            )
 
         return await self.store.work_read(read)
 
@@ -364,4 +391,7 @@ class AgentService:
             view = await self.get(actor, workspace_id, agent_id)
             return view if view.status == status else None
 
-        return await self.store.work_write(operation, confirm)
+        updated = await self.store.work_write(operation, confirm)
+        if status == "active" and self.on_activity is not None:
+            self.on_activity()
+        return updated

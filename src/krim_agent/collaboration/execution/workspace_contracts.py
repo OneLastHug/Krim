@@ -28,7 +28,7 @@ PreparationPhase = Literal["pending", "ready", "failed", "unknown", "retired"]
 class PeerWorkspaceSelectionRequest(StrictModel):
     request_key: Key
     expected_revision: int = Field(ge=0)
-    mode: Literal["auto", "shared", "isolated"]
+    mode: Literal["adaptive", "auto", "shared", "isolated"]
     suggested_mode: Literal["shared", "isolated"] = "shared"
     stable_input: bool = False
     access: Literal["read", "write"] = "write"
@@ -43,7 +43,7 @@ class PeerWorkspaceSelectionRequest(StrictModel):
 
     @property
     def effective_mode(self) -> Literal["shared", "isolated"]:
-        if self.mode != "auto":
+        if self.mode in {"shared", "isolated"}:
             return self.mode
         return "isolated" if self.stable_input else self.suggested_mode
 

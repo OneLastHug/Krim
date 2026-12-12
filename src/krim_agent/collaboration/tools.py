@@ -38,12 +38,12 @@ from krim_agent.tools.session import (
 
 
 class CreateAgent(StrictModel):
-    request_key: Key
+    request_key: Key | None = None
     configuration: AgentConfiguration
 
 
 class CreateConversation(StrictModel):
-    request_key: Key
+    request_key: Key | None = None
     title: str = Field(min_length=1, max_length=256)
     agent_ids: tuple[Key, ...] = ()
 
@@ -62,7 +62,7 @@ class ReadConversation(StrictModel):
 
 
 class SendMessage(StrictModel):
-    request_key: Key
+    request_key: Key | None = None
     conversation_id: Key
     text: str = Field(min_length=1, max_length=262144)
     topic_id: Key | None = None
@@ -288,14 +288,23 @@ def bundle(execution: Any, resolve: SessionScopeResolver) -> ToolBundle:
             ))
         if isinstance(parsed, (CreateAgent, CreateConversation, Invite)) and peer:
             raise ServiceError("permission_denied", 403)
+        def _effective_key(explicit: str | None) -> str:
+            if explicit:
+                return explicit
+            return "auto-" + hashlib.sha256(
+                f"{invocation.run_id}:{invocation.call_id}".encode(),
+            ).hexdigest()[:48]
+
         if isinstance(parsed, CreateAgent):
+            req_key = _effective_key(parsed.request_key)
             result = await collaboration.agents.create(
                 scope.actor, scope.workspace_id, parsed.configuration,
                 agent_id="role-" + hashlib.sha256(
-                    (scope.actor.principal_id + ":" + parsed.request_key).encode(),
+                    (scope.actor.principal_id + ":" + req_key).encode(),
                 ).hexdigest()[:56],
             )
         elif isinstance(parsed, CreateConversation):
+            req_key = _effective_key(parsed.request_key)
             result = await collaboration.conversations.create(
                 scope.actor, scope.workspace_id,
                 ConversationCreate(
@@ -303,7 +312,7 @@ def bundle(execution: Any, resolve: SessionScopeResolver) -> ToolBundle:
                     participants=tuple(ParticipantRef(kind="agent", id=identity)
                                        for identity in parsed.agent_ids),
                 ), conversation_id="group-" + hashlib.sha256(
-                    (scope.actor.principal_id + ":" + parsed.request_key).encode(),
+                    (scope.actor.principal_id + ":" + req_key).encode(),
                 ).hexdigest()[:56],
             )
         elif isinstance(parsed, Invite):
@@ -346,7 +355,8 @@ def bundle(execution: Any, resolve: SessionScopeResolver) -> ToolBundle:
                     await value.stop_delivery(grant, parsed.delivery_id)
                 return {"cancel_requested": True}
             request = MessageRequest(
-                request_key=parsed.request_key, conversation_id=parsed.conversation_id,
+                request_key=_effective_key(parsed.request_key),
+                conversation_id=parsed.conversation_id,
                 topic_id=parsed.topic_id, content=(TextBlock(text=parsed.text),),
                 audience=parsed.audience, reply_to=parsed.reply_to,
             )

@@ -86,6 +86,14 @@ _READS = frozenset({
     "read", "list", "find", "search", "workspace_read", "workspace_search",
     "sandbox_read", "sandbox_list", "sandbox_find", "sandbox_search", "sandbox_preview_replace",
 })
+_COPY_LOCAL_TOOLS = frozenset({
+    "shell", "read", "list", "find", "search", "write", "edit",
+    "workspace_read", "workspace_search", "workspace_write", "command_run",
+    "sandbox_read", "sandbox_list", "sandbox_find", "sandbox_search",
+    "sandbox_preview_replace", "sandbox_write", "sandbox_mkdir",
+    "sandbox_remove", "sandbox_patch", "sandbox_rename",
+    "sandbox_command_run", "sandbox_task_start",
+})
 
 
 @dataclass
@@ -97,6 +105,7 @@ class _Effect:
     scope: SessionToolScope
     generation: int
     mode: Literal["shared", "exclusive"] | None
+    isolated_copy_path: str = ""
     lease: ResourceLease | None = None
     active: bool = True
 
@@ -322,11 +331,74 @@ class CollaborationResourceHost:
             raise ServiceError("target_binding_changed")
         for lock in claim.locks:
             if (lock.resource.namespace != "project"
-                    or lock.resource.resource_id != scope.project_id):
+                    or lock.resource.resource_id != scope.project_id
+                    or lock.resource.path != effect.isolated_copy_path):
                 raise ServiceError("permission_denied", 403)
             access = await resolve_project_access(conn, scope.actor, lock.resource.resource_id)
             access.require(write=lock.mode == "exclusive")
         self._effect()
+
+    async def _isolated_copy_path(
+        self, conn: AsyncConnection, scope: SessionToolScope, spec: ToolSpec,
+    ) -> str:
+        """Return the managed isolated copy prefix for copy-local tools so isolated peers/subagents
+        can execute concurrently without serializing on the shared project root (C-P2).
+        """
+        if scope.project_id is None or spec.source is not None:
+            return ""
+        name = LEGACY_PROJECT_NAMES.get(spec.name, spec.name)
+        if name not in _COPY_LOCAL_TOOLS:
+            return ""
+
+        def _valid_copy(raw: Any) -> str:
+            if (isinstance(raw, str) and raw.startswith(".krim/subagent-workspaces/")
+                    and "\\" not in raw and ".." not in raw.split("/")):
+                return raw.rstrip("/")
+            return ""
+
+        # 1. Check isolated collaboration peer segment (only once preparation is ready).
+        from krim_agent.storage.collaboration_execution_models import execution_segments
+        from krim_agent.storage.peer_workspace_models import peer_workspace_preparations
+
+        seg = (await conn.execute(select(
+            execution_segments.c.id, execution_segments.c.workspace,
+        ).where(execution_segments.c.session_id == scope.session_id))).mappings().first()
+        if seg is not None:
+            ws = seg["workspace"]
+            if isinstance(ws, dict) and ws.get("mode") == "isolated":
+                prep = (await conn.execute(select(
+                    peer_workspace_preparations.c.phase, peer_workspace_preparations.c.intent,
+                ).where(
+                    peer_workspace_preparations.c.segment_id == seg["id"],
+                ))).mappings().first()
+                if prep is not None and prep["phase"] == "ready":
+                    directory = (
+                        prep["intent"].get("assignment", {}).get("directory")
+                        if isinstance(prep["intent"], dict) else None
+                    )
+                    return _valid_copy(directory)
+            return ""
+
+        # 2. Check isolated subagent child run (only once workspace_prepared is recorded).
+        from krim_agent.storage.models import run_events
+        from krim_agent.storage.subagent_models import subagent_child_runs
+
+        child = (await conn.execute(select(
+            subagent_child_runs.c.agent_id, subagent_child_runs.c.owner_session_id,
+        ).where(subagent_child_runs.c.run_id == scope.run_id))).mappings().first()
+        if child is not None:
+            prepared_data = await conn.scalar(select(run_events.c.data).select_from(
+                run_events.join(
+                    subagent_child_runs, run_events.c.run_id == subagent_child_runs.c.run_id,
+                )
+            ).where(
+                subagent_child_runs.c.agent_id == child["agent_id"],
+                subagent_child_runs.c.owner_session_id == child["owner_session_id"],
+                run_events.c.kind == "workspace_prepared",
+            ).order_by(run_events.c.at.desc()).limit(1))
+            if isinstance(prepared_data, dict):
+                return _valid_copy(prepared_data.get("directory"))
+        return ""
 
     async def _canonicalize(
         self, resource: ResourceKey, connection: AsyncConnection,
@@ -335,7 +407,7 @@ class CollaborationResourceHost:
         effect = self._effect()
         canonical = await self.registration(key, conn) if self.registration is not None else key
         if (canonical.namespace != "project" or canonical.resource_id != effect.scope.project_id
-                or canonical.path):
+                or canonical.path != effect.isolated_copy_path):
             raise ServiceError("permission_denied", 403)
         project = await conn.scalar(select(sandbox_projects.c.project_id).where(
             sandbox_projects.c.project_id == canonical.resource_id,
@@ -423,15 +495,20 @@ class CollaborationResourceHost:
             raise ServiceError("self_wait")
         generation = await self.register_producer(invocation.run_id)
 
-        async def read(conn: AsyncConnection) -> SessionToolScope:
-            return await self._scope(conn, invocation, spec)
+        async def read(conn: AsyncConnection) -> tuple[SessionToolScope, str]:
+            resolved_scope = await self._scope(conn, invocation, spec)
+            copy_path = await self._isolated_copy_path(conn, resolved_scope, spec)
+            return resolved_scope, copy_path
 
-        scope = await self.store.work_read(read)
+        scope, isolated_copy_path = await self.store.work_read(read)
         mode = self._mode(spec)
         if (scope.project_id is None and spec.source is None
                 and spec.capability in {"read", "write", "search", "command"}):
             raise ServiceError("workspace_contract_required")
-        effect = _Effect(self, producer, invocation, spec, scope, generation, mode)
+        effect = _Effect(
+            self, producer, invocation, spec, scope, generation, mode,
+            isolated_copy_path=isolated_copy_path,
+        )
         token = _EFFECT.set(effect)
         try:
             if scope.project_id is None or mode is None:
@@ -452,7 +529,7 @@ class CollaborationResourceHost:
                 yield
                 return
             locks = (ResourceLock(resource=ResourceKey(
-                namespace="project", resource_id=scope.project_id,
+                namespace="project", resource_id=scope.project_id, path=isolated_copy_path,
             ), mode=mode),)
             timeout = context.timeout
             rejected: BaseException | None = None
@@ -483,7 +560,6 @@ class CollaborationResourceHost:
                 try:
                     effect.lease = lease
                     try:
-                        await self.coordinator.check(lease)
                         await self._sandbox_predispatch(effect, parameters, context)
                         await self._before_effect(effect)
                     except BaseException as error:

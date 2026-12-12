@@ -48,7 +48,7 @@ def validate_avatar_url(value: object) -> str | None:
         return cleaned
     raise ValueError("avatar_url must be an http(s) URL, raster base64 image, or preset token")
 
-RequestedWorkMode = Literal["auto", "shared", "isolated"]
+RequestedWorkMode = Literal["adaptive", "auto", "shared", "isolated"]
 EffectiveWorkMode = Literal["shared", "isolated"]
 DeliveryStatus = Literal[
     "queued", "held", "running", "waiting_input", "waiting_child", "waiting_resource",

@@ -1718,24 +1718,29 @@ class RunService:
         if reconcile is not None:
             from krim_agent.storage.collaboration_execution_models import execution_continuations
 
-            async def resolve_actions(conn: Any) -> list[str]:
-                candidates = list((await conn.execute(select(runs.c.id).join(
+            async def find_candidates(conn: Any) -> list[str]:
+                return list((await conn.execute(select(runs.c.id).join(
                     execution_continuations,
                     execution_continuations.c.consumer_run_id == runs.c.id,
                 ).where(runs.c.status == "awaiting", runs.c.stop_requested == 0,
                         execution_continuations.c.consumer_state.in_(("waiting", "admitted"))))
                 ).scalars())
-                resolved = []
-                for candidate in candidates:
-                    if await reconcile(conn, candidate) is not None:
-                        resolved.append(candidate)
-                return resolved
 
-            from krim_agent.storage.sqlite import SQLiteStore
+            candidates = await self.store.work_read(find_candidates)
+            if candidates:
+                async def resolve_actions(conn: Any) -> list[str]:
+                    live = await find_candidates(conn)
+                    resolved = []
+                    for candidate in live:
+                        if await reconcile(conn, candidate) is not None:
+                            resolved.append(candidate)
+                    return resolved
 
-            run_ids.update(await cast(SQLiteStore, self.store).work_write(
-                resolve_actions, lambda: asyncio.sleep(0, result=[]),
-            ))
+                from krim_agent.storage.sqlite import SQLiteStore
+
+                run_ids.update(await cast(SQLiteStore, self.store).work_write(
+                    resolve_actions, lambda: asyncio.sleep(0, result=[]),
+                ))
         for run_id in run_ids:
             snapshot = await self.store.snapshot(run_id)
             if self._all_waits_answered(snapshot):

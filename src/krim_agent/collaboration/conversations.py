@@ -113,12 +113,20 @@ def _message_preview(body: Any) -> str | None:
             text = " ".join(block["text"].split())
             if text:
                 parts.append(text)
-        elif kind == "quote" and isinstance(block.get("excerpt"), str):
-            excerpt = " ".join(block["excerpt"].split())
-            if excerpt:
-                parts.append(excerpt)
-        elif kind == "artifact":
-            parts.append("[产物]")
+        elif kind == "quote":
+            raw_quote = (
+                block.get("text")
+                if isinstance(block.get("text"), str)
+                else block.get("excerpt")
+            )
+            if isinstance(raw_quote, str):
+                excerpt = " ".join(raw_quote.split())
+                if excerpt:
+                    parts.append(excerpt)
+        elif kind in {"artifact", "artifact_ref"}:
+            art = block.get("artifact") if isinstance(block.get("artifact"), dict) else None
+            name = art.get("name") if art and isinstance(art.get("name"), str) else None
+            parts.append(f"[产物: {name}]" if name else "[产物]")
         elif kind == "attachment":
             parts.append("[附件]")
     if not parts:
@@ -143,6 +151,7 @@ class ConversationService:
         self.repository = CollaborationRepository(store)
         self.validate_actor = validate_actor
         self.validate_project = validate_project
+        self.on_activity: Callable[[], None] | None = None
 
     def _actor(self, actor: PrincipalContext, workspace_id: str, *, write: bool = False) -> None:
         if self.validate_actor is not None:
@@ -406,6 +415,7 @@ class ConversationService:
         *,
         expected_revision: int,
         status: Literal["active", "paused", "left"] = "active",
+        share_history: bool | None = None,
     ) -> ConversationView:
         if status not in {"active", "paused", "left"}:
             raise ServiceError("invalid_input", 422)
@@ -440,6 +450,9 @@ class ConversationService:
             # Pausing affects scheduling, not history readers. Joining/leaving rotates readers.
             visibility_changed = row is None or row["status"] == "left" or status == "left"
             visibility = conv["visibility_revision"] + int(visibility_changed)
+            # Standalone single-user default shares prior history unless explicitly False.
+            effective_share = True if share_history is None else share_history
+            joined_vis = 1 if effective_share else visibility
             if row is None:
                 await conn.execute(
                     insert(collab_members).values(
@@ -450,14 +463,14 @@ class ConversationService:
                         participant_id=participant.id,
                         status=status,
                         role="member",
-                        joined_visibility_revision=visibility,
+                        joined_visibility_revision=joined_vis,
                         created_at=time.time(),
                     )
                 )
             else:
                 values: dict[str, Any] = {"status": status}
                 if row["status"] == "left" and status != "left":
-                    values["joined_visibility_revision"] = visibility
+                    values["joined_visibility_revision"] = joined_vis
                 await conn.execute(
                     update(collab_members)
                     .where(
@@ -553,7 +566,10 @@ class ConversationService:
 
             return await self.store.work_read(read)
 
-        return await self.store.work_write(operation, confirm)
+        updated = await self.store.work_write(operation, confirm)
+        if status == "active" and self.on_activity is not None:
+            self.on_activity()
+        return updated
 
     async def set_project(
         self, actor: PrincipalContext, workspace_id: str, conversation_id: str,
@@ -601,7 +617,7 @@ class ConversationService:
             previous = await replay(conn, conv)
             if previous is not None:
                 return previous
-            if conv["kind"] != "group":
+            if conv["kind"] not in {"group", "direct"}:
                 raise ServiceError("invalid_input", 422)
             if conv["revision"] != expected_revision:
                 raise ServiceError("revision_conflict", 409)
@@ -740,6 +756,98 @@ class ConversationService:
             return identity
 
         return await self.store.work_write(operation, lambda: self.store.work_read(existing))
+
+    async def list_topics(
+        self,
+        actor: PrincipalContext,
+        workspace_id: str,
+        conversation_id: str,
+        *,
+        limit: int = 100,
+    ) -> tuple[dict[str, Any], ...]:
+        if not 1 <= limit <= 200:
+            raise ServiceError("invalid_input", 422)
+
+        async def read(conn: AsyncConnection) -> tuple[dict[str, Any], ...]:
+            await self._authorized(conn, actor, workspace_id, conversation_id)
+            rows = (
+                (
+                    await conn.execute(
+                        select(collab_topics)
+                        .where(collab_topics.c.conversation_id == conversation_id)
+                        .order_by(collab_topics.c.created_at, collab_topics.c.id)
+                        .limit(limit)
+                    )
+                )
+                .mappings()
+                .all()
+            )
+            return tuple(
+                {
+                    "id": row["id"],
+                    "conversation_id": row["conversation_id"],
+                    "title": row["title"],
+                    "created_at": row["created_at"],
+                }
+                for row in rows
+            )
+
+        return await self.store.work_read(read)
+
+    async def rename(
+        self,
+        actor: PrincipalContext,
+        workspace_id: str,
+        conversation_id: str,
+        title: str,
+        *,
+        expected_revision: int,
+    ) -> ConversationView:
+        cleaned = title.strip()
+        if not cleaned or len(title) > 256:
+            raise ServiceError("invalid_input", 422)
+
+        async def operation(conn: AsyncConnection) -> ConversationView:
+            conv = await self._authorized(
+                conn, actor, workspace_id, conversation_id, manage=True
+            )
+            if conv["revision"] != expected_revision:
+                raise ServiceError("revision_conflict")
+            if conv["title"] == title:
+                return conversation_view(conv)
+            next_revision = conv["revision"] + 1
+            await conn.execute(
+                update(collab_conversations)
+                .where(collab_conversations.c.id == conversation_id)
+                .values(title=title, revision=next_revision)
+            )
+            event = await self.repository.event_in_transaction(
+                conn,
+                conversation_id,
+                "conversation.updated",
+                {"title": title, "revision": next_revision},
+            )
+            return conversation_view({
+                **conv,
+                "title": title,
+                "revision": next_revision,
+                "event_seq": event.seq,
+            })
+
+        async def confirm() -> ConversationView | None:
+            async def read(conn: AsyncConnection) -> ConversationView | None:
+                conv = await self._authorized(
+                    conn, actor, workspace_id, conversation_id, manage=True
+                )
+                if conv["title"] == title and conv["revision"] in {
+                    expected_revision, expected_revision + 1,
+                }:
+                    return conversation_view(conv)
+                return None
+
+            return await self.store.work_read(read)
+
+        return await self.store.work_write(operation, confirm)
 
     async def profiles(
         self,

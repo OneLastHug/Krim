@@ -553,6 +553,8 @@ def build_session_feature_services(
         if collaboration is None or collaboration.execution is None:
             return None
         execution = collaboration.execution
+        if not await execution.is_peer_run(run_id):
+            return None
         stop = await execution.work_mode_input_boundary(run_id, boundary, checkpoint)
         if stop is not None:
             return stop
@@ -562,6 +564,8 @@ def build_session_feature_services(
         application = get_application()
         collaboration = application.collaboration if application is not None else None
         if collaboration is None or collaboration.execution is None:
+            return None
+        if not await collaboration.execution.is_peer_run(run_id):
             return None
         return await collaboration.execution.resolved_workspace_consumer_action_facts(run_id)
 
