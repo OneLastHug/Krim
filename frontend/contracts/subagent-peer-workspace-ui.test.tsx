@@ -86,24 +86,19 @@ test("current consumer run 与来源 writer run 分别显示", async () => {
   expect(document.querySelector("[data-source-writer-run]")!.textContent).toBe("run-w");
 });
 
-test("环境切换后保留冻结工作区与差异入口，禁用历史操作", async () => {
+test("环境切换后保留冻结工作区与内联差异，禁用历史操作", async () => {
   const review = { ...reviewFixture(), read_only_reason: "environment_binding_changed" };
   const state = stateFixture(review, artifactFixture(null));
   await render(state);
-  expect(document.body.textContent).toContain("项目环境已切换，此处展示原执行的冻结工作区记录");
+  expect(document.body.textContent).toContain("项目环境已切换，此记录仅供只读查看。");
   expect(document.body.textContent).toContain("/workspace");
-  for (const label of ["工作模式", "收集产物", "请求整合", "请求丢弃"]) expect(button(label).disabled).toBe(true);
-  expect(button("查看差异").disabled).toBe(false);
+  for (const label of ["工作模式", "重新收集", "合并到项目", "放弃副本"]) expect(button(label).disabled).toBe(true);
+  expect(document.querySelector(".peer-diff-code")?.textContent).toContain("+b");
   expect(document.body.textContent).not.toContain("重试读取");
 });
 
-test("working_tree 基线在宿主未允许时禁用，允许后可选", async () => {
+test("working_tree 基线可在界面直接勾选（不依赖聊天正则）", async () => {
   await render(stateFixture(reviewFixture({ workingTreeAllowed: false }), artifactFixture(null)));
-  await act(async () => button("工作模式").click());
-  expect(optionByValue("working_tree").disabled).toBe(true);
-  await act(async () => root.unmount()); host.remove();
-  host = document.createElement("div"); document.body.append(host); root = createRoot(host);
-  await render(stateFixture(reviewFixture({ workingTreeAllowed: true }), artifactFixture(null)));
   await act(async () => button("工作模式").click());
   expect(optionByValue("working_tree").disabled).toBe(false);
 });
@@ -116,26 +111,25 @@ test("保存工作模式不强制填写备注，也不再显示提交审批式�
   expect(reason.required).toBe(false);
   expect(button("保存工作模式").disabled).toBe(false);
   expect(document.body.textContent).not.toContain("提交模式请求");
-  expect(document.body.textContent).toContain("操作是否需要确认，由执行策略决定");
 });
 
-test("模型上次选过共享不改变用户的自动配置", async () => {
+test("模型上次选过共享不改变用户的智能配置", async () => {
   const review = reviewFixture();
   review.selection!.request.mode = "shared";
   review.selection!.request.selection_source = "agent";
   await render(stateFixture(review, artifactFixture(null)));
   await act(async () => button("工作模式").click());
-  expect(optionByValue("auto").selected).toBe(true);
+  expect(optionByValue("adaptive").selected).toBe(true);
 });
 
-test("请求整合先出独立确认并回传原 artifact", async () => {
+test("合并到项目先出独立确认并回传原 artifact", async () => {
   const state = stateFixture(reviewFixture(), artifactFixture(null));
   await render(state);
-  await act(async () => button("请求整合").click());
+  await act(async () => button("合并到项目").click());
   expect(state.requestAction).not.toHaveBeenCalled();
-  expect(document.body.textContent).toContain("请求整合此产物？");
+  expect(document.body.textContent).toContain("确认合并到主项目？");
   expect(document.body.textContent).toContain("art-1");
-  await act(async () => button("建立整合请求").click());
+  await act(async () => button("确认合并").click());
   expect(state.requestAction).toHaveBeenCalledOnce();
   const call = vi.mocked(state.requestAction).mock.calls[0]!;
   expect(call[0]).toBe("integrate");
@@ -147,33 +141,32 @@ test("unknown 动作只保留观察入口，无审批也不建新动作", async 
   await render(state);
   const section = document.querySelector('[data-action-state="unknown"]')!;
   expect(section.textContent).toContain("结果未知");
-  expect(section.textContent).toContain("保留原动作，读取状态确认结果。");
   const labels = [...section.querySelectorAll("button")].map(item => item.textContent);
-  expect(labels).toContain("读取原动作结果");
+  expect(labels).toContain("核实原动作结果");
   expect(labels).not.toContain("查看动作审批");
-  expect(button("请求整合").disabled).toBe(true);
+  expect(button("合并到项目").disabled).toBe(true);
 });
 
-test("workspace_conflict 与 remaining 产物保留双方读取入口", async () => {
+test("workspace_conflict 与 remaining 产物保留双方读取入口与语法着色 diff", async () => {
   const review = reviewFixture({ actions: [actionFixture("completed", { code: "workspace_conflict", conflicts: ["plan.md", "note.md"] })], recovery: "remaining" });
   await render(stateFixture(review, artifactFixture("remaining")));
   const section = document.querySelector('[data-action-state="completed"]')!;
   expect(section.textContent).toContain("workspace_conflict");
   expect(section.textContent).toContain("冲突（保留双方）：plan.md、note.md");
-  expect(document.body.textContent).toContain("部分整合后生成的剩余产物。");
   expect(optionByValue("art-1").textContent).toContain("剩余补丁");
-  await act(async () => button("查看差异").click());
-  expect(button("读取项目与副本内容")).toBeTruthy();
+  expect(document.querySelector(".peer-diff-line.is-add")?.textContent).toContain("+b");
+  expect(document.querySelector(".peer-diff-line.is-del")?.textContent).toContain("-a");
+  expect(button("读取项目与副本全文")).toBeTruthy();
 });
 
 test("canApprove 无 canWrite 时写控件禁用而审批入口保留", async () => {
   const review = reviewFixture({ actions: [actionFixture("accepted", null)] });
   await render(stateFixture(review, artifactFixture(null)), false, true);
-  for (const label of ["工作模式", "收集产物", "请求整合", "请求丢弃"]) expect(button(label).disabled).toBe(true);
+  for (const label of ["工作模式", "重新收集", "合并到项目", "放弃副本"]) expect(button(label).disabled).toBe(true);
   expect(button("查看动作审批").disabled).toBe(false);
 });
 
-test("嵌套父弹层下 mode/diff/confirm 用局部背景与层级且互斥，取消不关闭父层", async () => {
+test("嵌套父弹层下 mode/confirm 用局部背景与层级且互斥，取消不关闭父层", async () => {
   const state = stateFixture(reviewFixture(), artifactFixture(null));
   await act(async () => root.render(
     <Dialog open>
@@ -196,12 +189,9 @@ test("嵌套父弹层下 mode/diff/confirm 用局部背景与层级且互斥，�
   expect(childBackdrop()).toBeNull();
   expect(childPopup()).toBeNull();
   expect(parentPopup()!.textContent).toContain("成员详情");
-  await act(async () => button("查看差异").click());
-  expect(childPopup()!.textContent).toContain("工作区产物差异");
-  await act(async () => button("请求整合").click());
+  await act(async () => button("合并到项目").click());
   expect(document.querySelectorAll(".peer-ws-child-backdrop")).toHaveLength(1);
-  expect(document.body.textContent).not.toContain("工作区产物差异");
-  expect(document.body.textContent).toContain("请求整合此产物？");
+  expect(document.body.textContent).toContain("确认合并到主项目？");
   await act(async () => button("取消").click());
   expect(childBackdrop()).toBeNull();
   expect(parentPopup()!.textContent).toContain("成员详情");
@@ -211,7 +201,7 @@ test("嵌套父弹层下 mode/diff/confirm 用局部背景与层级且互斥，�
 test("mounted member Dialog transfers focus into each child and restores its exact trigger", async () => {
   const parentClose = vi.fn();
   await act(async () => root.render(<Dialog open onOpenChange={parentClose}><DialogContent><DialogHeader><DialogTitle>成员详情</DialogTitle></DialogHeader><PeerWorkspaceReview state={stateFixture(reviewFixture(), artifactFixture())} canWrite canApprove/></DialogContent></Dialog>));
-  for (const [label, heading, close] of [["工作模式", "工作模式与基线", "取消"], ["查看差异", "工作区产物差异", "返回产物"], ["请求整合", "请求整合此产物？", "取消"], ["请求丢弃", "请求丢弃此产物？", "取消"]]) {
+  for (const [label, heading, close] of [["工作模式", "工作模式与基线", "取消"], ["合并到项目", "确认合并到主项目？", "取消"], ["放弃副本", "确认放弃当前副本？", "取消"]]) {
     const trigger = button(label!); trigger.focus();
     await act(async () => trigger.click());
     const popup = document.querySelector<HTMLElement>(".peer-ws-child-popup")!;

@@ -55,6 +55,10 @@ export interface ComposerApprovalMenuProps {
   ) => Promise<unknown>;
   hidden?: boolean;
   onToggleHidden?: (hidden: boolean) => void;
+  sourceLabel?: string | null;
+  queueIndex?: number;
+  queueTotal?: number;
+  onQueueNavigate?: (delta: -1 | 1) => void;
 }
 
 function commandPreview(name: string, args: unknown): string {
@@ -118,6 +122,10 @@ export function ComposerApprovalMenu({
   onCancelInteraction,
   hidden = false,
   onToggleHidden,
+  sourceLabel,
+  queueIndex = 0,
+  queueTotal = 1,
+  onQueueNavigate,
 }: ComposerApprovalMenuProps) {
   // 优先级：工具审批 > Plan 确认 > AskUser 提问
   const activeKind = toolApproval ? "tool" : planConfirmation ? "plan" : userQuestion ? "question" : null;
@@ -396,7 +404,7 @@ export function ComposerApprovalMenu({
       <div className="cam-minimized">
         <button type="button" className="cam-reopen-btn" onClick={() => onToggleHidden?.(false)}>
           <span className="cam-dot" aria-hidden="true" />
-          <span>{label}</span>
+          <span>{sourceLabel ? `${sourceLabel} · ${label}` : label}{queueTotal > 1 ? ` (${queueTotal})` : ""}</span>
         </button>
       </div>
     );
@@ -433,6 +441,19 @@ export function ComposerApprovalMenu({
           <Icon />
         </span>
         <div className="cam-head-title">{title}</div>
+        {sourceLabel && (
+          <span className="cam-source-badge" data-approval-source={sourceLabel}>
+            <span className="cam-source-dot" aria-hidden="true" />
+            <span>{sourceLabel}</span>
+          </span>
+        )}
+        {queueTotal > 1 && onQueueNavigate && (
+          <span className="cam-pager" aria-label="审批队列切换">
+            <button type="button" aria-label="上一条待确认" onClick={() => onQueueNavigate(-1)}>‹</button>
+            <span>{queueIndex + 1} / {queueTotal}</span>
+            <button type="button" aria-label="下一条待确认" onClick={() => onQueueNavigate(1)}>›</button>
+          </span>
+        )}
       </div>
 
       {codePreview && (

@@ -78,6 +78,7 @@ export type Delivery = {
   reply_message_id: string | null;
   code?: string | null;
   failure_stage?: string | null;
+  launch?: { session_id: string; turn_id: string; run_id: string | null } | null;
 };
 
 export type MessageOrigin = {
@@ -184,6 +185,9 @@ export function selectedRoom(url: URL, workspace: string) {
   return url.searchParams.get("agent_workspace") === workspace ? url.searchParams.get("agent_room") ?? "" : "";
 }
 
+const MENTION_BOUNDARY_BEFORE = "(^|[\\s，。！？、；：（）()【】\\[\\]《》\"'“”‘’])";
+const MENTION_BOUNDARY_AFTER = "(?=$|[\\s，。！？、；：（）()【】\\[\\]《》\"'“”‘’.,!?;:])";
+
 export function messageIntent(
   text: string,
   kind: Conversation["kind"],
@@ -191,16 +195,43 @@ export function messageIntent(
   members: Destination[],
   request_key: string,
 ) {
-  const tokens = new Set(mentions.filter(item => {
-    if (item.id && !members.some(member => member.id === item.id && member.name === item.name)) return false;
-    const escaped = item.token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    return new RegExp(`(^|\\s)${escaped}(?=\\s|$)`, "u").test(text);
-  }).map(item => item.id));
+  const tokens = new Set<string>();
+  const matchesToken = (token: string) => {
+    const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return new RegExp(`${MENTION_BOUNDARY_BEFORE}${escaped}${MENTION_BOUNDARY_AFTER}`, "u").test(text);
+  };
+  for (const item of mentions) {
+    if (item.id && !members.some(member => member.id === item.id && member.name === item.name)) continue;
+    if (matchesToken(item.token)) tokens.add(item.id);
+  }
+  // Support typed @全体成员 and unambiguous @name directly (including Chinese punctuation boundaries).
+  if (matchesToken(allAgents.token)) tokens.add("");
+  const nameCounts = new Map<string, number>();
+  for (const member of members) {
+    nameCounts.set(member.name, (nameCounts.get(member.name) ?? 0) + 1);
+  }
+  for (const member of members) {
+    if (nameCounts.get(member.name) === 1 && member.name !== allAgents.name) {
+      if (matchesToken(`@${member.name}`)) tokens.add(member.id);
+    }
+    const disambiguated = `@${member.name}（${member.id}）`;
+    if (matchesToken(disambiguated)) tokens.add(member.id);
+  }
   const agent_ids = [...tokens].filter(Boolean);
   const audience = kind === "direct" ? { kind: "none" }
     : tokens.has("") ? { kind: "all_agents" }
     : agent_ids.length ? { kind: "agents", agent_ids } : { kind: "none" };
   return { request_key, content: [{ kind: "text", text }], audience };
+}
+
+export function sortRoomsByActivity(rooms: Conversation[]): Conversation[] {
+  return [...rooms].sort((a, b) => {
+    const aTime = a.last_message_at ?? 0;
+    const bTime = b.last_message_at ?? 0;
+    if (bTime !== aTime) return bTime - aTime;
+    if (b.event_seq !== a.event_seq) return b.event_seq - a.event_seq;
+    return a.id.localeCompare(b.id);
+  });
 }
 
 export function upsertMessages(current: Message[], updated: Message[]): Message[] {

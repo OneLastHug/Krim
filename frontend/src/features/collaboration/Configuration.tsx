@@ -429,6 +429,51 @@ interface RoleDraft {
   original: AgentRecord | null;
 }
 
+const ROLE_TEMPLATES = [
+  {
+    id: "tpl-architect",
+    name: "架构师",
+    subtitle: "只读 · 方案审阅",
+    rolePrompt: "你是资深架构师，负责阅读代码、梳理模块边界与接口设计、审查实现方案并给出简洁明确的建议，不直接修改文件。",
+    tools: ["read", "list", "find", "search", "collab_read", "collab_send", "collab_status"] as string[] | null,
+  },
+  {
+    id: "tpl-engineer",
+    name: "工程师",
+    subtitle: "可写 · 后端实现",
+    rolePrompt: "你是资深后端工程师，负责高质量实现功能、编写测试并验证通过；遇到关键接口变更时在群内同步相关成员。",
+    tools: null as string[] | null,
+  },
+  {
+    id: "tpl-frontend",
+    name: "前端",
+    subtitle: "可写 · UI 交互",
+    rolePrompt: "你是资深前端工程师，负责组件实现、交互细节、样式一致性与前端测试验证。",
+    tools: null as string[] | null,
+  },
+  {
+    id: "tpl-auditor",
+    name: "审计员",
+    subtitle: "只读 · 安全复查",
+    rolePrompt: "你是安全与代码质量审计员，负责排查权限边界、竞态条件、资源泄漏与回归风险，输出精确行号和修复建议。",
+    tools: ["read", "list", "find", "search", "collab_read", "collab_send", "collab_status"] as string[] | null,
+  },
+  {
+    id: "tpl-researcher",
+    name: "研究员",
+    subtitle: "只读 · 资料调研",
+    rolePrompt: "你是技术研究员，负责快速检索代码库与方案对比，提炼结构化结论供团队决策。",
+    tools: ["read", "list", "find", "search", "collab_read", "collab_send", "collab_status"] as string[] | null,
+  },
+  {
+    id: "tpl-ops",
+    name: "运维",
+    subtitle: "可写 · 脚本部署",
+    rolePrompt: "你是运维与发布工程师，负责构建脚本、部署检查、环境诊断与回归验证。",
+    tools: null as string[] | null,
+  },
+] as const;
+
 type Screen = "main" | "role";
 type RoleTab = "basic" | "model" | "tools";
 
@@ -460,6 +505,8 @@ export default function CollaborationConfiguration({
   const [reload, setReload] = useState(0);
   const [actionError, setActionError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [pickedTemplates, setPickedTemplates] = useState<Set<string>>(() => new Set());
+  const [shareHistory, setShareHistory] = useState(true);
 
   // Roles directory filter
   const [roleQuery, setRoleQuery] = useState("");
@@ -489,10 +536,12 @@ export default function CollaborationConfiguration({
         if (mode === "create") {
           const [agentList, projectList] = await Promise.all([
             loadAgents(apiKey, workspace, controller.signal),
-            get("/v2/me/sandbox/projects?offset=0&limit=100").then(raw => parseProjectsPage(raw).items).catch(error => {
-              if (error instanceof RequestError && error.code === "sandbox_management_unavailable") return null;
-              throw error;
-            }),
+            get("/v2/me/sandbox/projects?offset=0&limit=100")
+              .then(raw => parseProjectsPage(raw).items.filter(project => project.workspace_id === workspace))
+              .catch(error => {
+                if (error instanceof RequestError && error.code === "sandbox_management_unavailable") return null;
+                throw error;
+              }),
           ]);
           if (!current()) return;
           setAgents(agentList);
@@ -697,22 +746,61 @@ export default function CollaborationConfiguration({
 
   function chooseKind(value: ConversationKind) {
     setKind(value);
-    if (value === "direct") setSelected(current => new Set([...current].slice(0, 1)));
+    if (value === "direct") {
+      setSelected(current => new Set([...current].slice(0, 1)));
+      setPickedTemplates(current => (selected.size > 0 ? new Set() : new Set([...current].slice(0, 1))));
+    }
+  }
+
+  function toggleTemplate(templateId: string) {
+    const tpl = ROLE_TEMPLATES.find(item => item.id === templateId);
+    if (!tpl) return;
+    const existing = agents.find(agent => agent.status === "active" && agent.name === tpl.name);
+    if (existing) {
+      toggleMember(existing.agentId);
+      return;
+    }
+    setPickedTemplates(current => {
+      if (kind === "direct") {
+        setSelected(new Set());
+        return current.has(templateId) ? new Set() : new Set([templateId]);
+      }
+      const next = new Set(current);
+      if (next.has(templateId)) next.delete(templateId);
+      else next.add(templateId);
+      return next;
+    });
   }
 
   async function createConversation() {
     if (!canWrite) return;
     const name = title.trim();
     if (!name) { setActionError("请输入会话名称。"); return; }
-    if (kind === "direct" && selected.size !== 1) { setActionError("私聊只能选择一个成员。"); return; }
-    if (kind === "group" && selected.size === 0) { setActionError("至少选择一个成员。"); return; }
+    const totalCount = selected.size + pickedTemplates.size;
+    if (kind === "direct" && totalCount !== 1) { setActionError("私聊只能选择一个成员。"); return; }
+    if (kind === "group" && totalCount === 0) { setActionError("至少选择一个成员。"); return; }
     await run(async () => {
+      const participantIds = [...selected];
+      for (const tplId of pickedTemplates) {
+        const tpl = ROLE_TEMPLATES.find(item => item.id === tplId);
+        if (!tpl) continue;
+        const createdRaw = await request(`${workspacePath(workspace)}/agents`, apiKey, {
+          configuration: {
+            name: tpl.name,
+            role_prompt: tpl.rolePrompt,
+            tools: tpl.tools,
+            may_delegate: false,
+          },
+        });
+        const createdAgent = parseAgent(createdRaw);
+        participantIds.push(createdAgent.agentId);
+      }
       const raw = await request(`${workspacePath(workspace)}/conversations`, apiKey, {
         conversation_id: conversationId,
         conversation: {
           kind,
           title: name,
-          participants: [...selected].map(id => ({ kind: "agent", id })),
+          participants: participantIds.map(id => ({ kind: "agent", id })),
           project_id: projectsUnavailable ? null : projectId || null,
         },
       });
@@ -749,6 +837,7 @@ export default function CollaborationConfiguration({
             participant: { kind: "agent", id },
             expected_revision: revision,
             status: "active",
+            share_history: shareHistory,
           }, undefined, "PUT");
           revision = parseConversation(raw).revision;
           added += 1;
@@ -1077,8 +1166,33 @@ export default function CollaborationConfiguration({
 
         <div className="collab-field">
           <div className="collab-field-head">
+            <span className="collab-field-label">快速选择内置角色模板</span>
+          </div>
+          <div className="collab-template-grid" role="group" aria-label="内置角色模板">
+            {ROLE_TEMPLATES.map(tpl => {
+              const existing = agents.find(agent => agent.status === "active" && agent.name === tpl.name);
+              const picked = existing ? selected.has(existing.agentId) : pickedTemplates.has(tpl.id);
+              return (
+                <button
+                  key={tpl.id}
+                  type="button"
+                  className={`collab-tpl-chip${picked ? " is-picked" : ""}`}
+                  aria-pressed={picked}
+                  disabled={!canWrite || busy}
+                  onClick={() => toggleTemplate(tpl.id)}
+                >
+                  <span className="collab-tpl-name">{tpl.name}</span>
+                  <span className="collab-tpl-role">{tpl.subtitle}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="collab-field">
+          <div className="collab-field-head">
             <span className="collab-field-label">
-              选择成员（已选 {selected.size}{kind === "direct" ? " / 1" : ""}）
+              选择成员（已选 {selected.size + pickedTemplates.size}{kind === "direct" ? " / 1" : ""}）
             </span>
             <Button type="button" size="sm" variant="outline" disabled={!canWrite || busy} onClick={openNewRole}>
               <Plus aria-hidden="true" />
@@ -1216,6 +1330,15 @@ export default function CollaborationConfiguration({
             </div>
           )}
         </div>
+        <label className="collab-share-history-row">
+          <input
+            type="checkbox"
+            checked={shareHistory}
+            disabled={!canWrite || busy}
+            onChange={event => setShareHistory(event.target.checked)}
+          />
+          <span>共享入群前历史消息</span>
+        </label>
         {renderCurrentMembers()}
       </div>
     );

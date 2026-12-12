@@ -65,12 +65,11 @@ test("historical metadata stays visible while mutations and live file reads stay
   expect(calls.filter(value => value.url.includes("/file?"))).toHaveLength(0);
 });
 
-test("working_tree requires exact host provenance and valid requests use PUT", async () => {
+test("working_tree can be selected directly via PUT without chat-regex gating", async () => {
   await render(); await until(() => expect(latest.review).not.toBeNull());
-  let ok = true; await act(async () => { ok = await latest.selectMode({ mode: "isolated", baseline_source: "working_tree", reason: "当前代码" }); }); expect(ok).toBe(false); expect(calls.filter(value => value.method === "PUT")).toHaveLength(0);
-  review.user_preference.working_tree_allowed = true; review.user_preference.baseline_source = "working_tree";
-  await act(async () => latest.reload()); await until(() => expect(latest.review?.user_preference.working_tree_allowed).toBe(true));
-  await act(async () => { ok = await latest.selectMode({ mode: "isolated", baseline_source: "working_tree", reason: "当前代码" }); }); expect(ok).toBe(true);
+  let ok = false;
+  await act(async () => { ok = await latest.selectMode({ mode: "isolated", baseline_source: "working_tree", reason: "当前代码" }); });
+  expect(ok).toBe(true);
   expect(calls.find(value => value.method === "PUT")?.body).toMatchObject({ source_message_id: "message", expected_revision: 0, baseline_source: "working_tree" });
 });
 

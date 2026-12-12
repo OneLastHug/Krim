@@ -1,13 +1,14 @@
 import { expect, test } from "vitest";
-import { allAgents, messageIntent, readSurface, selectedRoom, upsertMessages, type Message } from "./contracts";
+import { allAgents, messageIntent, readSurface, selectedRoom, sortRoomsByActivity, upsertMessages, type Conversation, type Message } from "./contracts";
 import { pages } from "./use-collaboration";
 
 const alpha = { id: "alpha", name: "审阅员" };
 const beta = { id: "beta", name: "实现者" };
 const tagged = { ...alpha, token: "@审阅员" };
 
-test("only a selected mention can wake a member; deleted mentions and pasted text do not", () => {
-  expect(messageIntent("@审阅员 看下", "group", [], [alpha], "1").audience).toEqual({ kind: "none" });
+test("typed or selected @mentions wake exact members including Chinese punctuation; deleted or substring text do not", () => {
+  expect(messageIntent("@审阅员 看下", "group", [], [alpha], "1").audience).toEqual({ kind: "agents", agent_ids: ["alpha"] });
+  expect(messageIntent("@审阅员，帮忙审阅", "group", [], [alpha], "1b").audience).toEqual({ kind: "agents", agent_ids: ["alpha"] });
   expect(messageIntent("已删除", "group", [tagged], [alpha], "2").audience).toEqual({ kind: "none" });
   expect(messageIntent("@审阅员助理", "group", [tagged], [alpha], "3").audience).toEqual({ kind: "none" });
   expect(messageIntent("@审阅员 看下", "group", [tagged], [beta], "4").audience).toEqual({ kind: "none" });
@@ -18,7 +19,31 @@ test("multi-member, internal all-members, and direct routing stay distinct", () 
   const mentions = [tagged, { ...beta, token: "@实现者" }];
   expect(messageIntent("@审阅员 @实现者", "group", mentions, [alpha, beta], "1").audience).toEqual({ kind: "agents", agent_ids: ["alpha", "beta"] });
   expect(messageIntent("@全体成员", "group", [allAgents], [alpha, beta], "2").audience).toEqual({ kind: "all_agents" });
+  expect(messageIntent("@全体成员，同步进度", "group", [], [alpha, beta], "2b").audience).toEqual({ kind: "all_agents" });
   expect(messageIntent("@全体成员", "direct", [allAgents], [alpha], "3").audience).toEqual({ kind: "none" });
+});
+
+test("sortRoomsByActivity orders rooms by last_message_at desc, then event_seq desc, then id asc", () => {
+  const room = (id: string, event_seq: number, last_message_at: number): Conversation => ({
+    id,
+    workspace_id: "local",
+    kind: "group",
+    title: id,
+    project_id: null,
+    owner_id: "owner",
+    revision: 1,
+    visibility_revision: 1,
+    event_seq,
+    message_seq: event_seq,
+    last_message_at,
+  });
+  const sorted = sortRoomsByActivity([
+    room("old", 1, 100),
+    room("newer-low-seq", 5, 200),
+    room("newer-high-seq", 9, 200),
+    room("latest", 2, 300),
+  ]);
+  expect(sorted.map(r => r.id)).toEqual(["latest", "newer-high-seq", "newer-low-seq", "old"]);
 });
 
 test("separate Agent room deep links leave Code routing parameters intact", () => {

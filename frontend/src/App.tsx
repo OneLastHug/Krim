@@ -480,7 +480,7 @@ export function App() {
       </>}
       inspector={<WorkbenchInspector view={mode} objectId={objectId} identity={identity} accountName={accountName} gatewayName={gatewayName} workspaceNames={workspaceNames}/>}
     >
-      {agentActive ? <>
+      {agentActive && <>
         {!agentReady ? <UnavailablePage title={loggedOut ? "登录 Krim" : "协作"}>
           {loggedOut ? <Button variant="outline" onClick={() => setKeyOpen(true)}>输入访问密钥</Button> : identityError || "正在读取协作工作区…"}
         </UnavailablePage> : <>
@@ -497,11 +497,12 @@ export function App() {
             </Suspense>
           </ErrorBoundary>}
         </>}
-      </> : <>
-      <section className={`page-view${!loggedOut ? " chat-page-view" : ""}`} hidden={mode !== "chat"} aria-label="对话页面">
-        {!loggedOut ? <ChatWorkbench key={chatMount} theme={theme} apiKey={key} active={mode === "chat"} fence={chatFence} onLegacy={setLegacy} onIdentity={acceptChatIdentity} onChatState={receiveChatNavigation} onTrace={openTrace} onSelection={setSelectedChatId} onConnect={() => setKeyOpen(true)}/>
+      </>}
+      <section className={`page-view${!loggedOut ? " chat-page-view" : ""}`} hidden={agentActive || mode !== "chat"} aria-label="对话页面">
+        {!loggedOut ? <ChatWorkbench key={chatMount} theme={theme} apiKey={key} active={!agentActive && mode === "chat"} fence={chatFence} onLegacy={setLegacy} onIdentity={acceptChatIdentity} onChatState={receiveChatNavigation} onTrace={openTrace} onSelection={setSelectedChatId} onConnect={() => setKeyOpen(true)}/>
           : <UnavailablePage title="登录 Krim">{identityError || "使用访问密钥登录你的账号。"}<br/><Button variant="outline" onClick={() => setKeyOpen(true)}>输入访问密钥</Button></UnavailablePage>}
       </section>
+      {!agentActive && <>
       <section className="page-view" hidden={mode !== "run"} aria-label="运行记录页面">
         {mode === "run" && (legacy === false ? <UnavailablePage title="运行记录暂不可用">当前身份未提供旧版运行接口。工作区任务仍可从对话入口发起。</UnavailablePage>
           : !isLegacyRouteAvailable ? <UnavailablePage title={identityLoading ? "正在读取身份" : "请连接以读取运行记录"}>{identityError || "确认当前身份的运行能力后显示对应记录。"}</UnavailablePage>

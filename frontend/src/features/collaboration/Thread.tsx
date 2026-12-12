@@ -1,18 +1,17 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Check, Copy, CornerDownLeft, FileText, Plus, SlidersHorizontal, UserPlus, Users } from "lucide-react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { ArrowDown, Check, Copy, FileText, PanelRight, SlidersHorizontal, UserPlus } from "lucide-react";
 import { object, RequestError, request } from "../../api";
 import { chatReason } from "../../lib/copy";
 import { Button } from "../../components/ui/button";
-import { Textarea } from "../../components/ui/textarea";
 import { MessageMarkdown } from "../../components/messages/MessageMarkdown";
-import ExecutionDetails from "./ExecutionDetails";
+import { CollaborationComposer } from "./CollaborationComposer";
+import ExecutionDetails, { type ExecutionDrawerTab } from "./ExecutionDetails";
 import { ParticipantAvatar, type PresenceTone } from "./ParticipantAvatar";
 import {
   allAgents,
   deliveryLabels,
   formatMessageTime,
   latestDeliveries,
-  messageIntent,
   participantProfileKey,
   platformMeta,
   roomPath,
@@ -22,6 +21,7 @@ import {
   type Message,
 } from "./contracts";
 import { useRoom } from "./use-collaboration";
+import { useRoomApprovals } from "./use-room-approvals";
 import "./collaboration.css";
 
 type Props = {
@@ -59,6 +59,41 @@ function sameSender(a: Message | undefined, b: Message): boolean {
   return false;
 }
 
+const rejectedReasons = new Map<string, string>([
+  ["not_member", "已不在会话"],
+  ["agent_unavailable", "成员不可用"],
+  ["permission_denied", "无权唤醒"],
+]);
+
+const failureStages: Record<string, string> = {
+  workspace_binding: "工作区解析或绑定阶段",
+  execution_admission: "执行准入阶段",
+  workspace_preparation: "工作区准备阶段",
+  tool_authorization: "工具授权阶段",
+  tool_execution: "工具执行阶段",
+  model_execution: "模型请求阶段",
+  workspace_planning: "自动工作区规划阶段",
+  resource_conflict: "项目资源占用阶段",
+};
+
+const failureReasons: Record<string, string> = {
+  workspace_contract_required: "工作区模式或准备条件尚未满足",
+  permission_denied: "授权检查未通过",
+  project_readonly: "当前项目仅允许读取",
+  environment_not_ready: "开发环境尚未就绪",
+  environment_project_not_ready: "项目环境尚未准备",
+  environment_binding_changed: "执行环境绑定已变化",
+  source_changed: "原始用户指令已变化，请核对当前任务与基线",
+  workspace_unavailable: "工作区或基线当前不可用",
+  execution_unknown: "准备结果未确认，需先核实",
+  revision_conflict: "配置已更新，本次未执行",
+  step_limit: "已达到本轮步骤预算",
+  provider_http_error: "模型请求失败",
+  work_mode_selection_required: "规划尚未完成，任务执行尚未开始",
+  workspace_initialization_failed: "工作区初始化未能启动",
+  project_service_running: "项目常驻服务占用工作区，请先停止对应服务",
+};
+
 export default function CollaborationThread({
   apiKey,
   workspace,
@@ -76,19 +111,24 @@ export default function CollaborationThread({
   const { thread, error } = useRoom(apiKey, workspace, roomId, refresh + updates);
   const [memberId, setMemberId] = useState("");
   const [selectedDeliveryId, setSelectedDeliveryId] = useState("");
-  const [draft, setDraft] = useState("");
-  const [mentions, setMentions] = useState<Mention[]>([]);
-  const [mentionIndex, setMentionIndex] = useState(0);
-  const [pending, setPending] = useState<ReturnType<typeof messageIntent> | null>(null);
-  const [sending, setSending] = useState(false);
-  const [sendError, setSendError] = useState("");
+  const [drawerTab, setDrawerTab] = useState<ExecutionDrawerTab>("status");
+  const [actionError, setActionError] = useState("");
   const [retrying, setRetrying] = useState<string[]>([]);
   const [retried, setRetried] = useState<string[]>([]);
   const retryFlights = useRef(new Set<string>());
   const [copiedId, setCopiedId] = useState("");
-  const mounted = useRef(false), inFlight = useRef(false), composing = useRef(false);
-  const input = useRef<HTMLTextAreaElement>(null), scroll = useRef<HTMLDivElement>(null);
-  function openMember(id: string, deliveryId = "") { setSelectedDeliveryId(deliveryId); setMemberId(id); }
+  const [atBottom, setAtBottom] = useState(true);
+  const mounted = useRef(false);
+  const scroll = useRef<HTMLDivElement>(null);
+  const follow = useRef(true);
+
+  const openMember = useCallback((id: string, deliveryId = "", tab?: ExecutionDrawerTab) => {
+    setSelectedDeliveryId(deliveryId);
+    setMemberId(id);
+    if (tab) setDrawerTab(tab);
+  }, []);
+
+  const bumpUpdates = useCallback(() => setUpdates(value => value + 1), []);
 
   useEffect(() => {
     mounted.current = true;
@@ -96,36 +136,99 @@ export default function CollaborationThread({
   }, []);
 
   useLayoutEffect(() => {
-    const el = input.current;
-    if (!el) return;
-    const resize = () => {
-      const limit = Math.max(20, Math.min(220, window.innerHeight * 0.34));
-      el.style.height = "0px";
-      const height = el.scrollHeight;
-      el.style.height = `${Math.max(20, Math.min(height, limit))}px`;
-      el.style.overflowY = height > limit + 1 ? "auto" : "hidden";
-    };
-    resize();
-    let width = el.clientWidth;
-    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => {
-      if (el.clientWidth !== width) { width = el.clientWidth; resize(); }
-    });
-    observer?.observe(el);
-    window.addEventListener("resize", resize);
-    document.fonts?.addEventListener("loadingdone", resize);
-    return () => {
-      observer?.disconnect();
-      window.removeEventListener("resize", resize);
-      document.fonts?.removeEventListener("loadingdone", resize);
-    };
-  }, [draft, !!thread]);
-
-  const follow = useRef(true);
-  useLayoutEffect(() => {
-    if (scroll.current && follow.current) scroll.current.scrollTop = scroll.current.scrollHeight;
+    if (scroll.current && follow.current) {
+      scroll.current.scrollTop = scroll.current.scrollHeight;
+    }
   }, [thread?.messages]);
 
-  if (!thread) {
+  const copyMarkdown = useCallback(async (value: string) => {
+    try { await navigator.clipboard.writeText(value); return true; } catch { return false; }
+  }, []);
+
+  const room = thread?.room;
+  const members = thread?.members ?? [];
+  const messages = thread?.messages ?? [];
+  const roles = thread?.roles ?? [];
+  const deliveries = thread?.deliveries ?? [];
+  const profiles = thread?.profiles;
+
+  const roleById = useMemo(
+    () => new Map(roles.map(role => [role.configuration.agent.agent_id, role])),
+    [roles],
+  );
+  const memberByKey = useMemo(
+    () => new Map(members.map(member => [participantProfileKey(member.participant), member])),
+    [members],
+  );
+
+  const roleName = useCallback((id: string) => (
+    roleById.get(id)?.configuration.name
+    ?? profiles?.get(participantProfileKey({ kind: "agent", id }))?.display_name
+    ?? id
+  ), [roleById, profiles]);
+
+  const roleAvatar = useCallback((id: string) => (
+    roleById.get(id)?.configuration.avatar_url
+    ?? profiles?.get(participantProfileKey({ kind: "agent", id }))?.avatar_url
+    ?? null
+  ), [roleById, profiles]);
+
+  const agents: Destination[] = useMemo(() => members
+    .filter(member => member.participant.kind === "agent" && member.status !== "left")
+    .map(member => ({
+      id: member.participant.id,
+      name: roleName(member.participant.id),
+      avatarUrl: member.participant.avatar_url ?? roleAvatar(member.participant.id),
+    })), [members, roleName, roleAvatar]);
+
+  const choices: Mention[] = useMemo(() => [
+    allAgents,
+    ...agents.map(agent => ({
+      ...agent,
+      token: `@${agent.name}${agent.name === "全体成员" || agents.filter(other => other.name === agent.name).length > 1 ? `（${agent.id}）` : ""}`,
+    })),
+  ], [agents]);
+
+  const activity = useMemo(() => latestDeliveries(messages, deliveries), [messages, deliveries]);
+
+  // Pre-index deliveries for O(1) lookup per message (F-P2).
+  const failedDeliveriesByMessageId = useMemo(() => {
+    const map = new Map<string, Delivery[]>();
+    for (const d of deliveries) {
+      if (!["failed", "cancelled"].includes(d.status)) continue;
+      const bucket = map.get(d.message_id);
+      if (bucket) bucket.push(d);
+      else map.set(d.message_id, [d]);
+    }
+    return map;
+  }, [deliveries]);
+
+  const replyDeliveryByKey = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const d of deliveries) {
+      if (d.reply_message_id) {
+        map.set(`${d.target.agent_id}:${d.reply_message_id}`, d.id);
+      }
+    }
+    return map;
+  }, [deliveries]);
+
+  const roomApprovals = useRoomApprovals({
+    apiKey,
+    workspace,
+    deliveries,
+    roleName,
+    onMutated: bumpUpdates,
+  });
+
+  const handleSent = useCallback(() => {
+    follow.current = true;
+    setAtBottom(true);
+    setActionError("");
+    bumpUpdates();
+  }, [bumpUpdates]);
+
+  if (!thread || !room) {
     return (
       <div className="capability-page" role="status">
         {error || "正在读取协作会话…"}
@@ -133,98 +236,12 @@ export default function CollaborationThread({
     );
   }
 
-  const { room, members, messages, roles, deliveries, profiles } = thread;
-  const roleById = new Map(roles.map(role => [role.configuration.agent.agent_id, role]));
-  const memberByKey = new Map(members.map(member => [participantProfileKey(member.participant), member]));
-  const profileOf = (p: { kind: string; id: string; installation_id?: string | null }) =>
-    profiles?.get(participantProfileKey(p)) ?? null;
-  const roleName = (id: string) =>
-    roleById.get(id)?.configuration.name ?? profileOf({ kind: "agent", id })?.display_name ?? id;
-  const roleAvatar = (id: string) =>
-    roleById.get(id)?.configuration.avatar_url ?? profileOf({ kind: "agent", id })?.avatar_url ?? null;
-
-  const agents: Destination[] = members
-    .filter(member => member.participant.kind === "agent" && member.status !== "left")
-    .map(member => ({
-      id: member.participant.id,
-      name: roleName(member.participant.id),
-      avatarUrl: member.participant.avatar_url ?? roleAvatar(member.participant.id),
-    }));
-
-  const choices: Mention[] = [
-    allAgents,
-    ...agents.map(agent => ({
-      ...agent,
-      token: `@${agent.name}${agent.name === "全体成员" || agents.filter(other => other.name === agent.name).length > 1 ? `（${agent.id}）` : ""}`,
-    })),
-  ];
-
-  const matches = !canWrite || sending || pending || room.kind === "direct"
-    ? null
-    : /(^|\s)@([^\s@]*)$/.exec(draft.slice(0, input.current?.selectionStart ?? draft.length));
-  const candidates = matches
-    ? choices.filter(item => item.token.toLocaleLowerCase().startsWith(`@${matches[2]!.toLocaleLowerCase()}`))
-    : [];
-  const safeMentionIndex = candidates.length ? Math.min(mentionIndex, candidates.length - 1) : 0;
-
-  const activity = latestDeliveries(messages, deliveries);
   const currentMember = agents.find(agent => agent.id === memberId);
-  const intent = messageIntent(draft, room.kind, mentions, agents, "preview");
-  const hasWakeTarget = room.kind === "direct" || intent.audience.kind === "all_agents" || Boolean(intent.audience.agent_ids?.length);
-  const audience = room.kind === "direct"
-    ? `私聊直达 · ${agents[0]?.name ?? "私聊成员"}`
-    : intent.audience.kind === "all_agents"
-      ? "将唤醒：全体成员"
-      : intent.audience.agent_ids?.length
-        ? `将唤醒：${intent.audience.agent_ids.map(roleName).join("、")}`
-        : "未 @ 提及成员时，仅记录消息";
-
-  function pick(item: Mention) {
-    if (!matches) return;
-    const end = input.current?.selectionStart ?? draft.length;
-    const start = matches.index + matches[1]!.length;
-    setDraft(`${draft.slice(0, start)}${item.token} ${draft.slice(end)}`);
-    setMentions(previous => [...previous.filter(old => old.id !== item.id), item]);
-    setMentionIndex(0);
-    requestAnimationFrame(() => {
-      input.current?.focus();
-      input.current?.setSelectionRange(start + item.token.length + 1, start + item.token.length + 1);
-    });
-  }
-
-  async function send() {
-    if (inFlight.current || !canWrite || !draft.trim() || composing.current) return;
-    const body = pending ?? messageIntent(draft.trim(), room.kind, mentions, agents, crypto.randomUUID());
-    inFlight.current = true;
-    setPending(body);
-    setSending(true);
-    setSendError("");
-    try {
-      await request(`${roomPath(workspace, roomId)}/messages`, apiKey, body);
-      if (!mounted.current) return;
-      setPending(null);
-      setDraft("");
-      setMentions([]);
-      follow.current = true;
-      setUpdates(value => value + 1);
-      requestAnimationFrame(() => input.current?.focus());
-    } catch (err) {
-      if (!mounted.current) return;
-      if (err instanceof RequestError && [401, 403, 404, 422, 429].includes(err.status)) {
-        setPending(null);
-        setSendError(chatReason(err));
-      } else {
-        setSendError("提交结果未确认。重试会使用原请求，不会重复发送。");
-      }
-    } finally {
-      inFlight.current = false;
-      if (mounted.current) setSending(false);
-    }
-  }
+  const liveRows = [...roomApprovals.liveSummaries.values()];
 
   async function retryDelivery(message: Message, delivery: Delivery) {
     if (!canWrite || delivery.id.startsWith("peer-notice-") || retryFlights.current.has(delivery.id) || retried.includes(delivery.id)) return;
-    retryFlights.current.add(delivery.id); setRetrying(value => [...value, delivery.id]); setSendError("");
+    retryFlights.current.add(delivery.id); setRetrying(value => [...value, delivery.id]); setActionError("");
     const prefix = `retry.${delivery.id}.`;
     const rejectedAttempt = currentUserId ? [...messages].reverse().find(item =>
       item.sender.kind === "human" && item.sender.id === currentUserId && item.request_key?.startsWith(prefix)
@@ -247,11 +264,11 @@ export default function CollaborationThread({
       const recorded = object(accepted.message);
       if (recorded.conversation_id !== roomId || recorded.reply_to !== message.id) throw new Error("重试回执不匹配");
       if (!Array.isArray(accepted.deliveries) || !accepted.deliveries.some(item => object(object(item).target).agent_id === delivery.target.agent_id)) {
-        setSendError("重试消息已记录，但目标成员未接受投递；请查看成员状态与投递原因。");
+        setActionError("重试消息已记录，但目标成员未接受投递；请查看成员状态与投递原因。");
       } else setRetried(value => [...value, delivery.id]);
-      setUpdates(value => value + 1);
+      bumpUpdates();
     } catch (err) {
-      if (mounted.current) setSendError(err instanceof RequestError && [401, 403, 404, 422, 429].includes(err.status) ? chatReason(err) : "重试结果未确认；再次点击将核实原请求，不会重复派发。");
+      if (mounted.current) setActionError(err instanceof RequestError && [401, 403, 404, 422, 429].includes(err.status) ? chatReason(err) : "重试结果未确认；再次点击将核实原请求，不会重复派发。");
     } finally {
       retryFlights.current.delete(delivery.id);
       if (mounted.current) setRetrying(value => value.filter(id => id !== delivery.id));
@@ -293,7 +310,7 @@ export default function CollaborationThread({
       };
     }
     if (kind === "external") {
-      const platform = message.sender.platform ?? profile?.platform ?? member?.platform ?? message.origin?.provider ?? room.channel_provider ?? "external";
+      const platform = message.sender.platform ?? profile?.platform ?? member?.platform ?? message.origin?.provider ?? room!.channel_provider ?? "external";
       const name = message.sender.display_name ?? profile?.display_name ?? member?.display_name ?? id;
       const avatarUrl = message.sender.avatar_url ?? profile?.avatar_url ?? member?.avatar_url ?? null;
       return {
@@ -305,11 +322,11 @@ export default function CollaborationThread({
         canInspect: false,
       };
     }
-    const isSelf = currentUserId ? id === currentUserId : id === room.owner_id;
+    const isSelf = currentUserId ? id === currentUserId : id === room!.owner_id;
     const name = message.sender.display_name
       ?? profile?.display_name
       ?? member?.display_name
-      ?? (isSelf ? currentUserName || "我" : id === room.owner_id ? "会话创建者" : id);
+      ?? (isSelf ? currentUserName || "我" : id === room!.owner_id ? "会话创建者" : id);
     const avatarUrl = message.sender.avatar_url ?? profile?.avatar_url ?? member?.avatar_url ?? (isSelf ? currentUserAvatar ?? null : null);
     return {
       kind: "human" as const,
@@ -322,36 +339,39 @@ export default function CollaborationThread({
   }
 
   const activeMemberCount = members.filter(member => member.status !== "left").length;
-  const rejected = new Map<string, string>([
-    ["not_member", "已不在会话"],
-    ["agent_unavailable", "成员不可用"],
-    ["permission_denied", "无权唤醒"],
-  ]);
-  const failureStages: Record<string, string> = { workspace_binding: "工作区解析或绑定阶段", execution_admission: "执行准入阶段", workspace_preparation: "工作区准备阶段", tool_authorization: "工具授权阶段", tool_execution: "工具执行阶段", model_execution: "模型请求阶段" };
-  const failureReasons: Record<string, string> = { workspace_contract_required: "工作区模式或准备条件尚未满足", permission_denied: "授权检查未通过", project_readonly: "当前项目仅允许读取", environment_not_ready: "开发环境尚未就绪", environment_project_not_ready: "项目环境尚未准备", environment_binding_changed: "执行环境绑定已变化", source_changed: "原始用户指令已变化，请核对当前任务与基线", workspace_unavailable: "工作区或基线当前不可用", execution_unknown: "准备结果未确认，需先核实", revision_conflict: "配置已更新，本次未执行", step_limit: "已达到本轮步骤预算", provider_http_error: "模型请求失败" };
 
-  failureStages.workspace_planning = "自动工作区规划阶段";
-  failureReasons.work_mode_selection_required = "规划尚未完成，任务执行尚未开始";
-  failureReasons.workspace_initialization_failed = "工作区初始化未能启动";
-  failureReasons.project_service_running = "项目常驻服务占用工作区，请先停止对应服务";
-  failureStages.resource_conflict = "项目资源占用阶段";
+  function scrollToBottom() {
+    follow.current = true;
+    setAtBottom(true);
+    if (scroll.current) {
+      scroll.current.scrollTo({ top: scroll.current.scrollHeight, behavior: "smooth" });
+    }
+  }
 
   return (
-    <section className="chat-workbench collaboration-thread" aria-label="协作会话">
+    <section className={`chat-workbench collaboration-thread${currentMember ? " has-drawer" : ""}`} aria-label="协作会话">
       <div className="chat-main">
         <div className="collab-room-bar">
           <nav className="collaboration-members" aria-label="成员执行状态">
             {agents.map(agent => {
               const delivery = activity.get(agent.id);
+              const live = roomApprovals.liveSummaries.get(agent.id);
               const state = members.find(member => member.participant.kind === "agent" && member.participant.id === agent.id)?.status;
-              const tone = presenceTone(state, delivery?.status);
-              const label = state === "paused" ? "已暂停" : delivery ? deliveryLabels[delivery.status] ?? delivery.status : "待命";
+              const effectiveStatus = live?.pendingCount ? "waiting_input" : delivery?.status;
+              const tone = presenceTone(state, effectiveStatus);
+              const label = state === "paused"
+                ? "已暂停"
+                : live?.pendingCount
+                  ? "待审批"
+                  : delivery
+                    ? deliveryLabels[delivery.status] ?? delivery.status
+                    : "待命";
               return (
                 <Button
                   key={agent.id}
                   variant="ghost"
-                  className={`collab-member-chip is-${tone}`}
-                  onClick={() => openMember(agent.id)}
+                  className={`collab-member-chip is-${tone}${memberId === agent.id ? " is-selected" : ""}`}
+                  onClick={() => openMember(agent.id, delivery?.id ?? "")}
                   title={`查看 ${agent.name} 的执行详情`}
                 >
                   <ParticipantAvatar
@@ -385,6 +405,22 @@ export default function CollaborationThread({
                 <span>邀请</span>
               </Button>
             )}
+            {agents.length > 0 && (
+              <Button
+                variant={currentMember ? "secondary" : "outline"}
+                size="sm"
+                className="collab-drawer-toggle-btn"
+                aria-label={currentMember ? "收起右侧抽屉" : "打开右侧抽屉"}
+                aria-pressed={Boolean(currentMember)}
+                onClick={() => {
+                  if (currentMember) openMember("");
+                  else openMember(agents[0]!.id, activity.get(agents[0]!.id)?.id ?? "");
+                }}
+              >
+                <PanelRight aria-hidden="true" />
+                <span>抽屉</span>
+              </Button>
+            )}
           </div>
         </div>
 
@@ -395,7 +431,9 @@ export default function CollaborationThread({
             aria-label="协作消息"
             onScroll={event => {
               const el = event.currentTarget;
-              follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 90;
+              const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 90;
+              follow.current = nearBottom;
+              setAtBottom(nearBottom);
             }}
           >
             <div className="chat-thread">
@@ -406,17 +444,20 @@ export default function CollaborationThread({
                   <p>
                     {room.kind === "direct"
                       ? `开始与 ${agents[0]?.name ?? "私聊成员"} 对话，发送的消息将直接由该角色处理。`
-                      : "输入 @ 选择要唤醒的 Agent，或直接发言留作群聊上下文。外部渠道接入后，群友消息也会同步显示在这里。"}
+                      : "输入 @ 选择要唤醒的 Agent，或直接发言留作群聊上下文。"}
                   </p>
                 </div>
               )}
 
               {messages.map((message, index) => {
                 const sender = resolveSender(message);
-                const messageDeliveryId = sender.kind === "agent" ? deliveries.find(delivery => delivery.target.agent_id === message.sender.id && delivery.reply_message_id === message.id)?.id : undefined;
+                const messageDeliveryId = sender.kind === "agent"
+                  ? replyDeliveryByKey.get(`${message.sender.id}:${message.id}`)
+                  : undefined;
                 const grouped = sameSender(messages[index - 1], message);
                 const timestamp = formatMessageTime(message.created_at);
                 const platform = sender.platform ? platformMeta(sender.platform) : null;
+                const failedForMessage = failedDeliveriesByMessageId.get(message.id) ?? [];
 
                 return (
                   <article
@@ -484,10 +525,16 @@ export default function CollaborationThread({
                           )}
                           {message.audience.agent_ids.length > 0 && (
                             <span className="collab-msg-audience">
-                              {message.audience.agent_ids.map(id => <span key={id} className="collab-mention-chip" title={id}>{choices.find(choice => choice.id === id)?.token ?? `@${roleName(id)}`}</span>)}
+                              {message.audience.agent_ids.map(id => (
+                                <span key={id} className="collab-mention-chip" title={id}>
+                                  {choices.find(choice => choice.id === id)?.token ?? `@${roleName(id)}`}
+                                </span>
+                              ))}
                             </span>
                           )}
-                          {sender.kind === "agent" && message.audience.agent_ids.length === 0 && <span className="collab-msg-audience">{room.kind === "direct" ? "私聊回复" : "群内回复"}</span>}
+                          {sender.kind === "agent" && message.audience.agent_ids.length === 0 && (
+                            <span className="collab-msg-audience">{room.kind === "direct" ? "私聊回复" : "群内回复"}</span>
+                          )}
                           {timestamp && <span className="collab-msg-time">{timestamp}</span>}
                         </div>
                       )}
@@ -509,9 +556,7 @@ export default function CollaborationThread({
                               <MessageMarkdown
                                 key={blockIndex}
                                 text={block.text}
-                                onCopy={async value => {
-                                  try { await navigator.clipboard.writeText(value); return true; } catch { return false; }
-                                }}
+                                onCopy={copyMarkdown}
                               />
                             ) : (
                               <p key={blockIndex} className="collab-bubble-text">{block.text}</p>
@@ -531,15 +576,24 @@ export default function CollaborationThread({
 
                       {!!message.audience.rejected.length && (
                         <p className="collab-rejected-note">
-                          未唤醒：{message.audience.rejected.map(item => `${roleName(item.agent_id)}（${rejected.get(item.code) ?? item.code}）`).join("、")}
+                          未唤醒：{message.audience.rejected.map(item => `${roleName(item.agent_id)}（${rejectedReasons.get(item.code) ?? item.code}）`).join("、")}
                         </p>
                       )}
 
-                      {deliveries.filter(delivery => delivery.message_id === message.id && ["failed", "cancelled"].includes(delivery.status)).map(delivery => (
+                      {failedForMessage.map(delivery => (
                         <p className="collab-rejected-note" role="status" key={delivery.id}>
                           @{roleName(delivery.target.agent_id)}：{delivery.id.startsWith("peer-notice-") ? "只读结果通知未完成" : deliveryLabels[delivery.status] ?? delivery.status}{delivery.failure_stage ? ` · ${failureStages[delivery.failure_stage] ?? delivery.failure_stage}` : ""}{delivery.code ? ` · ${failureReasons[delivery.code] ?? "请查看详细原因"}（${delivery.code}）` : ""}
-                          <button type="button" className="collab-msg-action-btn" onClick={() => openMember(delivery.target.agent_id, delivery.id)}>查看执行详情</button>
-                          {canWrite && !delivery.id.startsWith("peer-notice-") && <button type="button" className="collab-msg-action-btn" disabled={retrying.includes(delivery.id) || retried.includes(delivery.id)} onClick={() => void retryDelivery(message, delivery)}>{retried.includes(delivery.id) ? "已提交重试" : retrying.includes(delivery.id) ? "正在重试…" : "重试此任务"}</button>}
+                          <button type="button" className="collab-msg-action-btn" onClick={() => openMember(delivery.target.agent_id, delivery.id, "status")}>查看执行详情</button>
+                          {canWrite && !delivery.id.startsWith("peer-notice-") && (
+                            <button
+                              type="button"
+                              className="collab-msg-action-btn"
+                              disabled={retrying.includes(delivery.id) || retried.includes(delivery.id)}
+                              onClick={() => void retryDelivery(message, delivery)}
+                            >
+                              {retried.includes(delivery.id) ? "已提交重试" : retrying.includes(delivery.id) ? "正在重试…" : "重试此任务"}
+                            </button>
+                          )}
                         </p>
                       ))}
 
@@ -556,7 +610,7 @@ export default function CollaborationThread({
                           <button
                             type="button"
                             className="collab-msg-action-btn"
-                            onClick={() => openMember(message.sender.id, messageDeliveryId)}
+                            onClick={() => openMember(message.sender.id, messageDeliveryId, "status")}
                           >
                             <SlidersHorizontal aria-hidden="true" />
                             <span>执行详情</span>
@@ -567,112 +621,67 @@ export default function CollaborationThread({
                   </article>
                 );
               })}
+
+              {/* 流内紧凑实时动态条（点击直达右侧分栏抽屉） */}
+              {liveRows.length > 0 && (
+                <div className="collab-live-strip" aria-label="成员实时执行状态">
+                  {liveRows.map(item => {
+                    const waiting = item.pendingCount > 0 || item.status === "waiting_input";
+                    return (
+                      <button
+                        key={item.deliveryId}
+                        type="button"
+                        className="collab-live-row"
+                        onClick={() => openMember(item.agentId, item.deliveryId, "status")}
+                      >
+                        <span className={waiting ? "collab-live-dot is-waiting" : "collab-live-spinner"} aria-hidden="true" />
+                        <span className="collab-live-name">{roleName(item.agentId)}</span>
+                        <span className="collab-live-action">{item.summary}</span>
+                        <span className={`collab-live-cta${waiting ? " is-warn" : ""}`}>
+                          {waiting ? "待审批 ↓" : "查看 →"}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           </div>
+
+          {!atBottom && messages.length > 0 && (
+            <button
+              type="button"
+              className="collab-scroll-bottom-btn"
+              aria-label="回到底部"
+              onClick={scrollToBottom}
+            >
+              <ArrowDown aria-hidden="true" />
+              <span>回到底部</span>
+            </button>
+          )}
         </div>
 
-        <div className="collab-composer-dock">
-          {(error || sendError) && (
-            <p className="collab-banner-alert" role="alert">{sendError || error}</p>
-          )}
-          {!canWrite && (
-            <p className="collab-banner-info" role="status">此工作区仅可查看，当前身份不能发送消息。</p>
-          )}
-          <form className="chat-composer collaboration-composer" onSubmit={event => { event.preventDefault(); void send(); }}>
-            <Button type="button" className="composer-add" variant="ghost" title="添加附件（规划中）" aria-label="添加" disabled>
-              <Plus aria-hidden="true" />
-            </Button>
-            {candidates.length > 0 && (
-              <div className="collaboration-mentions" role="listbox" aria-label="选择提及成员">
-                {candidates.map((item, index) => (
-                  <Button
-                    key={item.id || "__all__"}
-                    type="button"
-                    size="sm"
-                    variant="ghost"
-                    className={`collab-mention-option${index === safeMentionIndex ? " is-active" : ""}`}
-                    onMouseEnter={() => setMentionIndex(index)}
-                    onClick={() => pick(item)}
-                  >
-                    {item.id ? (
-                      <ParticipantAvatar
-                        id={item.id}
-                        name={item.name}
-                        kind="agent"
-                        avatarUrl={item.avatarUrl}
-                        size="xs"
-                      />
-                    ) : (
-                      <span className="collab-avatar collab-avatar-xs collab-avatar-group">
-                        <Users className="collab-avatar-icon" aria-hidden="true" />
-                      </span>
-                    )}
-                    <span>{item.token}</span>
-                    <small>{item.id ? "Agent" : "唤醒全部"}</small>
-                  </Button>
-                ))}
-              </div>
-            )}
-            <Textarea
-              id="agent-chat-prompt"
-              aria-label="协作消息"
-              ref={input}
-              rows={1}
-              value={draft}
-              disabled={!canWrite || sending || !!pending}
-              placeholder={room.kind === "direct" ? `发消息给 ${agents[0]?.name ?? "私聊成员"}…` : "输入消息，@ 提及成员…"}
-              onChange={event => {
-                setDraft(event.target.value);
-                setMentionIndex(0);
-              }}
-              onCompositionStart={() => { composing.current = true; }}
-              onCompositionEnd={() => { composing.current = false; }}
-              onKeyDown={event => {
-                if (candidates.length > 0) {
-                  if (event.key === "ArrowDown") {
-                    event.preventDefault();
-                    setMentionIndex(value => (value + 1) % candidates.length);
-                    return;
-                  }
-                  if (event.key === "ArrowUp") {
-                    event.preventDefault();
-                    setMentionIndex(value => (value - 1 + candidates.length) % candidates.length);
-                    return;
-                  }
-                  if (event.key === "Escape") {
-                    event.preventDefault();
-                    setMentionIndex(0);
-                    return;
-                  }
-                }
-                if (event.key === "Enter" && !event.shiftKey && !composing.current && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) {
-                  event.preventDefault();
-                  if (candidates.length) pick(candidates[safeMentionIndex]!);
-                  else void send();
-                }
-              }}
-            />
-            <div className="chat-compose-actions">
-              <Button
-                className="chat-send"
-                type="submit"
-                variant="ghost"
-                aria-label={pending && !sending ? "重试发送" : "发送"}
-                title={pending && !sending ? "重试发送" : "发送"}
-                disabled={!canWrite || sending || !draft.trim()}
-              >
-                <CornerDownLeft aria-hidden="true" />
-              </Button>
-            </div>
-          </form>
-          <div className="collab-composer-status">
-            <span className={`collab-audience-indicator${hasWakeTarget ? " is-active" : ""}`}>
-              <span className="collab-audience-dot" aria-hidden="true" />
-              <span>{audience}</span>
-            </span>
-            <span className="collab-composer-shortcut">Enter 发送 · Shift+Enter 换行</span>
-          </div>
-        </div>
+        <CollaborationComposer
+          apiKey={apiKey}
+          workspace={workspace}
+          roomId={roomId}
+          roomKind={room.kind}
+          projectId={room.project_id}
+          canWrite={canWrite}
+          canApprove={canApprove}
+          agents={agents}
+          choices={choices}
+          roleName={roleName}
+          roomError={error}
+          externalError={actionError}
+          approvals={roomApprovals.items}
+          approvalBusyKey={roomApprovals.busyKey}
+          onDecideTool={roomApprovals.decideTool}
+          onAnswerQuestion={roomApprovals.answerQuestion}
+          onCancelInteraction={roomApprovals.cancelInteraction}
+          onSent={handleSent}
+          onOpenConfig={agents.length > 0 ? () => openMember(currentMember?.id || agents[0]!.id, "", "config") : undefined}
+        />
       </div>
 
       {currentMember && (
@@ -688,8 +697,9 @@ export default function CollaborationThread({
           canWrite={canWrite}
           canApprove={canApprove}
           refresh={room.event_seq + updates}
+          initialTab={drawerTab}
           onClose={() => openMember("")}
-          onChanged={() => setUpdates(value => value + 1)}
+          onChanged={bumpUpdates}
           onTrace={onTrace}
         />
       )}

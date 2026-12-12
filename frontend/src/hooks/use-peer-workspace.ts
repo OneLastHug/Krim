@@ -62,12 +62,18 @@ export function usePeerWorkspace({ apiKey, target, canWrite, canApprove, enabled
     principal.current = { identity, value: actorKey(actor) };
   };
 
+  const artifactCache = useRef(new Map<string, PeerWorkspaceArtifact>());
   useEffect(() => {
     if (!enabled) return;
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const valid = () => owns() && !controller.signal.aborted;
+    const hidden = () => typeof document !== "undefined" && document.visibilityState === "hidden";
     async function load() {
+      if (hidden()) {
+        if (valid()) timer = setTimeout(() => void load(), 4000);
+        return;
+      }
       try {
         const actor = parseActor(await request("/v2/me", apiKey, undefined, controller.signal));
         if (!valid()) return;
@@ -78,8 +84,21 @@ export function usePeerWorkspace({ apiKey, target, canWrite, canApprove, enabled
         if (projected.error) throw new Error(projected.error);
         const picked = selectedRef.current.identity === identity ? review.artifacts.find(item => item.id === selectedRef.current.id) : null;
         const summary = picked ?? review.artifacts[0];
-        const artifact = summary && target.deliveryId ? await readPeerWorkspaceArtifact(...queryArgs, target.deliveryId, summary.id, controller.signal) : null;
-        if (artifact && (artifact.id !== summary?.id || artifact.preparation_id !== review.preparation?.id || artifact.write_revision !== summary?.write_revision || artifact.patch.fingerprint !== summary?.patch_fingerprint)) throw new Error("产物版本与当前审阅不一致");
+        let artifact: PeerWorkspaceArtifact | null = null;
+        if (summary && target.deliveryId) {
+          const cacheKey = `${identity}:${summary.id}:${summary.patch_fingerprint}:${summary.write_revision}`;
+          const cached = artifactCache.current.get(cacheKey);
+          if (cached) {
+            artifact = cached;
+          } else {
+            artifact = await readPeerWorkspaceArtifact(...queryArgs, target.deliveryId, summary.id, controller.signal);
+            if (artifact.id !== summary.id || artifact.preparation_id !== review.preparation?.id || artifact.write_revision !== summary.write_revision || artifact.patch.fingerprint !== summary.patch_fingerprint) {
+              throw new Error("产物版本与当前审阅不一致");
+            }
+            if (artifactCache.current.size > 32) artifactCache.current.clear();
+            artifactCache.current.set(cacheKey, artifact);
+          }
+        }
         const after = parseActor(await request("/v2/me", apiKey, undefined, controller.signal));
         if (!valid()) return;
         if (!equalActor(actor, after)) throw new RequestError(403, "permission_denied");
@@ -100,8 +119,19 @@ export function usePeerWorkspace({ apiKey, target, canWrite, canApprove, enabled
         if (valid()) { setSnapshot({ ...initial(identity), loading: false, error: chatReason(error) }); setFiles({ identity, path: "", source: null, copy: null, loading: false, error: "" }); }
       } finally { if (valid()) timer = setTimeout(() => void load(), 4000); }
     }
+    const onVisible = () => {
+      if (!hidden() && valid()) {
+        if (timer) clearTimeout(timer);
+        void load();
+      }
+    };
+    if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVisible);
     void load();
-    return () => { controller.abort(); clearTimeout(timer); };
+    return () => {
+      controller.abort();
+      if (timer) clearTimeout(timer);
+      if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisible);
+    };
   }, [identity, enabled, refresh, tick]);
 
   const visible = snapshot.identity === identity && enabled ? snapshot : initial(identity);
@@ -121,7 +151,8 @@ export function usePeerWorkspace({ apiKey, target, canWrite, canApprove, enabled
     if (!owns() || flight.current.startsWith(operationOwner + ":") || !permissions.current.canWrite || start.identity !== identity || start.loading || start.error || start.review?.read_only_reason || !start.review?.capabilities[capability]) return false;
     const freshPhase = projectWorkspacePhases(start.review.execution);
     const freshQuiet = !start.review.preparation?.active_action_id && !start.review.actions.some(item => item.state === "accepted" || item.state === "unknown");
-    if (!freshQuiet || capability !== "can_select" && (!target.deliveryId || freshPhase.current?.phase !== "consumer")) return false;
+    const freshReady = freshPhase.current?.phase === "consumer" || start.review.preparation?.phase === "ready";
+    if (!freshQuiet || (capability !== "can_select" && (!target.deliveryId || !freshReady))) return false;
     const token = operationOwner + ":" + crypto.randomUUID(); flight.current = token; setBusyKey(token); setReceipt({ identity, text: "" });
     try {
       const actor = parseActor(await request("/v2/me", apiKey));
@@ -150,8 +181,14 @@ export function usePeerWorkspace({ apiKey, target, canWrite, canApprove, enabled
   async function selectMode(body: Omit<PeerWorkspaceSelectionBody, "request_key" | "expected_revision">) {
     const review = visible.review;
     if (!review || !quiet) return false;
-    if (body.baseline_source === "working_tree" && (!review.user_preference.working_tree_allowed || !review.user_preference.source_message_id)) return false;
-    const payload = { ...body, reason: body.reason.trim() || "用户在界面保存工作模式。", expected_revision: review.selection?.revision ?? 0, ...(body.baseline_source === "working_tree" ? { source_message_id: review.user_preference.source_message_id! } : {}) };
+    const payload = {
+      ...body,
+      reason: body.reason.trim() || "用户在界面保存工作模式。",
+      expected_revision: review.selection?.revision ?? 0,
+      ...(body.baseline_source === "working_tree" && review.user_preference.source_message_id
+        ? { source_message_id: review.user_preference.source_message_id }
+        : {}),
+    };
     const requested = JSON.stringify({ ...body, reason: payload.reason });
     const prior = pendingSelection.current;
     const original = prior?.identity === identity && prior.requested === requested ? prior : null;

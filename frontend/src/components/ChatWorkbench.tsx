@@ -11,7 +11,7 @@ import { useSessionCompaction } from "../hooks/use-session-compaction";
 import { useSkills } from "../hooks/use-skills";
 import { useSubagents } from "../hooks/use-subagents";
 import { SubagentApprovals, SubagentSummary } from "./SubagentPanel";
-import { subagentState } from "../lib/subagent-contracts";
+import { memberTitle, subagentState } from "../lib/subagent-contracts";
 import { useSessionContext } from "../hooks/use-session-context";
 import { useModelGateways } from "../hooks/use-model-gateways";
 import { fetchProjectsPage, TRANSITIONAL, useDevelopment } from "../hooks/use-development";
@@ -339,13 +339,86 @@ export function ChatWorkbench({ theme, apiKey, active, fence, onLegacy, onConnec
     return features.interactions?.pending.find(item => item.kind === "user_input") ?? null;
   }, [workspaceMode, features.interactions]);
 
-  const currentApprovalKey = pendingToolApproval
-    ? `tool:${String(pendingToolApproval.record.request_id ?? "")}`
-    : pendingPlanConfirmation
-      ? `plan:${pendingPlanConfirmation.id}:${pendingPlanConfirmation.revision}`
-      : pendingUserQuestion
-        ? `question:${pendingUserQuestion.id}:${pendingUserQuestion.revision}`
-        : "";
+  const [approvalQueueIndex, setApprovalQueueIndex] = useState(0);
+  const codeApprovalQueue = useMemo(() => {
+    const queue: Array<{
+      key: string;
+      sourceLabel: string | null;
+      toolApproval: PendingToolApproval | null;
+      planConfirmation: typeof pendingPlanConfirmation;
+      userQuestion: typeof pendingUserQuestion;
+      subagentId: string | null;
+      subagentApproval: (typeof subagents.approvalItems)[number]["approval"] | null;
+    }> = [];
+    if (pendingToolApproval) {
+      queue.push({
+        key: `tool:${String(pendingToolApproval.record.request_id ?? "")}`,
+        sourceLabel: null,
+        toolApproval: pendingToolApproval,
+        planConfirmation: null,
+        userQuestion: null,
+        subagentId: null,
+        subagentApproval: null,
+      });
+    }
+    if (pendingPlanConfirmation) {
+      queue.push({
+        key: `plan:${pendingPlanConfirmation.id}:${pendingPlanConfirmation.revision}`,
+        sourceLabel: null,
+        toolApproval: null,
+        planConfirmation: pendingPlanConfirmation,
+        userQuestion: null,
+        subagentId: null,
+        subagentApproval: null,
+      });
+    }
+    if (pendingUserQuestion) {
+      queue.push({
+        key: `question:${pendingUserQuestion.id}:${pendingUserQuestion.revision}`,
+        sourceLabel: null,
+        toolApproval: null,
+        planConfirmation: null,
+        userQuestion: pendingUserQuestion,
+        subagentId: null,
+        subagentApproval: null,
+      });
+    }
+    if (!workspaceMode) {
+      const canAllowSess = !!chat.execution?.policy?.project_id && chat.execution.policy.project_access === "write";
+      for (const { agent, approval } of subagents.approvalItems) {
+        queue.push({
+          key: `subagent:${agent.agent_id}:${approval.request_id}`,
+          sourceLabel: memberTitle(agent),
+          toolApproval: {
+            turnId: "",
+            record: approval as unknown as Record<string, unknown>,
+            name: approval.name,
+            arguments: approval.arguments,
+            canAllowSession: canAllowSess,
+            busy: subagents.busy,
+            pending: false,
+          },
+          planConfirmation: null,
+          userQuestion: null,
+          subagentId: agent.agent_id,
+          subagentApproval: approval,
+        });
+      }
+    }
+    return queue;
+  }, [
+    pendingToolApproval,
+    pendingPlanConfirmation,
+    pendingUserQuestion,
+    workspaceMode,
+    subagents.approvalItems,
+    subagents.busy,
+    chat.execution?.policy?.project_id,
+    chat.execution?.policy?.project_access,
+  ]);
+  const safeQueueIndex = codeApprovalQueue.length ? Math.min(approvalQueueIndex, codeApprovalQueue.length - 1) : 0;
+  const activeQueueItem = codeApprovalQueue[safeQueueIndex] ?? null;
+  const currentApprovalKey = activeQueueItem?.key ?? "";
   const approvalOverlayVisible = !!currentApprovalKey && approvalHiddenKey !== currentApprovalKey;
 
   async function handleRunCommand(entry: CommandEntry, args: string): Promise<boolean> {
@@ -412,6 +485,10 @@ export function ChatWorkbench({ theme, apiKey, active, fence, onLegacy, onConnec
       openDevelopmentPanel(chat, "browser");
       return true;
     }
+    if (entry.id === "panel:subagents") {
+      openDevelopmentPanel(chat, "subagents");
+      return true;
+    }
     if (entry.skill) {
       const prompt = args
         ? `请使用技能「${entry.skill.name}」处理以下任务：\n${args}`
@@ -464,7 +541,7 @@ export function ChatWorkbench({ theme, apiKey, active, fence, onLegacy, onConnec
         approvalHandledExternally={!workspaceMode}
         empty={emptyGuide}
       >
-        <SubagentApprovals state={subagents} chat={chat}/>
+        {workspaceMode && <SubagentApprovals state={subagents} chat={chat}/>}
         {workspaceMode && <SessionFeatures key={JSON.stringify([apiKey, chat.actor?.principal_id, chat.actor?.generation, chat.workspace, chat.id])} chat={chat} apiKey={apiKey} active={active} fence={fence} backgroundRunning={backgroundSubagentRunning} />}
       </ChatHistory>
       <SubagentSummary state={subagents} chat={chat}/>
@@ -481,15 +558,23 @@ export function ChatWorkbench({ theme, apiKey, active, fence, onLegacy, onConnec
           suppressSlashMenu={approvalOverlayVisible}
           overlay={
             <ComposerApprovalMenu
-              toolApproval={pendingToolApproval}
-              planConfirmation={pendingPlanConfirmation}
-              userQuestion={pendingUserQuestion}
-              canApprove={chat.canApprove}
+              toolApproval={activeQueueItem?.toolApproval ?? null}
+              planConfirmation={activeQueueItem?.planConfirmation ?? null}
+              userQuestion={activeQueueItem?.userQuestion ?? null}
+              sourceLabel={activeQueueItem?.sourceLabel ?? null}
+              queueIndex={safeQueueIndex}
+              queueTotal={codeApprovalQueue.length}
+              onQueueNavigate={delta => setApprovalQueueIndex(prev => (prev + delta + codeApprovalQueue.length) % codeApprovalQueue.length)}
+              canApprove={chat.canApprove && (!activeQueueItem?.subagentId || chat.session?.status === "open")}
               canRespond={canRespondInteractions}
               canSwitchExecutionMode={!!chat.execution?.policy?.project_id && chat.execution.policy.project_access === "write" && canRespondInteractions}
               hidden={!!currentApprovalKey && approvalHiddenKey === currentApprovalKey}
               onToggleHidden={hide => setApprovalHiddenKey(hide ? currentApprovalKey : "")}
               onToolDecision={async (item, allow, scope: ApprovalScope, feedback) => {
+                if (activeQueueItem?.subagentId && activeQueueItem.subagentApproval) {
+                  await subagents.approve(activeQueueItem.subagentId, activeQueueItem.subagentApproval, allow, scope);
+                  return;
+                }
                 const turn = chat.history.find(t => t.id === item.turnId) ?? null;
                 await chat.control(turn, "approval", item.record, allow, undefined, undefined, scope, feedback);
               }}

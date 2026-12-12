@@ -51,7 +51,7 @@ const required = (value: Record<string, unknown>, keys: readonly string[]): void
   for (const key of keys) if (!(key in value)) fail();
 };
 
-export const WORKSPACE_MODES = ["auto", "shared", "isolated"] as const;
+export const WORKSPACE_MODES = ["adaptive", "auto", "shared", "isolated"] as const;
 export const SUGGESTED_MODES = ["shared", "isolated"] as const;
 export const BASELINE_SOURCES = ["git_head", "working_tree"] as const;
 export const SELECTION_SOURCES = ["user", "stored", "agent", "default"] as const;

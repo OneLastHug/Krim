@@ -28,6 +28,7 @@ export const BUILTIN_COMMANDS: readonly CommandEntry[] = [
   { id: "session:new", cmd: "/new", group: "会话", label: "新建会话" },
   { id: "panel:files", cmd: "/files", group: "面板", label: "项目文件" },
   { id: "panel:preview", cmd: "/preview", group: "面板", label: "实时预览" },
+  { id: "panel:subagents", cmd: "/subagents", group: "面板", label: "后台任务" },
 ];
 
 export function slugifySkillCommand(name: string): string {

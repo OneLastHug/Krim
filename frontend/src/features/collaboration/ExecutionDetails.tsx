@@ -1,7 +1,7 @@
 // S7b 成员执行详情：只读 v2 能力视图 + 投递状态 + 停止/审批/交互答复。
 // 身份不匹配一律清空并显示服务端错误；能力视图 owner-only，被动成员看到投递状态与无权提示，
 // 不回退到其他记录。launch.run_id 即使完成后仍为 null（r10 捕获），须经 turn 端点解析，不猜测。
-import { AlertCircle, Bot, ChevronDown, Cpu, Layers, ShieldAlert, Wrench } from "lucide-react";
+import { AlertCircle, Bot, ChevronDown, Cpu, Layers, ShieldAlert, Wrench, X } from "lucide-react";
 import { ParticipantAvatar } from "./ParticipantAvatar";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { request } from "../../api";
@@ -10,13 +10,14 @@ import type { SubagentMember } from "../../lib/subagent-contracts";
 import { parseInteractionState, type InteractionAnswerBody, type InteractionCancelBody, type InteractionRequest, type InteractionState } from "../../lib/interaction-contracts";
 import { UserQuestion } from "../../components/UserQuestion";
 import { Button } from "../../components/ui/button";
-import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "../../components/ui/dialog";
 import { ScopedSubagentDialog } from "../../components/ScopedSubagentDialog";
 import { listScopedSubagents } from "../../lib/subagent-scoped-client";
 import type { ScopedMemberSummary } from "../../lib/subagent-scoped-contracts";
 import { usePeerWorkspace } from "../../hooks/use-peer-workspace";
 import { PeerWorkspaceReview } from "./PeerWorkspaceReview";
 import ExecutionPreviews from "./ExecutionPreviews";
+
+export type ExecutionDrawerTab = "status" | "diff" | "subagents" | "config";
 
 export interface ExecutionDetailsProps {
   apiKey: string;
@@ -29,6 +30,7 @@ export interface ExecutionDetailsProps {
   canWrite: boolean;
   canApprove?: boolean;
   refresh: number;
+  initialTab?: ExecutionDrawerTab;
   onClose: () => void;
   onChanged: () => void;
   onTrace?: (sessionId: string, turnId: string) => void;
@@ -314,7 +316,10 @@ function Section({ title, icon, badge, children }: { title: string; icon?: React
 
 const EMPTY_LAUNCH: MemberLaunch = { deliveryId: "", status: "", code: null, sessionId: "", turnId: "", runId: null };
 
-export default function ExecutionDetails({ apiKey, workspace, roomId, memberId, deliveryId: requestedDeliveryId = "", memberName, memberAvatar, canWrite, canApprove = false, refresh, onClose, onChanged, onTrace }: ExecutionDetailsProps) {
+export default function ExecutionDetails({ apiKey, workspace, roomId, memberId, deliveryId: requestedDeliveryId = "", memberName, memberAvatar, canWrite, canApprove = false, refresh, initialTab = "status", onClose, onChanged, onTrace }: ExecutionDetailsProps) {
+  const [activeTab, setActiveTab] = useState<ExecutionDrawerTab>(initialTab);
+  const [drawerWidth, setDrawerWidth] = useState(440);
+  useEffect(() => { setActiveTab(initialTab); }, [initialTab]);
   const [error, setError] = useState<Failure | null>(null);
   const [launches, setLaunches] = useState<MemberLaunch[] | null>(null);
   const [launchesOwner, setLaunchesOwner] = useState("");
@@ -500,9 +505,10 @@ export default function ExecutionDetails({ apiKey, workspace, roomId, memberId, 
     const owns = () => !controller.signal.aborted && scopeRef.current === scope
       && pollingScope.current.identity === selectedIdentity && pollingScope.current.epoch === selectedEpoch;
     const schedule = () => { if (owns()) timer = setTimeout(() => { void poll(); }, 1500); };
+    const isHidden = () => typeof document !== "undefined" && document.visibilityState === "hidden";
     async function poll() {
       if (!owns()) return;
-      if (mutationBusy.current) { schedule(); return; }
+      if (mutationBusy.current || isHidden()) { schedule(); return; }
       const readGeneration = generation.current;
       const live = () => owns() && generation.current === readGeneration && !mutationBusy.current;
       const base = `/v2/workspaces/${encodeURIComponent(workspace)}/sessions/${encodeURIComponent(selectedSession)}`;
@@ -632,18 +638,60 @@ export default function ExecutionDetails({ apiKey, workspace, roomId, memberId, 
       : current.status === "failed" ? "is-danger"
         : current.status === "completed" ? "is-ok" : "";
 
-  return <Dialog open onOpenChange={open => { if (!open) onClose(); }}>
-    <DialogContent className="collab-dialog is-wide" aria-labelledby="collab-execution-title" aria-describedby="collab-execution-description">
-      <DialogHeader className="collab-dialog-header">
-        <div className="collab-dialog-header-row">
-          <ParticipantAvatar id={memberId} name={memberName} kind="agent" avatarUrl={memberAvatar} size="sm" showKindBadge />
-          <DialogTitle id="collab-execution-title">{memberName} · 执行环境与能力</DialogTitle>
-          {current.status && <span className={`collab-badge ${statusTone}`}>{statusLabels[current.status] ?? current.status}</span>}
-        </div>
-        <p id="collab-execution-description" data-slot="dialog-description">查看该成员在当前会话中的冻结配置、工作区审阅、待审批操作与子代理记录。</p>
-      </DialogHeader>
+  const diffFileCount = workspaceState.artifact?.patch.changes.length ?? 0;
+  const subagentCount = subagents?.length ?? 0;
 
-      <div className="collab-dialog-body">
+  function startResize(event: React.MouseEvent<HTMLDivElement>) {
+    event.preventDefault();
+    const startX = event.clientX;
+    const startW = drawerWidth;
+    const onMove = (e: MouseEvent) => {
+      const next = Math.max(340, Math.min(720, startW + (startX - e.clientX)));
+      setDrawerWidth(next);
+    };
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  }
+
+  return (
+    <aside
+      className="collab-right-drawer"
+      style={{ width: drawerWidth }}
+      role="complementary"
+      aria-labelledby="collab-execution-title"
+    >
+      <div className="collab-drawer-resizer" onMouseDown={startResize} aria-hidden="true" />
+      <header className="collab-drawer-head">
+        <ParticipantAvatar id={memberId} name={memberName} kind="agent" avatarUrl={memberAvatar} size="xs" showKindBadge />
+        <h2 id="collab-execution-title" className="collab-drawer-title">{memberName} · 执行与工作区</h2>
+        {current.status && <span className={`collab-badge ${statusTone}`}>{statusLabels[current.status] ?? current.status}</span>}
+        <Button variant="ghost" size="icon-sm" aria-label="关闭" onClick={onClose}>
+          <X size={14} aria-hidden="true" />
+        </Button>
+      </header>
+
+      <nav className="collab-drawer-tabs" role="tablist" aria-label="成员详情分页">
+        <button type="button" role="tab" aria-selected={activeTab === "status"} className={`collab-drawer-tab${activeTab === "status" ? " is-active" : ""}`} onClick={() => setActiveTab("status")}>
+          <span>状态</span>
+        </button>
+        <button type="button" role="tab" aria-selected={activeTab === "diff"} className={`collab-drawer-tab${activeTab === "diff" ? " is-active" : ""}`} onClick={() => setActiveTab("diff")}>
+          <span>变更</span>
+          {diffFileCount > 0 && <span className="collab-tab-count">{diffFileCount}</span>}
+        </button>
+        <button type="button" role="tab" aria-selected={activeTab === "subagents"} className={`collab-drawer-tab${activeTab === "subagents" ? " is-active" : ""}`} onClick={() => setActiveTab("subagents")}>
+          <span>子代理</span>
+          {subagentCount > 0 && <span className="collab-tab-count">{subagentCount}</span>}
+        </button>
+        <button type="button" role="tab" aria-selected={activeTab === "config"} className={`collab-drawer-tab${activeTab === "config" ? " is-active" : ""}`} onClick={() => setActiveTab("config")}>
+          <span>配置</span>
+        </button>
+      </nav>
+
+      <div className="collab-drawer-body">
         {error && <div className="collab-callout is-danger" role="alert"><AlertCircle aria-hidden="true" /><span>{error.text}{error.code && <code style={{ marginLeft: 8 }}>{error.code}</code>}</span></div>}
         {launches !== null && !launches.length && <div className="collab-empty-box" role="status"><Bot aria-hidden="true" /><span>该成员还没有已启动的执行记录。</span></div>}
 
@@ -664,147 +712,174 @@ export default function ExecutionDetails({ apiKey, workspace, roomId, memberId, 
           ? <div className="collab-callout" role="status"><span>投递已启动，运行尚未开始；开始后此处显示配置记录。</span></div>
           : null}
         {launches === null && !error && <p className="collab-hint" role="status">正在读取执行记录…</p>}
-
         {historicalPhase && <div className="collab-callout is-warn" role="status"><AlertCircle aria-hidden="true" /><span>正在查看历史阶段，只读。</span></div>}
 
-        {record && record.sessionId === current.sessionId && (!current.runId || record.runId === current.runId) && <>
-          {issue && <div className={`collab-callout ${environmentChanged ? "is-warn" : "is-danger"}`} role={environmentChanged ? "status" : "alert"}><AlertCircle aria-hidden="true" /><span>{issue}</span>{environmentChanged && latestExecutionIndex >= 0 && launches?.[latestExecutionIndex]?.deliveryId !== current.deliveryId && <Button variant="outline" size="sm" onClick={() => select(latestExecutionIndex)}>查看最新执行</Button>}</div>}
-          {actionError && <div className="collab-callout is-danger" role="alert"><AlertCircle aria-hidden="true" /><span>{actionError}</span></div>}
+        {/* Tab 1: 状态（审批、提问、预览、运行配置） */}
+        <div className="collab-drawer-pane" hidden={activeTab !== "status"}>
+          {record && record.sessionId === current.sessionId && (!current.runId || record.runId === current.runId) && <>
+            {issue && <div className={`collab-callout ${environmentChanged ? "is-warn" : "is-danger"}`} role={environmentChanged ? "status" : "alert"}><AlertCircle aria-hidden="true" /><span>{issue}</span>{environmentChanged && latestExecutionIndex >= 0 && launches?.[latestExecutionIndex]?.deliveryId !== current.deliveryId && <Button variant="outline" size="sm" onClick={() => select(latestExecutionIndex)}>查看最新执行</Button>}</div>}
+            {actionError && <div className="collab-callout is-danger" role="alert"><AlertCircle aria-hidden="true" /><span>{actionError}</span></div>}
 
-          {record.pending.length > 0 && <section className="collab-exec-urgent">
-            <div className="collab-exec-urgent-head">
-              <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}><ShieldAlert size={14} aria-hidden="true" />等待审批</span>
-              <span className="collab-badge is-warn">{record.pending.length} 项待处理</span>
-            </div>
-            <div className="collab-exec-urgent-body">
-              <p className="collab-hint">此请求等待原会话中的人工批复；答复需要审批能力，由服务端核验。</p>
-              {record.pending.map(item => <div key={item.requestId} className="collab-card">
-                <div className="collab-card-head">
-                  <h4><code>{item.name}</code></h4>
-                </div>
-                <div className="collab-card-body">
-                  <pre className="collab-code-pre">{JSON.stringify(item.arguments, null, 2)}</pre>
-                  <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
-                    <Button variant="default" size="sm" disabled={busy || !phaseControls || !canWrite || !canApprove || !item.argumentsHash || !item.toolHash} onClick={() => void replyApproval(item, true, false)}>允许一次</Button>
-                    <Button variant="outline" size="sm" disabled={busy || !phaseControls || !canWrite || !canApprove || !item.argumentsHash || !item.toolHash} onClick={() => void replyApproval(item, true, true)}>允许本会话</Button>
-                    <Button variant="outline" size="sm" disabled={busy || !phaseControls || !canWrite || !canApprove || !item.argumentsHash || !item.toolHash} onClick={() => void replyApproval(item, false, false)}>拒绝</Button>
-                  </div>
-                </div>
-              </div>)}
-            </div>
-          </section>}
-
-          <Section title="等待回答" icon={<AlertCircle aria-hidden="true" />} badge={interactions?.pending.length ? <span className="collab-badge is-warn">{interactions.pending.length} 项</span> : undefined}>
-            {interactionError && <p className="collab-callout is-danger" role="alert">{interactionError}</p>}
-            {interactions === null && !interactionError && <p className="collab-hint">正在读取等待回答的请求…</p>}
-            {interactions && !interactionError && interactions.pending.length === 0
-              ? <p className="collab-hint">这次执行没有等待回答的问题。</p> : null}
-            {interactions?.pending.map(item => item.kind === "user_input" ? <UserQuestion key={item.id} request={item} disabled={busy || !canWrite || !phaseControls}
-              onAnswer={(request, body) => replyToQuestion(request, "answer", body)}
-              onCancel={(request, body) => replyToQuestion(request, "cancel", body)}/>
-              : <div key={item.id} className="collab-card">
-                <div className="collab-card-head"><h4>计划确认</h4></div>
-                <div className="collab-card-body">
-                  <pre className="collab-code-pre">{item.payload.plan}</pre>
-                  <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
-                    <Button variant="default" size="sm" disabled={busy || !canWrite || !phaseControls} onClick={() => void answerInteraction(item, { answers: [], confirmed: true })}>确认执行</Button>
-                    <Button variant="outline" size="sm" disabled={busy || !canWrite || !phaseControls} onClick={() => void answerInteraction(item, { answers: [], confirmed: false })}>保持计划</Button>
-                  </div>
-                </div>
-              </div>)}
-          </Section>
-        </>}
-
-        <PeerWorkspaceReview key={`${scope}:${launch.deliveryId}`} state={workspaceState} canWrite={canWrite && !historicalPhase} canApprove={canApprove && !historicalPhase} onInspectPhase={phase => { if (phase.turn_id) setPhasePick({ deliveryId: launch.deliveryId, sessionId: phase.session_id, turnId: phase.turn_id, runId: phase.run_id, status: phase.status, isCurrent: phase.is_current }); }}/>
-
-        {record && record.sessionId === current.sessionId && (!current.runId || record.runId === current.runId) && <>
-          <Section title="运行配置与环境" icon={<Cpu aria-hidden="true" />} badge={<span className="collab-badge is-plain">{record.environmentLabel}</span>}>
-            <Facts rows={rows}/>
-          </Section>
-
-          {record.environment?.kind === "development" && record.projectId && runId && <Section title="项目预览">
-            <ExecutionPreviews key={`${scope}:${current.deliveryId}:${runId}`} apiKey={apiKey} workspace={workspace} roomId={roomId} memberId={memberId} deliveryId={current.deliveryId} runId={runId} refresh={refresh}/>
-          </Section>}
-
-          {record.rolePrompt && <Section title="冻结角色提示词" icon={<Bot aria-hidden="true" />}>
-            <pre className="collab-code-pre" style={{ fontFamily: "var(--krim-font-sans)" }}>{record.rolePrompt}</pre>
-          </Section>}
-
-          <Section title="会话上下文" icon={<Layers aria-hidden="true" />}>
-            {record.contextPolicy ? <>
-              <div className="collab-exec-stat-grid">
-                <div className="collab-exec-stat"><span>上下文上限</span><strong>{count(record.contextPolicy.max_tokens)} tokens</strong></div>
-                <div className="collab-exec-stat"><span>压缩触发</span><strong>{count(record.contextPolicy.compaction_trigger_tokens)} tokens</strong></div>
-                <div className="collab-exec-stat"><span>保留输出</span><strong>{count(record.contextPolicy.reserved_output_tokens)} tokens</strong></div>
+            {record.pending.length > 0 && <section className="collab-exec-urgent">
+              <div className="collab-exec-urgent-head">
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}><ShieldAlert size={14} aria-hidden="true" />等待审批</span>
+                <span className="collab-badge is-warn">{record.pending.length} 项待处理</span>
               </div>
-              <Facts rows={[
-                ["字节 / 消息上限", count(record.contextPolicy.max_bytes) + " / " + count(record.contextPolicy.max_messages)],
-                ["计数器", typeof record.contextPolicy.counter_version === "string" ? record.contextPolicy.counter_version : "—"],
-              ]}/>
-            </> : <p className="collab-hint">尚无会话上下文配置记录。</p>}
-          </Section>
-
-          <Section title="工具与授权范围" icon={<Wrench aria-hidden="true" />} badge={<span className="collab-badge is-plain">{record.eligible.length} / {record.tools.length} 可用</span>}>
-            <div className="collab-field">
-              <span className="collab-hint">环境工具集合</span>
-              {record.environmentTools.length ? <p style={{ margin: 0, fontSize: 12, overflowWrap: "anywhere" }}>{record.environmentTools.join("、")}</p>
-                : <p className="collab-hint">无项目工具</p>}
-            </div>
-            <div className="collab-field">
-              <span className="collab-hint">最近一次实际模型工具</span>
-              {record.lastRequestTools !== null && record.lastRequestTools.length
-                ? <p style={{ margin: 0, fontSize: 12, overflowWrap: "anywhere" }}>{record.lastRequestTools.join("、")}</p>
-                : <p className="collab-hint">尚未向模型发送请求</p>}
-            </div>
-            <div className="collab-field">
-              <span className="collab-hint">授权范围与执行前提</span>
-              <ul className="collab-tool-auth-list">
-                {record.tools.map(row => <li key={row.name} className="collab-tool-auth-row">
-                  <code>{row.name}</code>
-                  <span>{row.unavailableReason
-                    ? reasonLabel(row.unavailableReason)
-                    : row.approval === "policy_evaluated_at_call" ? "按会话策略与具体参数审批" : "授权范围内，执行前复核"}</span>
-                </li>)}
-              </ul>
-            </div>
-          </Section>
-
-          <Section title="子代理" icon={<Bot aria-hidden="true" />} badge={subagents !== null ? <span className="collab-badge is-plain">{subagents.length} 项</span> : undefined}>
-            {subagentError && <p className="collab-callout is-danger" role="alert">{subagentError}</p>}
-            {subagents !== null && subagents.length > 0 && <div className="collab-list">
-              {subagents.map(member => <div key={member.agent_id} className="collab-list-row">
-                <ParticipantAvatar id={member.agent_id} name={member.profile} kind="agent" size="xs" />
-                <div className="collab-list-row-main">
-                  <div className="collab-list-row-title">
-                    <strong>{member.profile}</strong>
-                    <code style={{ fontSize: 11, color: "var(--muted-foreground)" }}>{member.path}</code>
+              <div className="collab-exec-urgent-body">
+                {record.pending.map(item => <div key={item.requestId} className="collab-card">
+                  <div className="collab-card-head">
+                    <h4><code>{item.name}</code></h4>
                   </div>
+                  <div className="collab-card-body">
+                    <pre className="collab-code-pre">{JSON.stringify(item.arguments, null, 2)}</pre>
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+                      <Button variant="default" size="sm" disabled={busy || !phaseControls || !canWrite || !canApprove || !item.argumentsHash || !item.toolHash} onClick={() => void replyApproval(item, true, false)}>允许一次</Button>
+                      <Button variant="outline" size="sm" disabled={busy || !phaseControls || !canWrite || !canApprove || !item.argumentsHash || !item.toolHash} onClick={() => void replyApproval(item, true, true)}>允许本会话</Button>
+                      <Button variant="outline" size="sm" disabled={busy || !phaseControls || !canWrite || !canApprove || !item.argumentsHash || !item.toolHash} onClick={() => void replyApproval(item, false, false)}>拒绝</Button>
+                    </div>
+                  </div>
+                </div>)}
+              </div>
+            </section>}
+
+            {(interactionError || (interactions && interactions.pending.length > 0)) && (
+              <Section title="等待回答" icon={<AlertCircle aria-hidden="true" />} badge={interactions?.pending.length ? <span className="collab-badge is-warn">{interactions.pending.length} 项</span> : undefined}>
+                {interactionError && <p className="collab-callout is-danger" role="alert">{interactionError}</p>}
+                {interactions?.pending.map(item => item.kind === "user_input" ? <UserQuestion key={item.id} request={item} disabled={busy || !canWrite || !phaseControls}
+                  onAnswer={(request, body) => replyToQuestion(request, "answer", body)}
+                  onCancel={(request, body) => replyToQuestion(request, "cancel", body)}/>
+                  : <div key={item.id} className="collab-card">
+                    <div className="collab-card-head"><h4>计划确认</h4></div>
+                    <div className="collab-card-body">
+                      <pre className="collab-code-pre">{item.payload.plan}</pre>
+                      <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+                        <Button variant="default" size="sm" disabled={busy || !canWrite || !phaseControls} onClick={() => void answerInteraction(item, { answers: [], confirmed: true })}>确认执行</Button>
+                        <Button variant="outline" size="sm" disabled={busy || !canWrite || !phaseControls} onClick={() => void answerInteraction(item, { answers: [], confirmed: false })}>保持计划</Button>
+                      </div>
+                    </div>
+                  </div>)}
+              </Section>
+            )}
+
+            <Section title="运行配置与环境" icon={<Cpu aria-hidden="true" />} badge={<span className="collab-badge is-plain">{record.environmentLabel}</span>}>
+              <Facts rows={rows}/>
+            </Section>
+
+            {record.environment?.kind === "development" && record.projectId && runId && <Section title="项目预览">
+              <ExecutionPreviews key={`${scope}:${current.deliveryId}:${runId}`} apiKey={apiKey} workspace={workspace} roomId={roomId} memberId={memberId} deliveryId={current.deliveryId} runId={runId} refresh={refresh}/>
+            </Section>}
+          </>}
+        </div>
+
+        {/* Tab 2: 变更（内嵌语法着色 Diff + 合并/放弃） */}
+        <div className="collab-drawer-pane" hidden={activeTab !== "diff"}>
+          <PeerWorkspaceReview
+            key={`${scope}:${launch.deliveryId}:diff`}
+            state={workspaceState}
+            section="diff"
+            canWrite={canWrite && !historicalPhase}
+            canApprove={canApprove && !historicalPhase}
+          />
+        </div>
+
+        {/* Tab 3: 子代理 */}
+        <div className="collab-drawer-pane" hidden={activeTab !== "subagents"}>
+          {record && record.sessionId === current.sessionId && (!current.runId || record.runId === current.runId) && (
+            <Section title="子代理" icon={<Bot aria-hidden="true" />} badge={subagents !== null ? <span className="collab-badge is-plain">{subagents.length} 项</span> : undefined}>
+              {subagentError && <p className="collab-callout is-danger" role="alert">{subagentError}</p>}
+              {subagents !== null && subagents.length > 0 && <div className="collab-list">
+                {subagents.map(member => <div key={member.agent_id} className="collab-list-row">
+                  <ParticipantAvatar id={member.agent_id} name={member.profile} kind="agent" size="xs" />
+                  <div className="collab-list-row-main">
+                    <div className="collab-list-row-title">
+                      <strong>{member.profile}</strong>
+                      <code style={{ fontSize: 11, color: "var(--muted-foreground)" }}>{member.path}</code>
+                    </div>
+                  </div>
+                  <span className={`collab-badge ${member.status === "closed" ? "" : member.scope.capabilities.write ? "is-info" : "is-ok"}`}>
+                    {member.status === "closed" ? "已关闭" : member.scope.capabilities.write ? "当前执行" : "只读"}
+                  </span>
+                  <Button variant="outline" size="sm" onClick={() => setChild({ identity: `${scope}:${current.sessionId}:${current.turnId}`, agentId: member.agent_id, title: member.profile })}>查看</Button>
+                </div>)}
+              </div>}
+              {subagents !== null && !subagents.length && <p className="collab-hint">这次执行没有后台子代理。</p>}
+              {subagentsTruncated && <p className="collab-hint">子代理较多，仅显示前 50 个。</p>}
+              {subagents === null && !subagentError && <p className="collab-hint">正在读取子代理列表…</p>}
+            </Section>
+          )}
+        </div>
+
+        {/* Tab 4: 配置（三态工作模式 + working_tree + 工具/上下文/提示词） */}
+        <div className="collab-drawer-pane" hidden={activeTab !== "config"}>
+          <PeerWorkspaceReview
+            key={`${scope}:${launch.deliveryId}:config`}
+            state={workspaceState}
+            section="config"
+            canWrite={canWrite && !historicalPhase}
+            canApprove={canApprove && !historicalPhase}
+            onInspectPhase={phase => { if (phase.turn_id) setPhasePick({ deliveryId: launch.deliveryId, sessionId: phase.session_id, turnId: phase.turn_id, runId: phase.run_id, status: phase.status, isCurrent: phase.is_current }); }}
+          />
+
+          {record && record.sessionId === current.sessionId && (!current.runId || record.runId === current.runId) && <>
+            {record.rolePrompt && <Section title="冻结角色提示词" icon={<Bot aria-hidden="true" />}>
+              <pre className="collab-code-pre" style={{ fontFamily: "var(--krim-font-sans)" }}>{record.rolePrompt}</pre>
+            </Section>}
+
+            <Section title="会话上下文" icon={<Layers aria-hidden="true" />}>
+              {record.contextPolicy ? <>
+                <div className="collab-exec-stat-grid">
+                  <div className="collab-exec-stat"><span>上下文上限</span><strong>{count(record.contextPolicy.max_tokens)} tokens</strong></div>
+                  <div className="collab-exec-stat"><span>压缩触发</span><strong>{count(record.contextPolicy.compaction_trigger_tokens)} tokens</strong></div>
+                  <div className="collab-exec-stat"><span>保留输出</span><strong>{count(record.contextPolicy.reserved_output_tokens)} tokens</strong></div>
                 </div>
-                <span className={`collab-badge ${member.status === "closed" ? "" : member.scope.capabilities.write ? "is-info" : "is-ok"}`}>
-                  {member.status === "closed" ? "已关闭" : member.scope.capabilities.write ? "当前执行" : "只读"}
-                </span>
-                <Button variant="outline" size="sm" onClick={() => setChild({ identity: `${scope}:${current.sessionId}:${current.turnId}`, agentId: member.agent_id, title: member.profile })}>查看</Button>
-              </div>)}
-            </div>}
-            {subagents !== null && !subagents.length && <p className="collab-hint">这次执行没有后台子代理。</p>}
-            {subagentsTruncated && <p className="collab-hint">子代理较多，仅显示前 50 个。</p>}
-            {subagents === null && !subagentError && <p className="collab-hint">正在读取子代理列表…</p>}
-          </Section>
-        </>}
+                <Facts rows={[
+                  ["字节 / 消息上限", count(record.contextPolicy.max_bytes) + " / " + count(record.contextPolicy.max_messages)],
+                  ["计数器", typeof record.contextPolicy.counter_version === "string" ? record.contextPolicy.counter_version : "—"],
+                ]}/>
+              </> : <p className="collab-hint">尚无会话上下文配置记录。</p>}
+            </Section>
+
+            <Section title="工具与授权范围" icon={<Wrench aria-hidden="true" />} badge={<span className="collab-badge is-plain">{record.eligible.length} / {record.tools.length} 可用</span>}>
+              <div className="collab-field">
+                <span className="collab-hint">环境工具集合</span>
+                {record.environmentTools.length ? <p style={{ margin: 0, fontSize: 12, overflowWrap: "anywhere" }}>{record.environmentTools.join("、")}</p>
+                  : <p className="collab-hint">无项目工具</p>}
+              </div>
+              <div className="collab-field">
+                <span className="collab-hint">最近一次实际模型工具</span>
+                {record.lastRequestTools !== null && record.lastRequestTools.length
+                  ? <p style={{ margin: 0, fontSize: 12, overflowWrap: "anywhere" }}>{record.lastRequestTools.join("、")}</p>
+                  : <p className="collab-hint">尚未向模型发送请求</p>}
+              </div>
+              <div className="collab-field">
+                <span className="collab-hint">授权范围与执行前提</span>
+                <ul className="collab-tool-auth-list">
+                  {record.tools.map(row => <li key={row.name} className="collab-tool-auth-row">
+                    <code>{row.name}</code>
+                    <span>{row.unavailableReason
+                      ? reasonLabel(row.unavailableReason)
+                      : row.approval === "policy_evaluated_at_call" ? "按会话策略与具体参数审批" : "授权范围内，执行前复核"}</span>
+                  </li>)}
+                </ul>
+              </div>
+            </Section>
+          </>}
+        </div>
 
         {stopError && <div className="collab-callout is-danger" role="alert"><AlertCircle aria-hidden="true" /><span>{stopError}</span></div>}
       </div>
 
-      <DialogFooter className="collab-dialog-footer">
+      <footer className="collab-drawer-footer">
         <div className="collab-footer-start">
           {record && onTrace && <Button variant="outline" size="sm" onClick={() => onTrace(current.sessionId, current.turnId)}>查看 Trace</Button>}
         </div>
-        <Button variant="outline" disabled={!canWrite || !phaseControls || stopping || !current.deliveryId
+        <Button variant="outline" size="sm" disabled={!canWrite || !phaseControls || stopping || !current.deliveryId
           || terminalStatuses.includes(current.status)}
           onClick={() => void stop()}>{stopping ? "停止中…" : "停止执行"}</Button>
-        <Button variant="ghost" onClick={onClose}>关闭</Button>
-      </DialogFooter>
-    </DialogContent>
-    {child?.identity === `${scope}:${current.sessionId}:${current.turnId}` && <ScopedSubagentDialog apiKey={apiKey} target={{ workspace, sessionId: current.sessionId, agentId: child.agentId, rootTurnId: current.turnId, identityKey: `${scope}:${current.sessionId}:${current.turnId}`, ...(childPrincipal ? { principal: childPrincipal } : {}) }} title={child.title} canWrite={canWrite && phaseControls} canApprove={canApprove && phaseControls} onClose={() => setChild(null)}/>}
-  </Dialog>;
+        <Button variant="ghost" size="sm" onClick={onClose}>关闭</Button>
+      </footer>
+
+      {child?.identity === `${scope}:${current.sessionId}:${current.turnId}` && <ScopedSubagentDialog apiKey={apiKey} target={{ workspace, sessionId: current.sessionId, agentId: child.agentId, rootTurnId: current.turnId, identityKey: `${scope}:${current.sessionId}:${current.turnId}`, ...(childPrincipal ? { principal: childPrincipal } : {}) }} title={child.title} canWrite={canWrite && phaseControls} canApprove={canApprove && phaseControls} onClose={() => setChild(null)}/>}
+    </aside>
+  );
 }
