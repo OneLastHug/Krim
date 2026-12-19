@@ -70,6 +70,26 @@ test("常驻服务冲突明确显示资源占用原因", async () => {
   expect(host.textContent).toContain("项目常驻服务占用工作区，请先停止对应服务");
 });
 
+test("群聊可以一次停止当前所有运行中的投递", async () => {
+  const calls: string[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (path: string | URL) => {
+    calls.push(String(path));
+    return new Response(JSON.stringify({ cancelled: true }), { status: 200 });
+  }));
+  await mount([message(0, ["agent-1"])], [
+    { id: "running-1", message_id: "message-0", target: { agent_id: "agent-1" }, status: "running", reply_message_id: null, code: null },
+    { id: "queued-2", message_id: "message-0", target: { agent_id: "agent-2" }, status: "queued", reply_message_id: null, code: null },
+    { id: "finished-3", message_id: "message-0", target: { agent_id: "agent-3" }, status: "completed", reply_message_id: null, code: null },
+  ]);
+  const stop = [...host.querySelectorAll<HTMLButtonElement>("button")].find(item => item.textContent?.includes("停止运行中"));
+  expect(stop).toBeTruthy();
+  await act(async () => stop!.click());
+  expect(calls).toEqual([
+    "/v2/workspaces/workspace/collaboration/conversations/room/deliveries/running-1/cancel",
+    "/v2/workspaces/workspace/collaboration/conversations/room/deliveries/queued-2/cancel",
+  ]);
+});
+
 test("失败任务显示阶段且仅显式重试目标成员，未知回执沿用原请求", async () => {
   const bodies: Record<string, unknown>[] = [];
   vi.stubGlobal("fetch", vi.fn(async (_path, options: RequestInit) => {

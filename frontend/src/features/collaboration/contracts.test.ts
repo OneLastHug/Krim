@@ -5,6 +5,7 @@ import { pages } from "./use-collaboration";
 const alpha = { id: "alpha", name: "审阅员" };
 const beta = { id: "beta", name: "实现者" };
 const tagged = { ...alpha, token: "@审阅员" };
+const spaced = { id: "spaced", name: "代码 审阅员" };
 
 test("typed or selected @mentions wake exact members including Chinese punctuation; deleted or substring text do not", () => {
   expect(messageIntent("@审阅员 看下", "group", [], [alpha], "1").audience).toEqual({ kind: "agents", agent_ids: ["alpha"] });
@@ -13,6 +14,7 @@ test("typed or selected @mentions wake exact members including Chinese punctuati
   expect(messageIntent("@审阅员助理", "group", [tagged], [alpha], "3").audience).toEqual({ kind: "none" });
   expect(messageIntent("@审阅员 看下", "group", [tagged], [beta], "4").audience).toEqual({ kind: "none" });
   expect(messageIntent("@审阅员 看下", "group", [tagged], [alpha], "5").audience).toEqual({ kind: "agents", agent_ids: ["alpha"] });
+  expect(messageIntent("@代码 审阅员 看下", "group", [], [spaced], "6").audience).toEqual({ kind: "agents", agent_ids: ["spaced"] });
 });
 
 test("multi-member, internal all-members, and direct routing stay distinct", () => {

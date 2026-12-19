@@ -462,6 +462,13 @@ export function ComposerApprovalMenu({
         </div>
       )}
 
+      {activeKind === "plan" && planConfirmation && (
+        <div className="cam-plan-bar" data-plan-preview>
+          <span className="cam-plan-label">执行计划</span>
+          <pre>{planConfirmation.payload.plan}</pre>
+        </div>
+      )}
+
       <div className="cam-options" role="radiogroup" aria-label={title}>
         {options.map((opt, idx) => {
           const isMultiple = activeKind === "question" && currentQuestion?.mode === "multiple";

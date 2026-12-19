@@ -134,6 +134,7 @@ test("CollaborationComposer sends a plan confirmation through the room queue", a
     />,
   ));
   expect(document.body.textContent).toContain("允许按计划开始执行？");
+  expect(document.querySelector("[data-plan-preview]")?.textContent).toContain("先检查项目结构，再执行修改。");
   const confirm = [...document.querySelectorAll<HTMLButtonElement>("button")]
     .find(button => button.textContent?.includes("按计划执行"));
   expect(confirm).toBeTruthy();

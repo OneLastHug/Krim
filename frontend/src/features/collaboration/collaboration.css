@@ -408,6 +408,21 @@
   border-radius: 999px;
 }
 
+.collab-stop-all-btn[data-slot="button"] {
+  height: 28px;
+  min-height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  color: var(--status-bad-fg, #a6332b);
+  font-size: 11.5px;
+}
+
+.collab-stop-all-btn[data-slot="button"] svg {
+  width: 13px;
+  height: 13px;
+  fill: currentColor;
+}
+
 /* Message Stream Container */
 .collaboration-thread .chat-history-shell {
   margin-inline: 0;
@@ -434,6 +449,8 @@
   gap: 10px;
   min-width: 0;
   margin-top: 12px;
+  content-visibility: auto;
+  contain-intrinsic-size: 0 130px;
 }
 
 .collab-msg.is-grouped {

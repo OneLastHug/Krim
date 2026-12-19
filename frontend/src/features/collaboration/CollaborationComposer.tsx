@@ -116,13 +116,13 @@ export const CollaborationComposer = memo(function CollaborationComposer({
   const cursorPos = input.current?.selectionStart ?? draft.length;
   const rawMatch = !canWrite || sending || pending || roomKind === "direct"
     ? null
-    : /(^|[\s，。！？、；：（）()【】\[\]])@([^\s@，。！？、；：（）()【】\[\]]*)$/.exec(draft.slice(0, cursorPos));
+    : /(^|[\s，。！？、；：（）()【】\[\]])@([^@，。！？、；：（）()【】\[\]]*)$/.exec(draft.slice(0, cursorPos));
   const matchSignature = rawMatch ? `${rawMatch.index}:${rawMatch[0]}` : null;
   const matches = rawMatch && matchSignature !== dismissedQuery ? rawMatch : null;
 
   const candidates = useMemo(() => {
     if (!matches) return [];
-    const query = matches[2]!.toLocaleLowerCase();
+    const query = matches[2]!.trim().toLocaleLowerCase();
     return choices.filter(item =>
       item.token.toLocaleLowerCase().startsWith(`@${query}`)
       || item.name.toLocaleLowerCase().includes(query),
@@ -376,7 +376,7 @@ export const CollaborationComposer = memo(function CollaborationComposer({
             {projectId && onOpenConfig && (
               <button type="button" className="collab-status-chip" onClick={onOpenConfig}>
                 <Zap aria-hidden="true" />
-                <span>智能隔离</span>
+                <span>工作区设置</span>
               </button>
             )}
             <span className={`collab-audience-indicator${hasWakeTarget ? " is-active" : ""}`}>

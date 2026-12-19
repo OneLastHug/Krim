@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ArrowDown, Check, Copy, FileText, PanelRight, SlidersHorizontal, UserPlus } from "lucide-react";
+import { ArrowDown, Check, Copy, FileText, PanelRight, SlidersHorizontal, Square, UserPlus } from "lucide-react";
 import { object, RequestError, request } from "../../api";
 import { chatReason } from "../../lib/copy";
 import { Button } from "../../components/ui/button";
@@ -113,6 +113,7 @@ export default function CollaborationThread({
   const [selectedDeliveryId, setSelectedDeliveryId] = useState("");
   const [drawerTab, setDrawerTab] = useState<ExecutionDrawerTab>("status");
   const [actionError, setActionError] = useState("");
+  const [stoppingAll, setStoppingAll] = useState(false);
   const [retrying, setRetrying] = useState<string[]>([]);
   const [retried, setRetried] = useState<string[]>([]);
   const retryFlights = useRef(new Set<string>());
@@ -213,6 +214,14 @@ export default function CollaborationThread({
     return map;
   }, [deliveries]);
 
+  const activeDeliveries = useMemo(
+    () => deliveries.filter(delivery =>
+      !delivery.id.startsWith("peer-notice-")
+      && ["queued", "running", "held", "waiting_input", "waiting_child", "waiting_resource"].includes(delivery.status),
+    ),
+    [deliveries],
+  );
+
   const messagePreviews = useMemo(() => {
     const map: Record<string, { text: string; createdAt?: number | null }> = {};
     for (const msg of messages) {
@@ -286,6 +295,23 @@ export default function CollaborationThread({
       retryFlights.current.delete(delivery.id);
       if (mounted.current) setRetrying(value => value.filter(id => id !== delivery.id));
     }
+  }
+
+  async function stopActiveDeliveries() {
+    if (!canWrite || stoppingAll || activeDeliveries.length === 0) return;
+    setStoppingAll(true);
+    setActionError("");
+    const results = await Promise.allSettled(activeDeliveries.map(delivery =>
+      request(`${roomPath(workspace, roomId)}/deliveries/${encodeURIComponent(delivery.id)}/cancel`, apiKey, {}),
+    ));
+    if (!mounted.current) return;
+    const failed = results.filter(result => result.status === "rejected").length;
+    const stopped = results.length - failed;
+    if (failed > 0) {
+      setActionError(`已请求停止 ${stopped} 个任务，${failed} 个任务未完成，请打开执行详情重试。`);
+    }
+    bumpUpdates();
+    setStoppingAll(false);
   }
 
   async function copyMessage(message: Message) {
@@ -404,6 +430,20 @@ export default function CollaborationThread({
           <div className="collab-room-bar-actions">
             {activeMemberCount > 0 && (
               <span className="collab-member-count">{activeMemberCount} 位成员</span>
+            )}
+            {canWrite && activeDeliveries.length > 0 && (
+              <Button
+                variant="outline"
+                size="sm"
+                className="collab-stop-all-btn"
+                aria-label="停止当前运行"
+                title="停止当前运行"
+                disabled={stoppingAll}
+                onClick={() => void stopActiveDeliveries()}
+              >
+                <Square aria-hidden="true" />
+                <span>{stoppingAll ? "停止中…" : `停止运行中 (${activeDeliveries.length})`}</span>
+              </Button>
             )}
             {canWrite && room.kind === "group" && (
               <Button
