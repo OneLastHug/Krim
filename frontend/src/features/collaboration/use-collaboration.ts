@@ -236,7 +236,7 @@ export function useRoom(apiKey: string, workspace: string, roomId: string, refre
         const value = { room, deliveries, members, roles, profiles, messages: upsertMessages(reset ? [] : previous.messages, messages) };
         data.current = value;
         eventCursor.current = room.event_seq;
-        markRoomRead(workspace, roomId, room.message_seq);
+        if (!isHidden()) markRoomRead(workspace, roomId, room.message_seq);
         force = false;
         setThread(value); setError("");
       } catch (error) {
@@ -284,9 +284,16 @@ export function useRoom(apiKey: string, workspace: string, roomId: string, refre
             headers,
             signal: ctrl.signal,
           });
-          if (!resp.ok || !resp.body || !resp.headers.get("content-type")?.includes("text/event-stream")) {
+          if (!resp.ok) {
             sseConnected = false;
-            return;
+            try { await resp.body?.cancel(); } catch { /* 连接已关闭 */ }
+            if ([401, 403, 404, 405, 501].includes(resp.status)) return;
+            break;
+          }
+          if (!resp.body || !resp.headers.get("content-type")?.toLowerCase().includes("text/event-stream")) {
+            sseConnected = false;
+            try { await resp.body?.cancel(); } catch { /* 连接已关闭 */ }
+            break;
           }
           sseConnected = true;
           const reader = resp.body.getReader();
@@ -322,6 +329,7 @@ export function useRoom(apiKey: string, workspace: string, roomId: string, refre
 
     const onVisible = () => {
       if (!isHidden() && !ctrl.signal.aborted) {
+        if (data.current) markRoomRead(workspace, roomId, data.current.room.message_seq);
         if (timer) clearTimeout(timer);
         void sync();
       }

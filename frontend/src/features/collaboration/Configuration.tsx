@@ -781,33 +781,52 @@ export default function CollaborationConfiguration({
     if (kind === "group" && totalCount === 0) { setActionError("至少选择一个成员。"); return; }
     await run(async () => {
       const participantIds = [...selected];
-      for (const tplId of pickedTemplates) {
-        const tpl = ROLE_TEMPLATES.find(item => item.id === tplId);
-        if (!tpl) continue;
-        const createdRaw = await request(`${workspacePath(workspace)}/agents`, apiKey, {
-          configuration: {
-            name: tpl.name,
-            role_prompt: tpl.rolePrompt,
-            tools: tpl.tools,
-            may_delegate: false,
+      const createdAgentIds: string[] = [];
+      let conversationRequestStarted = false;
+      try {
+        for (const tplId of pickedTemplates) {
+          const tpl = ROLE_TEMPLATES.find(item => item.id === tplId);
+          if (!tpl) continue;
+          const createdRaw = await request(`${workspacePath(workspace)}/agents`, apiKey, {
+            configuration: {
+              name: tpl.name,
+              role_prompt: tpl.rolePrompt,
+              tools: tpl.tools,
+              may_delegate: false,
+            },
+          });
+          const createdAgent = parseAgent(createdRaw);
+          createdAgentIds.push(createdAgent.agentId);
+          participantIds.push(createdAgent.agentId);
+        }
+        conversationRequestStarted = true;
+        const raw = await request(`${workspacePath(workspace)}/conversations`, apiKey, {
+          conversation_id: conversationId,
+          conversation: {
+            kind,
+            title: name,
+            participants: participantIds.map(id => ({ kind: "agent", id })),
+            project_id: projectsUnavailable ? null : projectId || null,
           },
         });
-        const createdAgent = parseAgent(createdRaw);
-        participantIds.push(createdAgent.agentId);
+        const room = parseConversation(raw);
+        if (!mounted()) return;
+        onChanged(room.id);
+        onClose();
+      } catch (error) {
+        // A definite conversation rejection leaves the template agents unused. Archive them
+        // so a retry does not accumulate hidden roles. Unknown network results stay intact
+        // because the server may have committed the conversation before the response was lost.
+        const definiteConversationFailure = error instanceof RequestError
+          && error.status >= 400 && error.status < 500;
+        if (!conversationRequestStarted || definiteConversationFailure) {
+          await Promise.allSettled(createdAgentIds.map(agentId => request(
+            `${workspacePath(workspace)}/agents/${encodeURIComponent(agentId)}`,
+            apiKey, undefined, undefined, "DELETE",
+          )));
+        }
+        throw error;
       }
-      const raw = await request(`${workspacePath(workspace)}/conversations`, apiKey, {
-        conversation_id: conversationId,
-        conversation: {
-          kind,
-          title: name,
-          participants: participantIds.map(id => ({ kind: "agent", id })),
-          project_id: projectsUnavailable ? null : projectId || null,
-        },
-      });
-      const room = parseConversation(raw);
-      if (!mounted()) return;
-      onChanged(room.id);
-      onClose();
     });
   }
 

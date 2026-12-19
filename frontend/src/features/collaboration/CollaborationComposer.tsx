@@ -225,7 +225,7 @@ export const CollaborationComposer = memo(function CollaborationComposer({
         {activeApproval && (
           <ComposerApprovalMenu
             toolApproval={activeTool}
-            planConfirmation={null}
+            planConfirmation={activeApproval.planConfirmation}
             userQuestion={activeApproval.userQuestion}
             canApprove={canApprove}
             canRespond={canWrite}
@@ -239,8 +239,12 @@ export const CollaborationComposer = memo(function CollaborationComposer({
             onToolDecision={async (_item, allow, scope) => {
               await onDecideTool(activeApproval, allow, scope);
             }}
-            onPlanConfirm={async () => undefined}
-            onPlanReject={async () => undefined}
+            onPlanConfirm={async (_request, body) => {
+              await onAnswerQuestion(activeApproval, body);
+            }}
+            onPlanReject={async (_request, body) => {
+              await onAnswerQuestion(activeApproval, body);
+            }}
             onQuestionAnswer={async (_req, body) => {
               await onAnswerQuestion(activeApproval, body);
             }}

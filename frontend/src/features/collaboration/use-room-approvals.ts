@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { request } from "../../api";
 import type { PendingToolApproval } from "../../components/ComposerApprovalMenu";
-import type { ApprovalScope } from "../../lib/execution-policy";
+import { readExecutionPolicy, type ApprovalScope } from "../../lib/execution-policy";
 import {
   parseInteractionState,
   type InteractionAnswerBody,
   type InteractionCancelBody,
+  type PlanConfirmationRequest,
   type UserInputRequest,
 } from "../../lib/interaction-contracts";
 import { parseCapability, parseTurn } from "./ExecutionDetails";
@@ -13,7 +14,7 @@ import type { Delivery } from "./contracts";
 
 export interface RoomApprovalQueueItem {
   key: string;
-  kind: "tool" | "question";
+  kind: "tool" | "question" | "plan";
   agentId: string;
   agentName: string;
   deliveryId: string;
@@ -22,6 +23,7 @@ export interface RoomApprovalQueueItem {
   runId: string;
   toolApproval: PendingToolApproval | null;
   userQuestion: UserInputRequest | null;
+  planConfirmation: PlanConfirmationRequest | null;
 }
 
 export interface PeerLiveSummary {
@@ -95,9 +97,10 @@ export function useRoomApprovals({
             runId = turn.runId;
           }
           if (!runId || ctrl.signal.aborted) return;
-          const [capRaw, intRaw] = await Promise.all([
+          const [capRaw, intRaw, policy] = await Promise.all([
             request(`${base}/execution-environment?run_id=${encodeURIComponent(runId)}`, apiKey, undefined, ctrl.signal).catch(() => null),
             request(`${base}/interactions`, apiKey, undefined, ctrl.signal).catch(() => null),
+            readExecutionPolicy(apiKey, workspace, launch.session_id, ctrl.signal).catch(() => null),
           ]);
           if (ctrl.signal.aborted) return;
           const agentName = roleNameRef.current(delivery.target.agent_id);
@@ -124,22 +127,22 @@ export function useRoomApprovals({
                   },
                   name: p.name,
                   arguments: p.arguments,
-                  canAllowSession: true,
+                  canAllowSession: policy?.project_id !== null && policy?.project_access === "write",
                   busy: false,
                   pending: false,
                 },
                 userQuestion: null,
+                planConfirmation: null,
               });
             }
           }
           if (intRaw) {
             const state = parseInteractionState(intRaw);
             for (const q of state.pending) {
-              if (q.kind !== "user_input") continue;
               if (q.session_id !== launch.session_id || q.turn_id !== launch.turn_id) continue;
               next.push({
-                key: `question:${q.id}:${q.revision}`,
-                kind: "question",
+                key: `${q.kind === "plan_confirmation" ? "plan" : "question"}:${q.id}:${q.revision}`,
+                kind: q.kind === "plan_confirmation" ? "plan" : "question",
                 agentId: delivery.target.agent_id,
                 agentName,
                 deliveryId: delivery.id,
@@ -147,7 +150,8 @@ export function useRoomApprovals({
                 turnId: launch.turn_id,
                 runId,
                 toolApproval: null,
-                userQuestion: q,
+                userQuestion: q.kind === "user_input" ? q : null,
+                planConfirmation: q.kind === "plan_confirmation" ? q : null,
               });
             }
           }
@@ -210,7 +214,7 @@ export function useRoomApprovals({
     entry: RoomApprovalQueueItem,
     body: InteractionAnswerBody,
   ) => {
-    const q = entry.userQuestion;
+    const q = entry.userQuestion ?? entry.planConfirmation;
     if (!q) return;
     setBusyKey(entry.key);
     try {
@@ -227,7 +231,7 @@ export function useRoomApprovals({
     entry: RoomApprovalQueueItem,
     body: InteractionCancelBody,
   ) => {
-    const q = entry.userQuestion;
+    const q = entry.userQuestion ?? entry.planConfirmation;
     if (!q) return;
     setBusyKey(entry.key);
     try {
@@ -248,7 +252,9 @@ export function useRoomApprovals({
       const summary = first
         ? first.kind === "tool"
           ? `等待确认：${first.toolApproval?.name ?? "工具调用"}`
-          : `等待回复：${first.userQuestion?.payload.questions[0]?.prompt ?? "提问"}`
+          : first.kind === "plan"
+            ? "等待计划确认"
+            : `等待回复：${first.userQuestion?.payload.questions[0]?.prompt ?? "提问"}`
         : d.status === "waiting_input"
           ? "等待审批或输入"
           : d.status === "waiting_child"
