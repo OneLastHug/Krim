@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { ArrowDown, Check, Copy, FileText, PanelRight, SlidersHorizontal, Square, UserPlus } from "lucide-react";
 import { object, RequestError, request } from "../../api";
 import { chatReason } from "../../lib/copy";
@@ -19,6 +19,7 @@ import {
   type Delivery,
   type Mention,
   type Message,
+  type Topic,
 } from "./contracts";
 import { useRoom } from "./use-collaboration";
 import { useRoomApprovals } from "./use-room-approvals";
@@ -108,7 +109,12 @@ export default function CollaborationThread({
   onTrace,
 }: Props) {
   const [updates, setUpdates] = useState(0);
-  const { thread, error } = useRoom(apiKey, workspace, roomId, refresh + updates);
+  const [topics, setTopics] = useState<Topic[]>([]);
+  const [selectedTopicId, setSelectedTopicId] = useState("");
+  const [topicFormOpen, setTopicFormOpen] = useState(false);
+  const [topicTitle, setTopicTitle] = useState("");
+  const [topicBusy, setTopicBusy] = useState(false);
+  const { thread, error } = useRoom(apiKey, workspace, roomId, refresh + updates, selectedTopicId || null);
   const [memberId, setMemberId] = useState("");
   const [selectedDeliveryId, setSelectedDeliveryId] = useState("");
   const [drawerTab, setDrawerTab] = useState<ExecutionDrawerTab>("status");
@@ -122,6 +128,28 @@ export default function CollaborationThread({
   const mounted = useRef(false);
   const scroll = useRef<HTMLDivElement>(null);
   const follow = useRef(true);
+
+  useEffect(() => {
+    if (!workspace || !roomId) return;
+    const ctrl = new AbortController();
+    setTopics([]);
+    setSelectedTopicId("");
+    void request(`${roomPath(workspace, roomId)}/topics`, apiKey, undefined, ctrl.signal)
+      .then(raw => {
+        const value = object(raw);
+        if (!Array.isArray(value.items)) return;
+        const next = value.items.filter((item): item is Topic =>
+          typeof item === "object" && item !== null
+          && typeof (item as Topic).id === "string"
+          && typeof (item as Topic).title === "string"
+          && typeof (item as Topic).conversation_id === "string"
+          && typeof (item as Topic).created_at === "number",
+        );
+        if (!ctrl.signal.aborted) setTopics(next);
+      })
+      .catch(() => undefined);
+    return () => ctrl.abort();
+  }, [apiKey, workspace, roomId]);
 
   const openMember = useCallback((id: string, deliveryId = "", tab?: ExecutionDrawerTab) => {
     setSelectedDeliveryId(deliveryId);
@@ -314,6 +342,27 @@ export default function CollaborationThread({
     setStoppingAll(false);
   }
 
+  async function createTopic(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const title = topicTitle.trim();
+    if (!canWrite || topicBusy || !title) return;
+    setTopicBusy(true);
+    setActionError("");
+    try {
+      const value = object(await request(`${roomPath(workspace, roomId)}/topics`, apiKey, { title }));
+      const id = typeof value.topic_id === "string" ? value.topic_id : "";
+      if (!id) throw new Error("topic_id missing");
+      setTopics(current => [...current, { id, conversation_id: roomId, title, created_at: Date.now() / 1000 }]);
+      setSelectedTopicId(id);
+      setTopicTitle("");
+      setTopicFormOpen(false);
+    } catch {
+      setActionError("话题创建失败，请重试。");
+    } finally {
+      setTopicBusy(false);
+    }
+  }
+
   async function copyMessage(message: Message) {
     const plain = message.content
       .map(block => block.kind === "text" || block.kind === "quote" ? block.text ?? "" : "")
@@ -431,6 +480,29 @@ export default function CollaborationThread({
             {activeMemberCount > 0 && (
               <span className="collab-member-count">{activeMemberCount} 位成员</span>
             )}
+            {room.kind === "group" && (
+              <div className="collab-topic-control">
+                <label htmlFor="collab-topic-filter" className="sr-only">筛选话题</label>
+                <select
+                  id="collab-topic-filter"
+                  value={selectedTopicId}
+                  onChange={event => setSelectedTopicId(event.target.value)}
+                  aria-label="筛选话题"
+                >
+                  <option value="">全部消息</option>
+                  {topics.map(topic => <option key={topic.id} value={topic.id}>{topic.title}</option>)}
+                </select>
+                {canWrite && (
+                  <button
+                    type="button"
+                    className="collab-topic-new-btn"
+                    onClick={() => setTopicFormOpen(value => !value)}
+                  >
+                    {topicFormOpen ? "关闭" : "新话题"}
+                  </button>
+                )}
+              </div>
+            )}
             {canWrite && activeDeliveries.length > 0 && (
               <Button
                 variant="outline"
@@ -476,6 +548,22 @@ export default function CollaborationThread({
             )}
           </div>
         </div>
+
+        {topicFormOpen && room.kind === "group" && (
+          <form className="collab-topic-create" onSubmit={event => void createTopic(event)}>
+            <input
+              aria-label="新话题名称"
+              value={topicTitle}
+              onChange={event => setTopicTitle(event.target.value)}
+              placeholder="输入话题名称"
+              maxLength={256}
+              autoFocus
+            />
+            <button type="submit" disabled={topicBusy || !topicTitle.trim()}>
+              {topicBusy ? "创建中…" : "创建话题"}
+            </button>
+          </form>
+        )}
 
         <div className="chat-history-shell">
           <div
@@ -726,6 +814,7 @@ export default function CollaborationThread({
           choices={choices}
           roleName={roleName}
           roomError={error}
+          topicId={selectedTopicId || null}
           externalError={actionError}
           approvals={roomApprovals.items}
           approvalBusyKey={roomApprovals.busyKey}

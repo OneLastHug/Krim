@@ -15,6 +15,7 @@ test("typed or selected @mentions wake exact members including Chinese punctuati
   expect(messageIntent("@审阅员 看下", "group", [tagged], [beta], "4").audience).toEqual({ kind: "none" });
   expect(messageIntent("@审阅员 看下", "group", [tagged], [alpha], "5").audience).toEqual({ kind: "agents", agent_ids: ["alpha"] });
   expect(messageIntent("@代码 审阅员 看下", "group", [], [spaced], "6").audience).toEqual({ kind: "agents", agent_ids: ["spaced"] });
+  expect(messageIntent("按话题继续", "group", [], [alpha], "7", "topic-1").topic_id).toBe("topic-1");
 });
 
 test("multi-member, internal all-members, and direct routing stay distinct", () => {

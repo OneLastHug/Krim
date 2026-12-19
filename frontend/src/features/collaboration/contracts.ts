@@ -44,6 +44,13 @@ export type ConversationSummary = {
   channel_provider?: string | null;
 };
 
+export type Topic = {
+  id: string;
+  conversation_id: string;
+  title: string;
+  created_at: number;
+};
+
 export type SubagentProfileInfo = {
   name: string;
   model: string;
@@ -194,6 +201,7 @@ export function messageIntent(
   mentions: Mention[],
   members: Destination[],
   request_key: string,
+  topic_id: string | null = null,
 ) {
   const tokens = new Set<string>();
   const matchesToken = (token: string) => {
@@ -221,7 +229,12 @@ export function messageIntent(
   const audience = kind === "direct" ? { kind: "none" }
     : tokens.has("") ? { kind: "all_agents" }
     : agent_ids.length ? { kind: "agents", agent_ids } : { kind: "none" };
-  return { request_key, content: [{ kind: "text", text }], audience };
+  return {
+    request_key,
+    ...(topic_id ? { topic_id } : {}),
+    content: [{ kind: "text", text }],
+    audience,
+  };
 }
 
 export function sortRoomsByActivity(rooms: Conversation[]): Conversation[] {

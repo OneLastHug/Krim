@@ -28,6 +28,7 @@ export interface CollaborationComposerProps {
   agents: Destination[];
   choices: Mention[];
   roleName: (id: string) => string;
+  topicId?: string | null;
   roomError: string;
   externalError: string;
   approvals: RoomApprovalQueueItem[];
@@ -50,6 +51,7 @@ export const CollaborationComposer = memo(function CollaborationComposer({
   agents,
   choices,
   roleName,
+  topicId = null,
   roomError,
   externalError,
   approvals,
@@ -132,8 +134,8 @@ export const CollaborationComposer = memo(function CollaborationComposer({
   const safeMentionIndex = candidates.length ? Math.min(mentionIndex, candidates.length - 1) : 0;
 
   const intent = useMemo(
-    () => messageIntent(draft, roomKind, mentions, agents, "preview"),
-    [draft, roomKind, mentions, agents],
+    () => messageIntent(draft, roomKind, mentions, agents, "preview", topicId),
+    [draft, roomKind, mentions, agents, topicId],
   );
   const hasWakeTarget = roomKind === "direct"
     || intent.audience.kind === "all_agents"
@@ -185,7 +187,7 @@ export const CollaborationComposer = memo(function CollaborationComposer({
 
   async function send() {
     if (inFlight.current || !canWrite || !draft.trim() || composing.current) return;
-    const body = pending ?? messageIntent(draft.trim(), roomKind, mentions, agents, crypto.randomUUID());
+    const body = pending ?? messageIntent(draft.trim(), roomKind, mentions, agents, crypto.randomUUID(), topicId);
     inFlight.current = true;
     setPending(body);
     setSending(true);

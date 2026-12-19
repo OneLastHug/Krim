@@ -153,12 +153,21 @@ type Thread = {
 };
 type RoomEvent = { seq: number; kind: string; conversation_id: string };
 
-export function useRoom(apiKey: string, workspace: string, roomId: string, refresh: number) {
+export function useRoom(apiKey: string, workspace: string, roomId: string, refresh: number, topicId: string | null = null) {
   const [thread, setThread] = useState<Thread | null>(null);
   const [error, setError] = useState("");
   const data = useRef<Thread | null>(null);
   const eventCursor = useRef(0);
+  const identity = useRef("");
   useEffect(() => {
+    const nextIdentity = `${workspace}:${roomId}:${topicId ?? ""}`;
+    if (identity.current !== nextIdentity) {
+      identity.current = nextIdentity;
+      data.current = null;
+      eventCursor.current = 0;
+      setThread(null);
+      setError("");
+    }
     const ctrl = new AbortController();
     const base = roomPath(workspace, roomId);
     const read = (suffix = "") => request(base + suffix, apiKey, undefined, ctrl.signal);
@@ -209,7 +218,7 @@ export function useRoom(apiKey: string, workspace: string, roomId: string, refre
         const reset = !previous || events.some(event => event.kind === "message.edited");
         const afterMessage = reset ? 0 : previous.messages.at(-1)?.seq ?? 0;
         const [messages, deliveries, members, roles, profilesRaw] = await Promise.all([
-          pages<Message>(after => read(`/messages?limit=${limit}&after_seq=${after}&through_seq=${room.message_seq}`), item => String(item.seq), ctrl.signal, String(afterMessage)),
+          pages<Message>(after => read(`/messages?limit=${limit}&after_seq=${after}&through_seq=${room.message_seq}${topicId ? `&topic_id=${encodeURIComponent(topicId)}` : ""}`), item => String(item.seq), ctrl.signal, String(afterMessage)),
           pages<Delivery>(after => read(`/deliveries?limit=${limit}&after_id=${encodeURIComponent(after)}`), item => item.id, ctrl.signal),
           read("/members").then(list<Member>),
           (!previous || force || room.revision !== previous.room.revision)
@@ -347,6 +356,6 @@ export function useRoom(apiKey: string, workspace: string, roomId: string, refre
         document.removeEventListener("visibilitychange", onVisible);
       }
     };
-  }, [apiKey, workspace, roomId, refresh]);
+  }, [apiKey, workspace, roomId, refresh, topicId]);
   return { thread, error };
 }

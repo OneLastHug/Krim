@@ -84,7 +84,7 @@ test("群聊可以一次停止当前所有运行中的投递", async () => {
   const stop = [...host.querySelectorAll<HTMLButtonElement>("button")].find(item => item.textContent?.includes("停止运行中"));
   expect(stop).toBeTruthy();
   await act(async () => stop!.click());
-  expect(calls).toEqual([
+  expect(calls.filter(path => path.endsWith("/cancel"))).toEqual([
     "/v2/workspaces/workspace/collaboration/conversations/room/deliveries/running-1/cancel",
     "/v2/workspaces/workspace/collaboration/conversations/room/deliveries/queued-2/cancel",
   ]);
