@@ -795,16 +795,6 @@
   line-height: 1.6;
   color: var(--muted-foreground);
 }
-.collab-capability-note {
-  max-width: 360px;
-  padding: 7px 10px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: color-mix(in srgb, var(--muted) 55%, var(--background));
-  font-size: 11.5px;
-  line-height: 1.5;
-  color: var(--muted-foreground);
-}
 
 /* Composer Dock (Preserving Single-Line #agent-chat-prompt Contract!) */
 .collab-composer-dock {

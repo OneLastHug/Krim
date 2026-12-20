@@ -27,7 +27,6 @@ export interface CollaborationComposerProps {
   canApprove: boolean;
   agents: Destination[];
   choices: Mention[];
-  roleName: (id: string) => string;
   topicId?: string | null;
   roomError: string;
   externalError: string;
@@ -50,7 +49,6 @@ export const CollaborationComposer = memo(function CollaborationComposer({
   canApprove,
   agents,
   choices,
-  roleName,
   topicId = null,
   roomError,
   externalError,
@@ -132,21 +130,6 @@ export const CollaborationComposer = memo(function CollaborationComposer({
   }, [matches, choices]);
 
   const safeMentionIndex = candidates.length ? Math.min(mentionIndex, candidates.length - 1) : 0;
-
-  const intent = useMemo(
-    () => messageIntent(draft, roomKind, mentions, agents, "preview", topicId),
-    [draft, roomKind, mentions, agents, topicId],
-  );
-  const hasWakeTarget = roomKind === "direct"
-    || intent.audience.kind === "all_agents"
-    || Boolean(intent.audience.agent_ids?.length);
-  const audience = roomKind === "direct"
-    ? `私聊直达 · ${agents[0]?.name ?? "私聊成员"}`
-    : intent.audience.kind === "all_agents"
-      ? "将唤醒：全体成员"
-      : intent.audience.agent_ids?.length
-        ? `将唤醒：${intent.audience.agent_ids.map(roleName).join("、")}`
-        : "未 @ 提及成员时，仅记录消息";
 
   function pick(item: Mention) {
     if (!matches) return;
@@ -375,17 +358,12 @@ export const CollaborationComposer = memo(function CollaborationComposer({
         </form>
         <div className="collab-composer-status">
           <div className="collab-composer-status-left">
-            {!projectId && <span className="collab-capability-note">未关联项目，可讨论和派发任务。绑定项目后才能写入文件、运行命令或打开预览。</span>}
             {projectId && onOpenConfig && (
               <button type="button" className="collab-status-chip" onClick={onOpenConfig}>
                 <Zap aria-hidden="true" />
                 <span>工作区设置</span>
               </button>
             )}
-            <span className={`collab-audience-indicator${hasWakeTarget ? " is-active" : ""}`}>
-              <span className="collab-audience-dot" aria-hidden="true" />
-              <span>{audience}</span>
-            </span>
           </div>
           <span className="collab-composer-shortcut">Enter 发送 · Shift+Enter 换行</span>
         </div>

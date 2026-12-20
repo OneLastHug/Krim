@@ -587,7 +587,6 @@ export default function CollaborationThread({
                       ? `开始与 ${agents[0]?.name ?? "私聊成员"} 对话，发送的消息将直接由该角色处理。`
                       : "输入 @ 选择要唤醒的 Agent，或直接发言留作群聊上下文。"}
                   </p>
-                  {!room.project_id && <p className="collab-capability-note">当前会话未关联项目，可讨论和派发任务。绑定项目后才能写入文件、运行命令或打开预览。</p>}
                 </div>
               )}
 
@@ -813,7 +812,6 @@ export default function CollaborationThread({
           canApprove={canApprove}
           agents={agents}
           choices={choices}
-          roleName={roleName}
           roomError={error}
           topicId={selectedTopicId || null}
           externalError={actionError}
