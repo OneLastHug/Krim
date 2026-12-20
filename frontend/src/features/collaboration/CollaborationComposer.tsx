@@ -375,6 +375,7 @@ export const CollaborationComposer = memo(function CollaborationComposer({
         </form>
         <div className="collab-composer-status">
           <div className="collab-composer-status-left">
+            {!projectId && <span className="collab-capability-note">未关联项目，可讨论和派发任务。绑定项目后才能写入文件、运行命令或打开预览。</span>}
             {projectId && onOpenConfig && (
               <button type="button" className="collab-status-chip" onClick={onOpenConfig}>
                 <Zap aria-hidden="true" />
