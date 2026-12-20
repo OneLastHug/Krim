@@ -143,7 +143,7 @@ export function App() {
       if (current && key === liveKey.current) {
         setIdentity(null);
         setIdentityLoading(false);
-        setIdentityError(error instanceof RequestError && error.status === 401 && !key ? "" : chatReason(error));
+        setIdentityError(chatReason(error));
       }
     });
     return () => { current = false; controller.abort(); };

@@ -7,6 +7,7 @@ let root: Root, host: HTMLDivElement;
 let room: { id: string; kind: string; title: string; revision: number; project_id: string | null };
 let failure: "unknown" | "busy" | null;
 let environmentReady: boolean;
+let projectsUnavailable: boolean;
 const writes: { path: string; body: Record<string, unknown> }[] = [];
 const changed = vi.fn();
 const reply = (body: unknown, status = 200) => new Response(JSON.stringify(body), {
@@ -17,7 +18,7 @@ const project = { project_id: "project", environment_id: "environment", principa
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   room = { id: "room", kind: "group", title: "Team", revision: 1, project_id: null };
-  failure = null; environmentReady = false; writes.length = 0; changed.mockReset();
+  failure = null; environmentReady = false; projectsUnavailable = false; writes.length = 0; changed.mockReset();
   host = document.createElement("div"); document.body.append(host); root = createRoot(host);
   vi.stubGlobal("fetch", vi.fn(async (input: string | URL | Request, options: RequestInit = {}) => {
     const path = String(input);
@@ -29,7 +30,10 @@ beforeEach(() => {
     }
     if (options.method === "POST") { writes.push({ path, body: JSON.parse(String(options.body)) }); environmentReady = true; return reply({ state: "ready" }); }
     if (path.endsWith("/conversations/room")) return reply(room);
-    if (path.startsWith("/v2/me/sandbox/projects?")) return reply({ items: [project], total: 1, offset: 0, limit: 100 });
+    if (path.startsWith("/v2/me/sandbox/projects?")) {
+      if (projectsUnavailable) return reply({ error: { code: "sandbox_management_unavailable" } }, 409);
+      return reply({ items: [project], total: 1, offset: 0, limit: 100 });
+    }
     if (path.endsWith("/execution-environment")) return reply({ project_id: "project", mode: "sandbox", revision: 0, resolved: environmentReady ? { kind: "sandbox", mode: "sandbox", selection_source: "project", reason: "脚本沙箱" } : null, unavailable_reason: environmentReady ? null : "environment_project_not_ready" });
     return reply({ error: { code: "not_found" } }, 404);
   }));
@@ -75,4 +79,12 @@ test("环境准备使用原有项目接口，不创建 Code 会话", async () =>
   expect(changed).toHaveBeenCalledWith();
   expect(document.body.textContent).toContain("项目执行环境已就绪");
   expect(document.body.textContent).toContain("当前群聊已绑定此项目");
+});
+
+test("项目管理服务未启用时仍能打开配置并说明可用范围", async () => {
+  projectsUnavailable = true;
+  await mount();
+  expect(document.body.textContent).toContain("项目管理服务未启用");
+  expect(document.body.textContent).toContain("当前群聊仍可讨论");
+  expect(document.querySelector("#collaboration-project-binding")).toBeNull();
 });

@@ -1,6 +1,6 @@
 import type { SessionState } from "../hooks/use-session";
 
-export type DevelopmentAction = "files" | "browser" | "info" | "context" | "project" | "environment" | "subagents" | "open-file";
+export type DevelopmentAction = "files" | "browser" | "info" | "show-info" | "context" | "project" | "environment" | "subagents" | "open-file";
 export interface DevelopmentActionDetail {
   principal: string; generation: number; workspace: string; sessionId: string; action: DevelopmentAction; agentId?: string; path?: string;
 }

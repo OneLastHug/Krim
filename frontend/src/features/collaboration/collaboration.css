@@ -938,6 +938,8 @@
 :root .collab-dialog[data-slot="dialog-content"] {
   display: flex;
   flex-direction: column;
+  height: min(86dvh, calc(100dvh - 28px));
+  min-height: 0;
   width: min(640px, calc(100vw - 24px));
   max-width: calc(100vw - 24px);
   max-height: min(86dvh, calc(100dvh - 28px));
@@ -963,6 +965,7 @@
 }
 
 :root .collab-dialog > [data-slot="dialog-close"] {
+  position: absolute;
   top: 12px;
   right: 12px;
   width: 30px;

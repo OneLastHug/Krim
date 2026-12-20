@@ -92,7 +92,7 @@ export function DevelopmentPanel({ chat, apiKey, active, fence, development, dar
   const compaction = useSessionCompaction(chat, apiKey, active, fence);
   const narrow = useMediaQuery("(max-width: 1200px)", 1200);
   const wideWorkInline = useMediaQuery("(min-width: 1521px)", 1520);
-  const [desktopInfoOpen, setDesktopInfoOpen] = useState(true);
+  const [desktopInfoOpen, setDesktopInfoOpen] = useState(() => !!chat.id);
   const [drawerInfoOpen, setDrawerInfoOpen] = useState(false);
   const infoOpen = narrow ? drawerInfoOpen : desktopInfoOpen;
   const setInfoOpen = useCallback((value: boolean | ((previous: boolean) => boolean)) => {
@@ -223,6 +223,7 @@ export function DevelopmentPanel({ chat, apiKey, active, fence, development, dar
       if (source.action === "files") toggleFiles();
       else if (source.action === "browser") toggleBrowser();
       else if (source.action === "info") { if (workOpen && maximized) { setMaximized(false); setInfoOpen(true); } else setInfoOpen(value => !value); }
+      else if (source.action === "show-info") { setMaximized(false); setInfoOpen(true); }
       else if (source.action === "context") { setMaximized(false); setInfoOpen(true); }
       else if (source.action === "project") setDialog({ kind: "project" });
       else if (source.action === "environment") setDialog({ kind: "environment" });
@@ -778,13 +779,22 @@ function EnvironmentDialogBody({ dev, apiKey, sessionId, project, environmentSta
   const [confirmStop, setConfirmStop] = useState(false);
   const busy = dev.preparing || dev.stopping;
   const transitional = environmentState !== null && ["creating", "starting", "stopping"].includes(environmentState);
+  const managementUnavailable = dev.notice === "开发管理服务未启用" || dev.notice === "当前实例未启用沙箱项目管理";
   return <>
     <DialogHeader>
       <DialogTitle className="krim-dialog-title-with-icon"><Terminal aria-hidden="true" />项目环境</DialogTitle>
       <DialogDescription>{project ? `管理“${project.title}”的 Linux 容器生命周期。` : "请先绑定项目后再准备开发环境。"}</DialogDescription>
     </DialogHeader>
     <div className="krim-dialog-body">
-      {dev.notice && <p className="krim-dialog-alert g-error" role="status">{dev.notice}</p>}
+      {managementUnavailable ? (
+        <div className="dev-management-unavailable" role="status">
+          <Terminal aria-hidden="true" />
+          <div>
+            <strong>项目执行暂不可用</strong>
+            <span>当前服务没有启用项目管理。启用 environment.sandbox 与 environment.development 后，这里才能选择项目、写入文件、运行测试和打开预览。</span>
+          </div>
+        </div>
+      ) : dev.notice ? <p className="krim-dialog-alert g-error" role="status">{dev.notice}</p> : null}
       {project ? <>
         <div className="dev-env-hero">
           <div className="dev-env-hero-main">
@@ -812,7 +822,9 @@ function EnvironmentDialogBody({ dev, apiKey, sessionId, project, environmentSta
       </> : <p className="g-empty">绑定项目后即可准备开发环境。</p>}
     </div>
     {(!project || (dev.canWrite && !confirmStop)) && <div className="dev-dialog-footer">
-      {!project ? <Button size="sm" disabled={!dev.canWrite} onClick={onSelectProject}>选择项目</Button>
+      {!project ? managementUnavailable
+        ? <Button variant="outline" size="sm" onClick={dev.reload}>重新读取状态</Button>
+        : <Button size="sm" disabled={!dev.canWrite} onClick={onSelectProject}>选择项目</Button>
         : environmentState === "ready"
         ? <Button variant="outline" size="sm" disabled={busy} onClick={() => setConfirmStop(true)}>停止环境</Button>
         : transitional

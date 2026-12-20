@@ -83,6 +83,10 @@
 .chat-pending { display: grid; gap: 6px; }
 .chat-pending > div { display: flex; align-items: center; gap: 8px; }
 .chat-pending > div > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.chat-pending-compact { margin: 4px 0 8px; padding: 9px 12px; border: 1px solid var(--border); border-radius: 9px; background: var(--input-surface); color: var(--foreground); }
+.chat-pending-compact > strong { font-size: 12.5px; font-weight: 600; }
+.chat-pending-compact > p { margin: 0; color: var(--muted-foreground); font-size: 11.5px; line-height: 1.45; }
+.chat-pending-compact > button { justify-self: start; width: auto; }
 .chat-tool { margin: 8px 0 12px; color: var(--foreground); }
 .chat-tool > summary { display: flex; align-items: center; gap: 7px; min-height: 30px; padding: 4px 0; list-style: none; cursor: pointer; font-size: 13px; }
 .chat-tool > summary::-webkit-details-marker { display: none; }

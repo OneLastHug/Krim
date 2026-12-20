@@ -567,13 +567,17 @@ export default function CollaborationConfiguration({
         } else if (mode === "project") {
           const [roomRaw, projectPage] = await Promise.all([
             get(roomPath(workspace, roomId)),
-            get("/v2/me/sandbox/projects?offset=0&limit=100"),
+            get("/v2/me/sandbox/projects?offset=0&limit=100").catch(error => {
+              if (error instanceof RequestError && error.code === "sandbox_management_unavailable") return null;
+              throw error;
+            }),
           ]);
           const room = parseConversation(roomRaw);
           if (!current()) return;
           setConversation(room);
           setProjectId(room.projectId ?? "");
-          setProjects(parseProjectsPage(projectPage).items.filter(project => project.workspace_id === workspace));
+          setProjectsUnavailable(projectPage === null);
+          setProjects(projectPage ? parseProjectsPage(projectPage).items.filter(project => project.workspace_id === workspace) : []);
           if (room.projectId) {
             const base = `/v2/workspaces/${encodeURIComponent(workspace)}/projects/${encodeURIComponent(room.projectId)}`;
             const environmentRaw = await get(`${base}/execution-environment`);
@@ -1057,11 +1061,13 @@ export default function CollaborationConfiguration({
 
   function renderCurrentMembers() {
     if (!members.length) return null;
+    const agentCount = members.filter(member => member.kind === "agent").length;
+    const humanCount = members.filter(member => member.kind === "human").length;
     return (
       <div className="collab-field">
         <div className="collab-field-head">
           <span className="collab-field-label">当前会话成员</span>
-          <span className="collab-counter">{members.length} 位</span>
+          <span className="collab-counter">{agentCount} 位 Agent{humanCount > 0 ? " · 你" : ""}</span>
         </div>
         <div className="collab-list">
           {members.map(member => {
@@ -1222,7 +1228,11 @@ export default function CollaborationConfiguration({
           {availableAgents.length === 0 ? (
             <div className="collab-empty-box">
               <Bot aria-hidden="true" />
-              <span>还没有可用的角色。请先点击右上角「新建角色」。</span>
+              <span>
+                {pickedTemplates.size > 0
+                  ? `已选择 ${pickedTemplates.size} 个模板角色，创建会话时会自动创建。`
+                  : "还没有已创建的角色。可以直接使用上方模板，或新建角色。"}
+              </span>
             </div>
           ) : (
             <div className="collab-list">
@@ -1831,7 +1841,10 @@ export default function CollaborationConfiguration({
 
   function renderProject(): ReactNode {
     if (!conversation) return null;
-    const picker = conversation.kind === "group" ? <div className="collab-field">
+    const picker = conversation.kind === "group" && projectsUnavailable ? <div className="collab-callout is-warn" role="status">
+      <AlertCircle aria-hidden="true" />
+      <span>项目管理服务未启用。当前群聊仍可讨论，启用项目服务后才能绑定项目、写入文件和运行测试。</span>
+    </div> : conversation.kind === "group" ? <div className="collab-field">
       <Label htmlFor="collaboration-project-binding">群聊绑定项目</Label>
       <div className="collab-select-wrap">
         <select id="collaboration-project-binding" value={projectId} disabled={!canWrite || busy} onChange={event => setProjectId(event.target.value)}>

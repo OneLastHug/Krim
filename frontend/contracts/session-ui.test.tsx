@@ -64,6 +64,10 @@ test.each(["右侧信息栏", "消息栏", "新任务卡片"])("%s 可在创建�
   try {
     await act(async () => root.render(<StrictMode><App /></StrictMode>));
     await until(() => expect((container.querySelector('.empty-setup-card[data-kind="project"]') as HTMLButtonElement)?.disabled).toBe(false));
+    if (entry === "右侧信息栏") {
+      await act(async () => button("开发信息栏").click());
+      await until(() => expect(container.querySelector(".g-info")).toBeTruthy());
+    }
     const selector = entry === "右侧信息栏" ? '.g-info [title="项目"]' : '.empty-setup-card[data-kind="project"]';
     await act(async () => (entry === "消息栏" ? button("选择项目") : container.querySelector<HTMLButtonElement>(selector)!).click());
     await until(() => expect(document.querySelector('input[name="dev-project"][value="draft-project"]')).toBeTruthy());
