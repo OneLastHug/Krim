@@ -1095,7 +1095,7 @@
 
 /* Modal Scrollable Body */
 .collab-dialog-body {
-  flex: 1 1 auto;
+  flex: 1 1 0%;
   min-width: 0;
   min-height: 0;
   overflow-y: auto;
@@ -1125,6 +1125,8 @@
   border-top: 1px solid var(--border);
   border-radius: 0;
   background: color-mix(in srgb, var(--muted) 42%, var(--background));
+  position: relative;
+  z-index: 1;
 }
 
 .collab-footer-start {
@@ -1936,6 +1938,13 @@ label.collab-list-row.is-checked {
   font-size: 12.5px;
 }
 .collab-empty-box svg { width: 20px; height: 20px; opacity: 0.7; }
+.collab-empty-box.is-compact { flex-direction: row; justify-content: flex-start; padding: 12px 14px; text-align: left; }
+.collab-picked-template-list { display: grid; gap: 6px; }
+.collab-picked-template { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 9px; background: color-mix(in srgb, var(--muted) 45%, var(--collab-surface)); }
+.collab-picked-template > svg { width: 18px; height: 18px; color: var(--muted-foreground); }
+.collab-picked-template > div { display: grid; gap: 2px; min-width: 0; }
+.collab-picked-template strong { font-size: 12.5px; font-weight: 600; }
+.collab-picked-template span { color: var(--muted-foreground); font-size: 11.5px; }
 
 /* Command Palette Search Dialog */
 :root .collab-search-dialog[data-slot="dialog-content"] {

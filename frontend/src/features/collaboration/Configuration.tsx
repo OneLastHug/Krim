@@ -760,11 +760,6 @@ export default function CollaborationConfiguration({
   function toggleTemplate(templateId: string) {
     const tpl = ROLE_TEMPLATES.find(item => item.id === templateId);
     if (!tpl) return;
-    const existing = agents.find(agent => agent.status === "active" && agent.name === tpl.name);
-    if (existing) {
-      toggleMember(existing.agentId);
-      return;
-    }
     setPickedTemplates(current => {
       if (kind === "direct") {
         setSelected(new Set());
@@ -792,6 +787,11 @@ export default function CollaborationConfiguration({
         for (const tplId of pickedTemplates) {
           const tpl = ROLE_TEMPLATES.find(item => item.id === tplId);
           if (!tpl) continue;
+          const existing = agents.find(agent => agent.status === "active" && agent.name === tpl.name);
+          if (existing) {
+            if (!participantIds.includes(existing.agentId)) participantIds.push(existing.agentId);
+            continue;
+          }
           const createdRaw = await request(`${workspacePath(workspace)}/agents`, apiKey, {
             configuration: {
               name: tpl.name,
@@ -1225,14 +1225,18 @@ export default function CollaborationConfiguration({
               新建角色
             </Button>
           </div>
-          {availableAgents.length === 0 ? (
-            <div className="collab-empty-box">
+          {availableAgents.length === 0 && pickedTemplates.size > 0 ? (
+            <div className="collab-picked-template-list" aria-label="已选择的模板角色">
+              {[...pickedTemplates].map(templateId => {
+                const template = ROLE_TEMPLATES.find(item => item.id === templateId);
+                if (!template) return null;
+                return <div className="collab-picked-template" key={template.id}><Bot aria-hidden="true" /><div><strong>{template.name}</strong><span>{template.subtitle} · 创建时自动加入会话</span></div></div>;
+              })}
+            </div>
+          ) : availableAgents.length === 0 ? (
+            <div className="collab-empty-box is-compact">
               <Bot aria-hidden="true" />
-              <span>
-                {pickedTemplates.size > 0
-                  ? `已选择 ${pickedTemplates.size} 个模板角色，创建会话时会自动创建。`
-                  : "还没有已创建的角色。可以直接使用上方模板，或新建角色。"}
-              </span>
+              <span>还没有已创建的角色。可以直接使用上方模板，或新建角色。</span>
             </div>
           ) : (
             <div className="collab-list">
