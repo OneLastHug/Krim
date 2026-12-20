@@ -61,6 +61,7 @@ import {
   type SubagentProfileInfo,
 } from "./contracts";
 import { AGENT_AVATAR_PRESETS, ParticipantAvatar } from "./ParticipantAvatar";
+import "./collaboration.css";
 
 export type CollaborationConfigurationMode = "create" | "invite" | "roles" | "project" | "channels";
 
