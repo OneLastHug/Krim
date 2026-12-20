@@ -2,7 +2,7 @@ import "./styles/account-identity.css";
 import { useScrollbars } from "./hooks/use-scrollbars";
 import { AppearanceSettings } from "./components/AppearanceSettings";
 import { useCallback, useEffect, useRef, useState, type ReactNode, lazy, Suspense } from "react";
-import { object, request, RequestError } from "./api";
+import { object, request } from "./api";
 import { readLoginState, saveLoginState } from "./lib/login-state";
 import type { AccountTab } from "./components/AccountSettings";
 import { ModelGatewaysProvider } from "./hooks/use-model-gateways";
