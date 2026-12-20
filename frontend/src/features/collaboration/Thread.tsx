@@ -427,6 +427,8 @@ export default function CollaborationThread({
   }
 
   const activeMemberCount = members.filter(member => member.status !== "left").length;
+  const activeAgentCount = members.filter(member => member.status !== "left" && member.participant.kind === "agent").length;
+  const activeHumanCount = members.filter(member => member.status !== "left" && member.participant.kind === "human").length;
 
   function scrollToBottom() {
     follow.current = true;
@@ -478,7 +480,7 @@ export default function CollaborationThread({
           </nav>
           <div className="collab-room-bar-actions">
             {activeMemberCount > 0 && (
-              <span className="collab-member-count">{activeMemberCount} 位成员</span>
+              <span className="collab-member-count">{activeAgentCount > 0 ? `${activeAgentCount} 位 Agent${activeHumanCount > 0 ? " · 你" : ""}` : `${activeMemberCount} 位成员`}</span>
             )}
             {room.kind === "group" && (
               <div className="collab-topic-control">
@@ -543,7 +545,7 @@ export default function CollaborationThread({
                 }}
               >
                 <PanelRight aria-hidden="true" />
-                <span>抽屉</span>
+                <span className="sr-only">{currentMember ? "收起右侧抽屉" : "打开右侧抽屉"}</span>
               </Button>
             )}
           </div>
