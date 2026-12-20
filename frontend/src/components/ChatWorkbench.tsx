@@ -50,6 +50,7 @@ export function ChatWorkbench({ theme, apiKey, active, fence, onLegacy, onConnec
   const subagents = useSubagents({ chat, apiKey, active, fence });
   const navigationSessions = chat.ready ? chat.list : EMPTY_SESSION_LIST;
   const navigationControls = chat.pendingControls.map(value => `${value.body.request_key}:${value.rejected}`).join("|");
+  const stalePendingKey = chat.otherPending.map(intent => intent.id).join("|");
   useEffect(() => { if (active) onIdentity?.(chat.actor, chat.actor ? "" : chat.notice ?? "", apiKey); }, [active, apiKey, chat.actor, chat.notice, onIdentity]);
   useEffect(() => { if (active) onSelection?.(chat.session?.id ?? ""); }, [active, chat.session?.id, onSelection]);
   useEffect(() => {
@@ -101,6 +102,10 @@ export function ChatWorkbench({ theme, apiKey, active, fence, onLegacy, onConnec
   useEffect(() => { setDiscarding(null); }, [accountScope, active]);
   useEffect(() => { setNewSelection(null); setNewReasoningEffort(null); setNewMode("default"); setGoalModeActive(false); setPaletteOpen(false); setApprovalHiddenKey(""); }, [accountScope]);
   useEffect(() => { setGoalModeActive(false); setApprovalHiddenKey(""); }, [chat.id]);
+  useEffect(() => {
+    if (!active || chat.id || !stalePendingKey) return;
+    for (const intent of chat.otherPending) chat.discardPending(intent);
+  }, [active, chat.id, stalePendingKey]);
   const liveScope = useRef(accountScope); liveScope.current = accountScope;
   const [starting, setStarting] = useState<{ id: string; project: string; text: string; scope: string; stage: "bind" | "prepare" | "wait" | "failed" } | null>(null);
   const autoFlight = useRef("");
@@ -520,10 +525,9 @@ export function ChatWorkbench({ theme, apiKey, active, fence, onLegacy, onConnec
   </div> : chat.ready && chat.id && !chat.session && !chat.reading ? <div className="chat-empty-guide"><h2>无法打开这条对话</h2><p>请确认当前身份，或返回会话列表选择其他对话。</p><Button variant="outline" onClick={() => chat.select(chat.workspace, "")}>返回新任务</Button><Button variant="outline" onClick={chat.refresh}>重新读取</Button></div> : undefined;
   return <section hidden={!active} className="chat-workbench chat-subagents" aria-label="对话工作台">
     <section className={`chat-main${workMaximized ? " is-hidden-by-max" : ""}`} aria-label="对话">
-      {(chat.notice || startNotice || chat.pending.length > 0 || (chat.otherPending?.length ?? 0) > 0 || chat.pendingControls.length > 0) && <div className="chat-feedback-region">
+      {(chat.notice || startNotice || chat.pending.length > 0 || chat.pendingControls.length > 0) && <div className="chat-feedback-region">
         {(chat.notice || startNotice) && <div className="chat-notice" data-tone={!apiKey && chat.notice === "请连接 Krim 服务，输入访问密钥开始使用" ? "info" : undefined}><p role="status">{chat.notice || startNotice}</p>{!chat.session && <Button variant="outline" aria-label="刷新对话" onClick={chat.refresh}><RefreshCw aria-hidden="true" />刷新</Button>}{chat.notice?.includes("连接") && <Button variant="outline" onClick={onConnect}>连接</Button>}</div>}
         {chat.pending.length > 0 && <div className="chat-pending chat-pending-compact" role="status"><strong>{chat.pending.every(chat.posting) ? "提交中" : c.unknown}</strong>{chat.pending.map(intent => <div key={intent.id}><span data-ui-data>{intent.kind === "session" ? intent.body.title : chat.list.find(value => value.id === intent.session_id)?.title ?? (intent.session_id ?? "").slice(0, 8)}</span><Button variant="outline" disabled={chat.posting(intent)} onClick={() => void chat.recover(intent)}>{c.find}</Button><Button variant="ghost" disabled={chat.posting(intent)} onClick={() => setDiscarding(intent)}>移除本机记录</Button></div>)}<p>服务端可能已经接收这条任务。可以继续开始新任务，查找原请求不会自动重放。</p><Button variant="outline" disabled={!chat.ready} onClick={leavePendingTask}>移出并开始新任务</Button></div>}
-        {(chat.otherPending?.length ?? 0) > 0 && <details className="chat-pending chat-pending-secondary"><summary><strong>{chat.otherPending.length === 1 ? "之前有一条任务还没确认" : `之前有 ${chat.otherPending.length} 条任务还没确认`}</strong><span>当前对话不受影响</span></summary><div className="chat-pending-secondary-body"><p>这是一条之前提交的任务。展开后可以查看结果，或者清理这条本机记录。操作不会自动重复发送任务。</p>{chat.otherPending.map(intent => <div key={intent.id}><span>{intent.body.title ?? "之前的任务"}</span><Button variant="outline" disabled={chat.posting(intent)} onClick={() => void chat.recover(intent)}>查看任务结果</Button><Button variant="ghost" disabled={chat.posting(intent)} onClick={() => setDiscarding(intent)}>清理记录</Button></div>)}</div></details>}
         {chat.pendingControls.map(value => <div className="chat-pending" key={String(value.body.request_key)}><span>操作结果未确认</span><Button variant="outline" disabled={value.rejected && (value.target.includes("/approvals/") ? !chat.canApprove : !chat.canWrite)} onClick={() => void chat.recoverControl(value)}>{value.rejected ? "重试原操作" : "查找操作结果"}</Button></div>)}
       </div>}
       <ChatHistory

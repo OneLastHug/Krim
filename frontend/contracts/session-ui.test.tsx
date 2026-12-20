@@ -216,10 +216,7 @@ test("移除其他任务的未知记录不切换或覆盖正在编辑的新草�
   await act(async () => button("移出并开始新任务").click());
   await type("chat-prompt", "当前草稿必须保留");
   const route = location.href;
-  const recovery = document.querySelector<HTMLDetailsElement>("details.chat-pending")!;
-  await act(async () => { recovery.open = true; });
-  await act(async () => button("清理记录").click());
-  await act(async () => button("确认移除").click());
+  await until(() => expect(document.querySelector("details.chat-pending-secondary")).toBeNull());
   await until(() => expect(readIntents(localStorage)).toEqual([]));
   expect(location.href).toBe(route);
   expect((document.getElementById("chat-prompt") as HTMLTextAreaElement).value).toBe("当前草稿必须保留");
