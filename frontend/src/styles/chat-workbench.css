@@ -87,6 +87,17 @@
 .chat-pending-compact > strong { font-size: 12.5px; font-weight: 600; }
 .chat-pending-compact > p { margin: 0; color: var(--muted-foreground); font-size: 11.5px; line-height: 1.45; }
 .chat-pending-compact > button { justify-self: start; width: auto; }
+.chat-pending-secondary { margin: 4px 0 8px; padding: 0; border: 1px solid var(--border); border-radius: 9px; background: var(--input-surface); color: var(--foreground); overflow: hidden; }
+.chat-pending-secondary > summary { display: flex; align-items: center; gap: 8px; min-height: 38px; padding: 8px 12px; list-style: none; color: var(--foreground); }
+.chat-pending-secondary > summary::-webkit-details-marker { display: none; }
+.chat-pending-secondary > summary::before { content: ""; width: 7px; height: 7px; border-right: 1px solid var(--muted-foreground); border-bottom: 1px solid var(--muted-foreground); transform: rotate(-45deg); transition: transform 120ms ease; }
+.chat-pending-secondary[open] > summary::before { transform: rotate(45deg); }
+.chat-pending-secondary > summary strong { font-size: 12px; font-weight: 550; }
+.chat-pending-secondary > summary span { margin-left: auto; color: var(--muted-foreground); font-size: 11.5px; }
+.chat-pending-secondary-body { display: grid; gap: 8px; padding: 0 12px 10px; border-top: 1px solid var(--border); }
+.chat-pending-secondary-body > p { margin: 8px 0 0; color: var(--muted-foreground); font-size: 11.5px; line-height: 1.45; }
+.chat-pending-secondary-body > div { display: flex; align-items: center; gap: 8px; }
+.chat-pending-secondary-body > div > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .chat-tool { margin: 8px 0 12px; color: var(--foreground); }
 .chat-tool > summary { display: flex; align-items: center; gap: 7px; min-height: 30px; padding: 4px 0; list-style: none; cursor: pointer; font-size: 13px; }
 .chat-tool > summary::-webkit-details-marker { display: none; }
