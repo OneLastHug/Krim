@@ -4,9 +4,24 @@
 
 /* 1. 统一遮罩与弹窗壳体 */
 [data-slot="dialog-overlay"] {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
   background: var(--overlay);
   backdrop-filter: blur(4px);
   -webkit-backdrop-filter: blur(4px);
+}
+
+[data-slot="dialog-content"] {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  z-index: 50;
+  transform: translate(-50%, -50%);
+}
+
+[data-slot="dialog-content"].mobile-drawer-content {
+  transform: none;
 }
 
 /* 所有标准业务弹窗（排除移动端抽屉、Agent 协作弹窗、模型供应商大弹窗、Scoped 子代理弹窗） */
