@@ -57,28 +57,32 @@
   background: var(--muted);
   color: var(--foreground);
 }
-.chat-notice[data-tone="info"] button[data-slot="button"] {
+.chat-notice-action[data-slot="button"] {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 7px;
-  min-height: 32px;
-  height: 32px;
-  padding: 0 12px;
-  border: 1px solid color-mix(in srgb, var(--foreground) 14%, var(--border));
-  border-radius: 8px;
-  background: var(--input-surface, var(--background));
-  color: var(--foreground);
-  box-shadow: 0 1px 2px rgb(0 0 0 / 4%);
-  font-size: 12px;
-}
-.chat-notice[data-tone="info"] button[data-slot="button"] svg {
-  width: 15px;
-  height: 15px;
-}
-.chat-notice[data-tone="info"] button[data-slot="button"]:hover:not(:disabled) {
+  gap: 6px;
+  width: auto;
+  min-width: 0;
+  min-height: 32px !important;
+  height: 32px !important;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
   background: var(--background);
-  border-color: color-mix(in srgb, var(--foreground) 24%, var(--border));
+  color: var(--foreground);
+  box-shadow: none;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+}
+.chat-notice-action[data-slot="button"] svg {
+  width: 14px;
+  height: 14px;
+}
+.chat-notice-action[data-slot="button"]:hover:not(:disabled) {
+  background: var(--muted);
+  border-color: color-mix(in srgb, var(--foreground) 20%, var(--border));
 }
 .chat-pending { display: grid; gap: 6px; }
 .chat-pending > div { display: flex; align-items: center; gap: 8px; }
